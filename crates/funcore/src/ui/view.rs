@@ -20,7 +20,8 @@ use crate::session::{self, Ending};
 use crate::text::hyphen::Patterns;
 use crate::ui::elements::Canvas;
 use crate::ui::look::Look;
-use crate::ui::screens::article::{Button, Layout, Painted};
+use crate::ui::screens::article::{Button, Head, Layout, Painted};
+use crate::ui::screens::brief::{self, Offer};
 use crate::ui::screens::front::{self, Front};
 use crate::ui::{notice, themes};
 
@@ -31,6 +32,14 @@ const FULL_EVERY: u32 = 6;
 const IMAGE: &str = "image";
 /// A wake this many seconds before the alarm's time is the alarm's: the clock that wakes the Kindle and the system's count whole seconds and stand up to one apart (measured: a wake in the second before).
 const ALARM_SLACK: i64 = 1;
+/// The bars over an article's page and over its brief's.
+const ARTICLE_BAR: [(Button, &str); 3] =
+    [(Button::Back, "Back"), (Button::Brief, "Brief"), (Button::Size, "Text size")];
+const BRIEF_BAR: [(Button, &str); 1] = [(Button::Back, "Back")];
+const BRIEF: &str = "Brief";
+const NO_BRIEF: &str = "No brief of this piece is kept.";
+const WRITING: &str = "The brief is being written.";
+const BUSY: &str = "The network is in use. Try again when the fetch is over.";
 
 /// A moment on the wall clock, as an input record carries it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -77,6 +86,8 @@ pub enum Happening<'a> {
     FetchAsked,
     /// The fetch the interface started is over.
     Fetched,
+    /// The request for the brief of the article at this path is over: it is written, or this word says why not.
+    Briefed { path: &'a str, word: &'a str },
     /// The battery's and the charger's files, as asked for.
     Supply { battery: &'a str, cable: &'a str },
     /// The library's files, as asked for, each by its path from the home.
@@ -108,20 +119,97 @@ pub enum Step {
     Write(String, String),
     /// Start a fetch beside the interface; `Fetched` tells its end.
     Fetch,
+    /// Ask beside the interface for a brief of the article at this path; `Briefed` tells its end.
+    Brief(String),
     End(Ending),
+}
+
+/// What an input makes of the pages it meets.
+enum Move {
+    Nothing,
+    /// Another page, or the bar, is to be shown.
+    Shown,
+    Pressed(Button),
+    Left,
+}
+
+/// A text's pages as they are read.
+struct Pages {
+    layout: Layout,
+    page: usize,
+    has_bar: bool,
+    painted: Painted,
+}
+
+impl Pages {
+    fn paint(&mut self, canvas: &mut Canvas, bar: &[(Button, &str)]) {
+        self.painted = self.layout.paint(canvas, self.page, if self.has_bar { bar } else { &[] });
+    }
+
+    /// Takes an input: turns the page, shows or hides the bar, or tells of the button it pressed or that it leaves the text, as a turn past the last page does.
+    fn take(&mut self, input: Input, width: i32) -> Move {
+        let button =
+            |at: Point| self.painted.buttons.iter().find(|(area, _)| contains(area, at)).map(|(_, button)| *button);
+        let is_closed = |at: Point| self.painted.close.as_ref().is_some_and(|area| contains(area, at));
+        let page = match input {
+            Input::Gesture(Gesture::Tap(at)) if self.has_bar => match button(at) {
+                Some(button) => return Move::Pressed(button),
+                None => {
+                    self.has_bar = false;
+                    self.page
+                }
+            },
+            Input::Gesture(Gesture::Tap(at)) if is_closed(at) => return Move::Left,
+            Input::Gesture(Gesture::Tap(at)) if at.y < self.painted.top => {
+                self.has_bar = true;
+                self.page
+            }
+            Input::Gesture(Gesture::Tap(at)) if at.x < width / 3 => self.page.saturating_sub(1),
+            Input::Gesture(Gesture::Tap(_)) | Input::Key(Key::Next) => self.page + 1,
+            Input::Key(Key::Previous) => self.page.saturating_sub(1),
+            Input::Gesture(swipe) => match swipe.way() {
+                Some(Way::Left) => self.page + 1,
+                Some(Way::Right) => self.page.saturating_sub(1),
+                Some(Way::Up) => return Move::Left,
+                _ => return Move::Nothing,
+            },
+            Input::Key(Key::Power) => return Move::Nothing,
+        };
+        // Past the last page lies what the text was opened from.
+        if page >= self.layout.pages() {
+            return Move::Left;
+        }
+        let is_turn = page != self.page;
+        if !is_turn && !matches!(input, Input::Gesture(Gesture::Tap(_))) {
+            return Move::Nothing;
+        }
+        self.has_bar &= !is_turn;
+        self.page = page;
+        Move::Shown
+    }
+}
+
+/// The page of an article's brief.
+enum Brief {
+    /// None is shown: one is offered, with why the last try gave none, or one is being written.
+    Missing {
+        cause: Option<String>,
+        is_writing: bool,
+        painted: Offer,
+    },
+    Shown(Box<Pages>),
 }
 
 /// An article being read.
 struct Reading {
     /// The article's place in the index.
     at: usize,
-    layout: Layout,
-    page: usize,
-    has_bar: bool,
-    painted: Painted,
+    pages: Pages,
     body: String,
     /// The lead picture as it is kept, for the layout of another text size.
     lead: Option<Picture>,
+    /// The brief's page, where that lies over the article.
+    brief: Option<Brief>,
 }
 
 enum Screen {
@@ -138,6 +226,8 @@ enum Awaiting {
     Article(usize),
     /// The lead picture of the article at this place in the index, whose file's text this is.
     Lead(usize, String),
+    /// The brief of the article that is open.
+    Brief,
 }
 
 /// The interface: what is on the screen, and what each happening makes of it.
@@ -146,6 +236,8 @@ pub struct View {
     look: Look,
     patterns: Patterns,
     index: Index,
+    /// The briefs the library held when it was last listed, and those written since.
+    briefs: Vec<String>,
     edition: Edition,
     screen: Screen,
     /// The front page's page, what it last painted, and the article that was last opened.
@@ -153,7 +245,8 @@ pub struct View {
     front: Option<Front>,
     current: Option<usize>,
     awaiting: Awaiting,
-    is_fetching: bool,
+    /// Whether a fetch or a brief's request runs: the network takes one at a time.
+    is_online: bool,
     /// The partial page turns since the last full refresh.
     turns: u32,
     width: i32,
@@ -170,7 +263,7 @@ pub struct View {
     alarm: Option<i64>,
     /// Since when the Kindle keeps its sleep screen awake, a suspend having been refused; on the clock of `Now::up`.
     dozing_from: Option<u64>,
-    /// Whether the Kindle keeps its sleep screen awake until the fetch that runs is over.
+    /// Whether the Kindle keeps its sleep screen awake until what runs on the network is over.
     is_delivering: bool,
 }
 
@@ -182,13 +275,14 @@ impl View {
             settings,
             patterns: Patterns::parse(setup.patterns, setup.exceptions),
             index: Index::parse(setup.index),
+            briefs: Vec::new(),
             edition: Edition::parse(setup.edition),
             screen: Screen::Front,
             list_page: 0,
             front: None,
             current: None,
             awaiting: Awaiting::Nothing,
-            is_fetching: false,
+            is_online: false,
             turns: 0,
             width,
             tracker: Tracker::new(width),
@@ -232,6 +326,7 @@ impl View {
                 let known = self.index.entries.len();
                 self.reindex(|index| index.keep(files));
                 let is_changed = self.index.entries.len() != known;
+                self.briefs = files.iter().filter(|file| library::is_brief(file)).cloned().collect();
                 let missing: Vec<String> = self.index.missing(files).into_iter().map(String::from).collect();
                 self.awaiting = Awaiting::Entries(missing.len());
                 match missing.is_empty() {
@@ -273,6 +368,7 @@ impl View {
                             png::decode(bytes).ok().map(|(width, height, pixels)| Picture::of(width, height, pixels));
                         self.open(at, &file, lead, picture, fonts)
                     }
+                    Awaiting::Brief => self.show_brief(text, now, picture, fonts),
                     Awaiting::Nothing => Vec::new(),
                 }
             }
@@ -304,8 +400,8 @@ impl View {
             Happening::Tick => match (self.dozing_from, self.alarm) {
                 (Some(_), Some(alarm)) if now.wall.seconds >= alarm => self.deliver(),
                 (Some(_), _) => vec![Step::Suspend],
-                // A fetch keeps the Kindle awake.
-                (None, _) if self.is_fetching => {
+                // What runs on the network keeps the Kindle awake.
+                (None, _) if self.is_online => {
                     self.idle_from = now.up;
                     Vec::new()
                 }
@@ -326,15 +422,16 @@ impl View {
                 vec![Step::Log("suspend refused".into())]
             }
             Happening::Leaving => self.kept(),
-            Happening::FetchAsked if self.is_fetching => vec![Step::Log("a fetch runs already".into())],
+            Happening::FetchAsked if self.is_online => vec![Step::Log("the network is in use".into())],
             Happening::FetchAsked => {
-                self.is_fetching = true;
+                self.is_online = true;
                 vec![Step::Fetch]
             }
             Happening::Fetched => {
-                (self.is_fetching, self.idle_from) = (false, now.up);
+                (self.is_online, self.idle_from) = (false, now.up);
                 vec![Step::Read(edition::LAST.into()), Step::List]
             }
+            Happening::Briefed { path, word } => self.briefed(path, word, now, picture, fonts),
             Happening::Supply { battery, cable } => {
                 let is_sleep_due = core::mem::take(&mut self.is_sleep_due);
                 match Supply::parse(battery, cable) {
@@ -378,9 +475,12 @@ impl View {
         }
     }
 
-    /// The index is whole: keeps it, and shows the front page where that is the screen and it has changed.
+    /// The index is whole: marks the articles that have a brief, keeps it, and shows the front page where that is the screen and it has changed.
     fn indexed(&mut self, is_changed: bool, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
         self.awaiting = Awaiting::Nothing;
+        for entry in &mut self.index.entries {
+            entry.has_brief = library::brief_path(&entry.path).is_some_and(|brief| self.briefs.contains(&brief));
+        }
         let mut steps = vec![Step::Write(library::INDEX.into(), self.index.write())];
         let is_shown = matches!(self.screen, Screen::Front) && self.dozing_from.is_none();
         if core::mem::take(&mut self.is_delivering) {
@@ -392,10 +492,10 @@ impl View {
         steps
     }
 
-    /// The step that starts a fetch where the edition's time has come since the last one and none runs.
+    /// The step that starts a fetch where the edition's time has come since the last one and the network is free.
     fn due(&mut self, now: &Now) -> Option<Step> {
         let is_due = self.edition.is_due(&self.settings.zone(), now.wall.seconds, power::EDITION);
-        (is_due && !core::mem::replace(&mut self.is_fetching, true)).then_some(Step::Fetch)
+        (is_due && !core::mem::replace(&mut self.is_online, true)).then_some(Step::Fetch)
     }
 
     /// Paints the screen that is shown.
@@ -408,9 +508,24 @@ impl View {
                 self.list_page = self.list_page.min(front.pages - 1);
                 self.front = Some(front);
             }
-            Screen::Article(reading) => {
-                reading.painted = reading.layout.paint(&mut canvas, reading.page, reading.has_bar)
-            }
+            Screen::Article(reading) => match &mut reading.brief {
+                None => reading.pages.paint(&mut canvas, &ARTICLE_BAR),
+                Some(Brief::Shown(pages)) => pages.paint(&mut canvas, &BRIEF_BAR),
+                Some(Brief::Missing { cause, is_writing, painted }) => {
+                    let title = self.index.entries.get(reading.at).map_or("", |entry| entry.title.as_str());
+                    let sends = format!(
+                        "Writing one sends the piece\u{2019}s text to OpenAI, to {} at effort {}, over Wi-Fi, and keeps the answer beside the piece.",
+                        self.settings.model, self.settings.effort
+                    );
+                    let (first, button) = match (*is_writing, cause.as_deref()) {
+                        (true, _) => (WRITING, None),
+                        (false, Some(cause)) => (cause, Some("Try again")),
+                        (false, None) => (NO_BRIEF, Some("Write the brief")),
+                    };
+                    let said = [first, sends.as_str()];
+                    *painted = brief::paint(&mut canvas, title, &said[..1 + usize::from(!*is_writing)], button);
+                }
+            },
         }
     }
 
@@ -423,7 +538,7 @@ impl View {
     /// The step that shows a page turn.
     fn turn(&mut self, picture: &Picture) -> Step {
         self.turns += 1;
-        let has_picture = matches!(&self.screen, Screen::Article(reading) if reading.painted.has_picture);
+        let has_picture = matches!(&self.screen, Screen::Article(reading) if reading.brief.is_none() && reading.pages.painted.has_picture);
         match self.turns >= FULL_EVERY || has_picture {
             true => self.full(picture),
             false => Step::Show(Refresh { area: picture.area(), waveform: self.look.turn, is_full: false }),
@@ -485,13 +600,14 @@ impl View {
         let Some(entry) = self.index.entries.get(at) else { return Vec::new() };
         let body: String = library::split(file).map_or("", |(_, body)| body).into();
         let mut canvas = Canvas { picture, fonts, look: &self.look };
-        let layout = Layout::new(&mut canvas, entry, &body, Some(&self.patterns), lead.as_ref());
+        let layout = Layout::new(&mut canvas, &head(entry), &body, Some(&self.patterns), lead.as_ref());
         let page = match entry.progress {
             Progress::Begun(position, _) => layout.page_of(position),
             Progress::Unread | Progress::Read => 0,
         };
-        let painted = layout.paint(&mut canvas, page, false);
-        self.screen = Screen::Article(Box::new(Reading { at, layout, page, has_bar: false, painted, body, lead }));
+        let painted = layout.paint(&mut canvas, page, &[]);
+        let pages = Pages { layout, page, has_bar: false, painted };
+        self.screen = Screen::Article(Box::new(Reading { at, pages, body, lead, brief: None }));
         self.current = Some(at);
         self.arrived();
         vec![self.full(picture)]
@@ -500,12 +616,12 @@ impl View {
     /// Notes how far the article is read: begun at its page, or read once its last page has shown.
     fn arrived(&mut self) {
         let Screen::Article(reading) = &self.screen else { return };
-        let (pages, entry) = (reading.layout.pages(), &mut self.index.entries[reading.at]);
-        if reading.page + 1 >= pages {
+        let (pages, entry) = (&reading.pages, &mut self.index.entries[reading.at]);
+        if pages.page + 1 >= pages.layout.pages() {
             entry.progress = Progress::Read;
         } else if entry.progress != Progress::Read {
-            let far = (reading.page * 100 / pages) as u8;
-            entry.progress = Progress::Begun(reading.layout.position_of(reading.page), far);
+            let far = (pages.page * 100 / pages.layout.pages()) as u8;
+            entry.progress = Progress::Begun(pages.layout.position_of(pages.page), far);
         }
     }
 
@@ -519,44 +635,32 @@ impl View {
 
     fn on_article(&mut self, input: Input, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
         let Screen::Article(reading) = &mut self.screen else { return Vec::new() };
-        let pages = reading.layout.pages();
-        let button =
-            |at: Point| reading.painted.buttons.iter().find(|(area, _)| contains(area, at)).map(|(_, button)| *button);
-        let is_closed = |at: Point| reading.painted.close.as_ref().is_some_and(|area| contains(area, at));
-        let page = match input {
-            Input::Gesture(Gesture::Tap(at)) if reading.has_bar => match button(at) {
-                Some(Button::Back) => return self.leave(now, picture, fonts),
-                Some(Button::Size) => return self.resize(picture, fonts),
-                None => {
-                    reading.has_bar = false;
-                    reading.page
-                }
-            },
-            Input::Gesture(Gesture::Tap(at)) if is_closed(at) => return self.leave(now, picture, fonts),
-            Input::Gesture(Gesture::Tap(at)) if at.y < reading.painted.top => {
-                reading.has_bar = true;
-                reading.page
-            }
-            Input::Gesture(Gesture::Tap(at)) if at.x < self.width / 3 => reading.page.saturating_sub(1),
-            Input::Gesture(Gesture::Tap(_)) | Input::Key(Key::Next) => reading.page + 1,
-            Input::Key(Key::Previous) => reading.page.saturating_sub(1),
-            Input::Gesture(swipe) => match swipe.way() {
-                Some(Way::Left) => reading.page + 1,
-                Some(Way::Right) => reading.page.saturating_sub(1),
-                Some(Way::Up) => return self.leave(now, picture, fonts),
-                _ => return Vec::new(),
-            },
-            Input::Key(Key::Power) => return Vec::new(),
+        let (is_brief, made) = match &mut reading.brief {
+            None => (false, reading.pages.take(input, self.width)),
+            Some(Brief::Shown(pages)) => (true, pages.take(input, self.width)),
+            Some(Brief::Missing { painted, .. }) => (true, offered(painted, input)),
         };
-        let is_turn = page != reading.page;
-        if page >= pages || (!is_turn && !matches!(input, Input::Gesture(Gesture::Tap(_)))) {
-            return Vec::new();
+        match (is_brief, made) {
+            (_, Move::Nothing) => Vec::new(),
+            (_, Move::Shown) => {
+                if !is_brief {
+                    self.arrived();
+                }
+                self.paint(now, picture, fonts);
+                vec![self.turn(picture)]
+            }
+            (false, Move::Left | Move::Pressed(Button::Back)) => self.leave(now, picture, fonts),
+            (false, Move::Pressed(Button::Size)) => self.resize(picture, fonts),
+            (false, Move::Pressed(Button::Brief)) => self.open_brief(now, picture, fonts),
+            (true, Move::Pressed(Button::Brief)) => self.ask_brief(now, picture, fonts),
+            (true, Move::Left | Move::Pressed(_)) => {
+                if let Some(reading) = reading_of(&mut self.screen) {
+                    reading.brief = None;
+                }
+                self.paint(now, picture, fonts);
+                vec![self.full(picture)]
+            }
         }
-        reading.has_bar &= !is_turn;
-        reading.page = page;
-        self.arrived();
-        self.paint(now, picture, fonts);
-        vec![self.turn(picture)]
     }
 
     /// Goes back to the front page, the article's progress kept.
@@ -573,13 +677,107 @@ impl View {
         let Screen::Article(reading) = &mut self.screen else { return Vec::new() };
         self.settings.size = (self.settings.size + 1) % SIZES;
         self.look = themes::look(self.settings.theme, self.settings.size);
-        let position = reading.layout.position_of(reading.page);
+        let pages = &mut reading.pages;
+        let position = pages.layout.position_of(pages.page);
         let mut canvas = Canvas { picture, fonts, look: &self.look };
-        let entry = &self.index.entries[reading.at];
-        reading.layout = Layout::new(&mut canvas, entry, &reading.body, Some(&self.patterns), reading.lead.as_ref());
-        reading.page = reading.layout.page_of(position);
-        reading.painted = reading.layout.paint(&mut canvas, reading.page, reading.has_bar);
+        let head = head(&self.index.entries[reading.at]);
+        pages.layout = Layout::new(&mut canvas, &head, &reading.body, Some(&self.patterns), reading.lead.as_ref());
+        pages.page = pages.layout.page_of(position);
+        pages.paint(&mut canvas, &ARTICLE_BAR);
         vec![Step::Write(session::SETTINGS.into(), self.settings.write()), self.full(picture)]
+    }
+
+    /// Shows the open article's brief where one is kept, and the page that offers one where none is.
+    fn open_brief(&mut self, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
+        let Screen::Article(reading) = &mut self.screen else { return Vec::new() };
+        reading.pages.has_bar = false;
+        let entry = self.index.entries.get(reading.at).filter(|entry| entry.has_brief);
+        match entry.and_then(|entry| library::brief_path(&entry.path)) {
+            Some(path) => {
+                self.awaiting = Awaiting::Brief;
+                vec![Step::Read(path)]
+            }
+            None => self.offer(None, false, now, picture, fonts),
+        }
+    }
+
+    /// Shows the page of a brief that is not there: over the article as a new screen, in place of the page before as a turned one.
+    fn offer(
+        &mut self,
+        cause: Option<String>,
+        is_writing: bool,
+        now: &Now,
+        picture: &mut Picture,
+        fonts: &Fonts,
+    ) -> Vec<Step> {
+        let Screen::Article(reading) = &mut self.screen else { return Vec::new() };
+        let is_new = reading.brief.is_none();
+        reading.brief = Some(Brief::Missing { cause, is_writing, painted: Offer::default() });
+        self.paint(now, picture, fonts);
+        vec![if is_new { self.full(picture) } else { self.turn(picture) }]
+    }
+
+    /// Asks for the open article's brief, unless the network is in use.
+    fn ask_brief(&mut self, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
+        let Screen::Article(reading) = &self.screen else { return Vec::new() };
+        let Some(path) = self.index.entries.get(reading.at).map(|entry| entry.path.clone()) else { return Vec::new() };
+        if core::mem::replace(&mut self.is_online, true) {
+            return self.offer(Some(BUSY.into()), false, now, picture, fonts);
+        }
+        let mut steps = self.offer(None, true, now, picture, fonts);
+        steps.push(Step::Brief(path));
+        steps
+    }
+
+    /// Sets the open article's brief, whose file has come, and shows its first page; a file that is not there is a brief that is offered.
+    fn show_brief(&mut self, text: &str, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
+        if text.trim().is_empty() {
+            return self.offer(None, false, now, picture, fonts);
+        }
+        let Screen::Article(reading) = &mut self.screen else { return Vec::new() };
+        let Some(entry) = self.index.entries.get(reading.at) else { return Vec::new() };
+        let mut canvas = Canvas { picture, fonts, look: &self.look };
+        let head = Head { title: &entry.title, source: &entry.source, facts: [BRIEF, &entry.source, &entry.published] };
+        let layout = Layout::new(&mut canvas, &head, text, Some(&self.patterns), None);
+        let painted = layout.paint(&mut canvas, 0, &[]);
+        let is_new = reading.brief.is_none();
+        reading.brief = Some(Brief::Shown(Box::new(Pages { layout, page: 0, has_bar: false, painted })));
+        vec![if is_new { self.full(picture) } else { self.turn(picture) }]
+    }
+
+    /// A brief's request is over: marks the article where it is written, and shows it, or why there is none, on the page that waits for it.
+    fn briefed(&mut self, path: &str, word: &str, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
+        (self.is_online, self.idle_from) = (false, now.up);
+        let (is_written, kept) = (word.is_empty(), library::brief_path(path));
+        let mut steps = Vec::new();
+        if is_written {
+            self.briefs.extend(kept.clone());
+            self.index.entries.iter_mut().filter(|entry| entry.path == path).for_each(|entry| entry.has_brief = true);
+            steps.push(Step::Write(library::INDEX.into(), self.index.write()));
+        }
+        let is_resting = self.dozing_from.is_some() || self.is_delivering;
+        let waiting = reading_of(&mut self.screen).filter(|reading| {
+            let is_its = self.index.entries.get(reading.at).is_some_and(|entry| entry.path == path);
+            is_its && matches!(reading.brief, Some(Brief::Missing { is_writing: true, .. }))
+        });
+        match (waiting, is_resting, is_written) {
+            (None, _, _) => {}
+            // Under the sleep screen nothing is painted: the wake shows the article, or why its brief is not there.
+            (Some(reading), true, true) => reading.brief = None,
+            (Some(reading), true, false) => {
+                let cause = Some(word.into());
+                reading.brief = Some(Brief::Missing { cause, is_writing: false, painted: Offer::default() });
+            }
+            (Some(_), false, true) => {
+                self.awaiting = Awaiting::Brief;
+                steps.extend(kept.map(Step::Read));
+            }
+            (Some(_), false, false) => steps.extend(self.offer(Some(word.into()), false, now, picture, fonts)),
+        }
+        if core::mem::take(&mut self.is_delivering) {
+            steps.extend(self.rest(now));
+        }
+        steps
     }
 
     /// Shows the screen the Kindle went to sleep on, and fetches where the edition's time has passed without a fetch.
@@ -597,7 +795,7 @@ impl View {
     fn deliver(&mut self) -> Vec<Step> {
         (self.dozing_from, self.is_delivering, self.alarm) = (None, true, None);
         let mut steps = vec![Step::Log("edition due".into())];
-        steps.extend((!core::mem::replace(&mut self.is_fetching, true)).then_some(Step::Fetch));
+        steps.extend((!core::mem::replace(&mut self.is_online, true)).then_some(Step::Fetch));
         steps
     }
 
@@ -611,16 +809,36 @@ impl View {
         steps
     }
 
-    /// The steps that suspend the Kindle under its sleep screen with the alarm set for the next edition; a fetch that runs is waited for.
+    /// The steps that suspend the Kindle under its sleep screen with the alarm set for the next edition; what runs on the network is waited for.
     fn rest(&mut self, now: &Now) -> Vec<Step> {
-        if self.is_fetching {
+        if self.is_online {
             self.is_delivering = true;
-            return vec![Step::Log("sleep after the fetch".into())];
+            return vec![Step::Log("sleep once the network is free".into())];
         }
         let (hour, minute) = power::EDITION;
         let alarm = self.settings.zone().next(now.wall.seconds, hour, minute);
         self.alarm = Some(alarm);
         vec![Step::Log(format!("sleep, alarm {alarm}")), Step::Alarm(alarm), Step::Suspend]
+    }
+}
+
+/// What stands over an article's first page.
+fn head(entry: &Entry) -> Head<'_> {
+    Head { title: &entry.title, source: &entry.source, facts: [&entry.author, &entry.source, &entry.published] }
+}
+
+fn reading_of(screen: &mut Screen) -> Option<&mut Reading> {
+    if let Screen::Article(reading) = screen { Some(reading) } else { None }
+}
+
+/// What an input makes of the page of a brief that is not there.
+fn offered(page: &Offer, input: Input) -> Move {
+    let is_in = |area: &Option<crate::gfx::Rect>, at: Point| area.as_ref().is_some_and(|area| contains(area, at));
+    match input {
+        Input::Gesture(Gesture::Tap(at)) if is_in(&page.button, at) => Move::Pressed(Button::Brief),
+        Input::Gesture(Gesture::Tap(at)) if at.y < page.top || is_in(&page.close, at) => Move::Left,
+        Input::Gesture(swipe) if swipe.way() == Some(Way::Up) => Move::Left,
+        _ => Move::Nothing,
     }
 }
 
@@ -640,6 +858,7 @@ mod tests {
     const MORNING: i64 = 1_797_402_600;
     const PATH: &str = "library/aeon/2026-12-14-a.md";
     const LEAD: &str = "library/aeon/2026-12-14-a.lead.png";
+    const KEPT_BRIEF: &str = "library/aeon/2026-12-14-a.brief.md";
 
     struct Bench {
         view: View,
@@ -694,6 +913,15 @@ mod tests {
             let (mut bench, file) = Self::with_article("");
             bench.tap(500, 200);
             bench.feed(Happening::Loaded { path: PATH, bytes: file.as_bytes() }, EVENING, 0);
+            bench
+        }
+
+        /// The same, the page that offers its brief opened from the bar.
+        fn offered() -> Self {
+            let mut bench = Self::reading();
+            bench.tap(500, 40);
+            let steps = bench.tap(535, 60);
+            assert_eq!(steps[1], whole(&bench.picture, Waveform::Gc16, true), "the brief's page is a new screen");
             bench
         }
 
@@ -812,13 +1040,95 @@ mod tests {
     fn bar_goes_back_and_changes_the_size() {
         let mut bench = Bench::reading();
         assert_eq!(bench.tap(500, 40).len(), 3, "a tap in the top band shows the bar");
-        let sized = bench.tap(600, 60);
+        let sized = bench.tap(800, 60);
         assert!(
             matches!(&sized[1], Step::Write(path, settings) if path == session::SETTINGS && settings.contains("size 2")),
-            "the second button sets the next size and keeps it"
+            "the third button sets the next size and keeps it"
         );
         let back = bench.tap(200, 60);
         assert!(matches!(&back[1], Step::Write(path, _) if path == library::INDEX), "the first goes back");
+    }
+
+    #[test]
+    fn brief_is_asked_for_written_and_shown() {
+        let mut bench = Bench::offered();
+        let asked = bench.tap(300, 500);
+        let turned = whole(&bench.picture, Waveform::Reagl, false);
+        assert_eq!(
+            asked[1..3],
+            [turned.clone(), Step::Brief(PATH.into())],
+            "the page's button says the brief is being written, and asks for it"
+        );
+        assert_eq!(bench.tap(300, 500).len(), 2, "while it is written there is nothing to tap");
+        let steps = bench.feed(Happening::Briefed { path: PATH, word: "" }, EVENING, 0);
+        let [Step::Write(_, index), Step::Read(path)] = steps.as_slice() else { panic!("the brief's file: {steps:?}") };
+        assert!(Index::parse(index).entries[0].has_brief, "the article is marked");
+        assert_eq!(path, KEPT_BRIEF, "and its brief is read");
+        let text = "## Thesis\n\nIt holds.\n\n## Points\n\n- One.\n- Two.\n";
+        let shown = bench.feed(Happening::Loaded { path: KEPT_BRIEF, bytes: text.as_bytes() }, EVENING, 0);
+        assert_eq!(shown, [turned], "the brief takes the page's place");
+        let article = whole(&bench.picture, Waveform::Gc16, true);
+        let past = bench.feed(Happening::Request(Input::Key(Key::Next)), EVENING, 0);
+        assert_eq!(past[1], article, "a turn past the brief's last page goes back to the article");
+        bench.tap(500, 40);
+        let again = bench.tap(535, 60);
+        assert_eq!(again[1], Step::Read(KEPT_BRIEF.into()), "a brief that is kept is read, not asked for again");
+        bench.feed(Happening::Loaded { path: KEPT_BRIEF, bytes: text.as_bytes() }, EVENING, 0);
+        bench.tap(500, 40);
+        assert_eq!(bench.tap(200, 60)[1], article, "and its bar goes back to the article");
+    }
+
+    #[test]
+    fn turn_past_an_articles_end_is_the_front_page() {
+        let mut bench = Bench::new();
+        bench.feed(Happening::Listed(&[String::from(PATH)]), EVENING, 0);
+        let file = "---\ntitle: A Piece\nsource: aeon\npublished: 2026-12-14\nwords: 9\n---\n\nOne page of it.\n";
+        bench.feed(Happening::Loaded { path: PATH, bytes: file.as_bytes() }, EVENING, 0);
+        bench.tap(500, 200);
+        bench.feed(Happening::Loaded { path: PATH, bytes: file.as_bytes() }, EVENING, 0);
+        let past = bench.feed(Happening::Request(Input::Key(Key::Next)), EVENING, 0);
+        let Step::Write(path, index) = &past[1] else { panic!("the index is kept: {past:?}") };
+        assert_eq!((path.as_str(), Index::parse(index).entries[0].progress), (library::INDEX, Progress::Read));
+        assert_eq!(past[2], whole(&bench.picture, Waveform::Gc16, true), "past the last page lies the front page");
+    }
+
+    #[test]
+    fn brief_that_fails_says_why() {
+        let mut bench = Bench::offered();
+        bench.tap(300, 500);
+        let steps = bench.feed(Happening::Briefed { path: PATH, word: "OpenAI answered 401." }, EVENING, 0);
+        assert_eq!(steps, [whole(&bench.picture, Waveform::Reagl, false)], "the page says why there is none");
+        let again = bench.tap(300, 500);
+        assert_eq!(again[2], Step::Brief(PATH.into()), "and offers another try");
+
+        let mut busy = Bench::offered();
+        busy.feed(Happening::FetchAsked, EVENING, 0);
+        let refused = busy.tap(300, 500);
+        assert!(!refused.contains(&Step::Brief(PATH.into())), "while a fetch runs no brief is asked for");
+        let again = busy.feed(Happening::FetchAsked, EVENING, 0);
+        assert_eq!(again, [Step::Log("the network is in use".into())], "nor a second fetch");
+
+        let mut asleep = Bench::offered();
+        asleep.tap(300, 500);
+        let slept = asleep.press_power(EVENING, 0);
+        assert_eq!(slept.last(), Some(&Step::Log("sleep once the network is free".into())));
+        let steps = asleep.feed(Happening::Briefed { path: PATH, word: "" }, EVENING + 30, 0);
+        assert_eq!(
+            steps.last(),
+            Some(&Step::Suspend),
+            "a brief that ends under the sleep screen lets the Kindle sleep"
+        );
+    }
+
+    #[test]
+    fn kept_briefs_mark_their_articles() {
+        let mut bench = Bench::new();
+        let files = [String::from(KEPT_BRIEF), String::from(PATH)];
+        bench.feed(Happening::Listed(&files), EVENING, 0);
+        let file = "---\ntitle: A Piece\nsource: aeon\npublished: 2026-12-14\nwords: 9\n---\n\nText.\n";
+        let steps = bench.feed(Happening::Loaded { path: PATH, bytes: file.as_bytes() }, EVENING, 0);
+        let Step::Write(_, index) = &steps[0] else { panic!("the index is kept: {steps:?}") };
+        assert!(Index::parse(index).entries[0].has_brief, "an article whose brief lies beside it is marked");
     }
 
     #[test]
@@ -888,7 +1198,11 @@ mod tests {
         let woken = bench.feed(Happening::Woke, MORNING + 120, 0);
         assert_eq!(woken.last(), Some(&Step::Fetch), "a fetch that reached no network leaves the edition due");
         let slept = bench.press_power(MORNING + 130, 0);
-        assert_eq!(slept.last(), Some(&Step::Log("sleep after the fetch".into())), "a fetch that runs is waited for");
+        assert_eq!(
+            slept.last(),
+            Some(&Step::Log("sleep once the network is free".into())),
+            "a fetch that runs is waited for"
+        );
     }
 
     #[test]
@@ -967,7 +1281,7 @@ mod tests {
         let mut bench = Bench::new();
         assert_eq!(bench.feed(Happening::FetchAsked, EVENING, 0), [Step::Fetch], "a fetch is started");
         let again = bench.feed(Happening::FetchAsked, EVENING, 1);
-        assert_eq!(again, [Step::Log("a fetch runs already".into())], "a second is not, while the first runs");
+        assert_eq!(again, [Step::Log("the network is in use".into())], "a second is not, while the first runs");
         assert_eq!(bench.feed(Happening::Tick, EVENING, idle), [], "the idle time does not sleep a fetch");
         bench.feed(Happening::Fetched, EVENING, idle + 5);
         assert_eq!(

@@ -30,7 +30,7 @@ One fetch, in order, one request at a time:
 4. For each new article: fetch its page, extract it, fetch its lead image, write the image as it came and as the panel shows it ([Network](#network)), write the article ([Library](#library)).
 5. Wi-Fi down: unload the module.
 
-A request that fails is logged with its cause and leaves its article or feed for the next edition; nothing is retried within a fetch. A page that answers without an article in it (a video's, a piece behind a paywall) is remembered and not asked for again. A first fetch takes everything the feeds list.
+A request that never reached its server, the connection having failed before the request was sent whole, is sent once more: the first request after joining a network fails that way now and then. Any other request that fails is logged with its cause and leaves its article or feed for the next edition. A page that answers without an article in it (a video's, a piece behind a paywall) is remembered and not asked for again. A first fetch takes everything the feeds list.
 
 *Measured on the Kindle:* the first fetch took the feeds' 245 items (200 of them n+1's), kept 213 articles with their images in 11 minutes and 362 MB, and peaked at 134 MB of memory; 32 pages held no article. A fetch that finds nothing new is one request a feed, and the three feeds that send an `ETag` answer it with 304. The alarm wakes the Kindle in the second before its time; it fetches under the sleep screen and suspends again.
 
@@ -80,7 +80,7 @@ Nothing is ever deleted. The secrets are plain files; whoever holds the cable re
 
 ## Briefs
 
-A brief is made when the reader taps `Brief` on an article, and kept. It needs the OpenAI key and Wi-Fi; the request brings Wi-Fi up and takes it down again.
+A brief is made when the reader taps `Brief` on an article, and kept. It needs the OpenAI key and Wi-Fi; the request brings Wi-Fi up and takes it down again. The network does one thing at a time: while a fetch runs, the brief's page says so and asks for nothing.
 
 *Checked against the API documentation:* `POST https://api.openai.com/v1/responses` with `Authorization: Bearer KEY`; body fields `model`, `instructions`, `input`, `reasoning: {effort}`, `max_output_tokens`, `store`, and `text: {format: {type: "json_schema", name, strict: true, schema}}` for an answer held to a schema, whose objects name every field in `required` and set `additionalProperties: false`. The answer's text is the `output_text` part of the `message` item in `output`, wherever it stands in that array; `status` is `incomplete` with `incomplete_details.reason` `max_output_tokens` where the limit cut it; `usage` holds `input_tokens`, `output_tokens` and `output_tokens_details.reasoning_tokens`. `GET /v1/models` lists `data[].id`.
 
@@ -107,7 +107,9 @@ The schema, one object:
 | `matters` | why it matters, in two sentences |
 | `quotes` | two or three passages, word for word |
 
-The prompt asks for an analyst's brief for a reader who may not read the piece: plain declarative sentences, no praise, nothing that is not in the text. funcore drops a quote that does not occur in the article's text letter for letter, and writes the brief as Markdown with the model, the effort and the token counts of `usage` in its last line. A request that fails shows its cause on the brief's page: no key, no network, the HTTP status with the API's message, an answer cut by the limit.
+The prompt asks for an analyst's brief for a reader who may not read the piece: plain declarative sentences, no praise, nothing that is not in the text. funcore drops a quote that does not occur in the article's text letter for letter, and writes the brief as Markdown with the model, the effort and the token counts of `usage` in its last line. OpenAI has 600 s to begin its answer, the time after which its own clients give a request up. A request that fails shows its cause on the brief's page with `Try again`: no key, no network, no answer, the HTTP status with the API's message, an answer cut by the limit, a refusal. A request that ends under the sleep screen lets the Kindle suspend; the wake shows the article, or why its brief is not there.
+
+*Measured on the Kindle:* the brief of a piece of 400 words is on the panel about 26 s after the tap, Wi-Fi up and down included; the brief of one of 915 words took 1425 tokens in and 689 out, 158 of them thinking, and fills five pages.
 
 **Models.** Settings lists the ids of `GET /v1/models` that read `gpt-MAJOR[.MINOR]-NAME` with `MAJOR` 6 or more, newest version first. Effort is one of `low`, `medium`, `high`, `xhigh`, `max`, the values the default model's page lists besides `none`; a model that refuses one answers with an error, which the brief's page shows. The brief's language is `English` or `German`, English by default.
 
@@ -134,9 +136,9 @@ Keyboard                 over Wi-Fi's Join
 
 **Front page.** One list of every article, newest first, in pages. A line holds the source and date, the title, the author and the word count, and its marks: unread, begun (with how far), read, has a brief. A tap opens the article at its position. The top band holds the name of the paper in the theme's manner, the date and a way into Settings; the bottom band the page of the list and the count of unread pieces.
 
-**Article.** The first page carries the lead image at the column's width, the headline, the author, the source and the date; the text follows in pages. The bottom band shows the page of the article and the source. A tap in the top band shows the article's bar for as long as it is needed: `Back`, `Brief`, `Text size`.
+**Article.** The first page carries the lead image at the column's width, the headline, the author, the source and the date; the text follows in pages. The bottom band shows the page of the article and the source. A tap in the top band shows the article's bar for as long as it is needed: `Back`, `Brief`, `Text size`. A turn past the last page goes back to the front page.
 
-**Brief.** The brief in pages of its own, in this order: thesis, points, evidence, contested, why it matters, quotes. Where none is kept, the page says what a tap on `Write the brief` will send where, and writes it; while the request runs, the page says so.
+**Brief.** The brief in pages of its own, in this order: thesis, points, evidence, contested, why it matters, quotes. Its bar holds `Back`, and a turn past its last page goes back to the article. Where none is kept, the page says what a tap on `Write the brief` will send where, and writes it; while the request runs, the page says so.
 
 **Quick panel.** A swipe down from the top edge opens it over any screen: the frontlight slider, the battery with whether it charges, the clock, Wi-Fi's state, and the fetch if one runs. The slider's position f from 0 to 1 sets the brightness to 4095·f², so that even steps of the finger look like even steps of light. The level is kept.
 
@@ -149,7 +151,7 @@ Keyboard                 over Wi-Fi's Join
 | Input | On the front page | In an article or brief | Elsewhere |
 |---|---|---|---|
 | tap | opens the line's article | right two thirds: next page; left third: previous page; top band: the bar | activates what it hits |
-| swipe left, swipe right | next, previous page of the list | next, previous page | |
+| swipe left, swipe right | next, previous page of the list | next, previous page; past the last page: back to where the text was opened from | |
 | swipe down from the top edge | the quick panel | the quick panel | the quick panel |
 | swipe up | | back to the front page | closes the panel or the keyboard |
 | page keys | next, previous page of the list | next, previous page | |
@@ -198,6 +200,8 @@ A page turn is a partial update, which leaves a trace of the page before; the si
 ## Wi-Fi
 
 voyagex drives Amazon's own tools, which are on the root filesystem: the driver module with the arguments Amazon's job gives it, `wpa_supplicant` (driver `nl80211`, as Amazon's job starts it) with a configuration written from `secrets/networks`, and `udhcpc` with `device/dhcp.sh`, which sets the address, the route and `/var/run/resolv.conf` (where `/etc/resolv.conf` points). The driver is ready once `wlan0` shows a hardware address of its own, the test of Amazon's scripts; voyagex waits 20 s for that, as they do. impshell talks to `wpa_supplicant` over its control socket: it attaches, asks for scans, and waits up to 30 s for the event that says the link stands. funcore owns the configuration's text and the control messages. *Checked:* the Kindle joins a WPA2 network and takes a lease this way.
+
+Leaving kills `wpa_supplicant`, takes `wlan0` down, unloads the module and then waits 1 s before anything else may use the network: the unload returns while the kernel still probes the emptied slot, and the driver must not be loaded into that ([architecture.md](architecture.md), Device).
 
 Wi-Fi is up only during a fetch and a brief's request. Networks are added from the computer with `vx wifi add SSID` (the passphrase is asked for there) or on the Kindle through `Join another`: a scan, a choice, the keyboard.
 
@@ -251,11 +255,11 @@ funcore's modules stand in layers, each importing only lower ones:
 | `format` | `json`, `html`, `rss`, `markdown` |
 | `net` | `http`, `sntp`, `wpa` (configuration and control messages), `dhcp` (the lease `dhcp.sh` reports) |
 | `input` | `evdev`, `touch` (protocol B to taps and swipes), `keys` |
-| `domain` | `sources`, `reader` (the extractors), `library` (article files, the index), `edition` (a fetch's steps), `brief` (the prompt, the schema, the checks), `settings`, `power` |
+| `domain` | `sources`, `reader` (the extractors), `library` (article files, the index), `work` (the steps and outcomes of work on the network), `edition` (a fetch), `brief` (the prompt, the schema, the checks, a request), `settings`, `power` |
 | `ui` | `look` and `themes/`, `elements/`, `screens/`, `keyboard`, `view` (composition) |
 | `console`, `session` | as now |
 
-A fetch, a brief's request and the interface are state machines in funcore that return their next step as an enum (`edition::Step`: join, sync the clock, get this URL, write this file, leave); impshell does the step and hands back its outcome.
+A fetch, a brief's request and the interface are state machines in funcore that return their next step as an enum (`work::Step`: join, sync the clock, get this URL, post this body, write this file, leave); impshell does the step and hands back its outcome. A fetch and a brief's request are both `work::Work`, and the worker runs either inside `work::Twice`, which sends an unsent request once more.
 
 impshell: `sys`; `display`, `input`, `power` (suspend, alarm, battery, frontlight, governor), `storage`; `wifi`, `net` (sockets, TLS); `console`; `app` (the main loop and its threads); `main`. Threads: the main loop with the interface; one per input device; the console; one worker that runs a fetch or a brief's request, so that the interface never waits on the network.
 

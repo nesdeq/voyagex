@@ -58,6 +58,16 @@ pub fn lead_path(article: &str) -> Option<String> {
     Some([article.strip_suffix(ARTICLE)?, LEAD].concat())
 }
 
+/// The path an article's brief is kept at, from the article's path.
+pub fn brief_path(article: &str) -> Option<String> {
+    Some([article.strip_suffix(ARTICLE)?, BRIEF].concat())
+}
+
+/// Whether a file of the library is a brief.
+pub fn is_brief(path: &str) -> bool {
+    path.ends_with(BRIEF)
+}
+
 /// The ending of the file an image is kept in as it was fetched; none for a kind that is not read.
 pub fn image_ending(image: &[u8]) -> Option<&'static str> {
     match image {

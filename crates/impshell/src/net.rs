@@ -10,7 +10,7 @@ use voyagex_funcore::net::sntp;
 use crate::sys;
 
 /// A server that neither takes nor sends anything for this long is given up.
-const STALL: Duration = Duration::from_secs(30);
+pub const STALL: Duration = Duration::from_secs(30);
 
 /// What every HTTPS request of a fetch shares: the trust anchors and the ciphers.
 pub struct Client {
@@ -28,33 +28,49 @@ impl Client {
         Ok(Self { config: Arc::new(config) })
     }
 
-    /// Gets an address with these headers over a connection of its own and returns the answer.
-    pub fn get(&self, url: &Url, headers: &[(String, String)]) -> io::Result<Response> {
-        let named = |error: io::Error| io::Error::new(error.kind(), format!("{url}: {error}"));
+    /// Sends a request of a method to an address over a connection of its own and returns the answer, which the server may take `patience` to begin.
+    pub fn send(
+        &self,
+        method: &str,
+        url: &Url,
+        headers: &[(String, String)],
+        body: Option<(&str, &[u8])>,
+        patience: Duration,
+    ) -> Result<Response, Lost> {
+        let named = |what: &str, error: io::Error| io::Error::new(error.kind(), format!("{url}: {what}: {error}"));
+        let unsent = |error: io::Error| Lost::Unsent(named("not sent", error));
         let headers: Vec<(&str, &str)> = headers.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
-        let request = http::request("GET", url, &headers, None);
-        let address = (url.host.as_str(), url.port).to_socket_addrs().map_err(named)?.next();
-        let address = address.ok_or_else(|| named(io::Error::other("the name has no address")))?;
-        let mut socket = TcpStream::connect_timeout(&address, STALL).map_err(named)?;
-        socket.set_read_timeout(Some(STALL)).and_then(|()| socket.set_write_timeout(Some(STALL))).map_err(named)?;
+        let request = http::request(method, url, &headers, body);
+        let address = (url.host.as_str(), url.port).to_socket_addrs().map_err(unsent)?.next();
+        let address = address.ok_or_else(|| unsent(io::Error::other("the name has no address")))?;
+        let mut socket = TcpStream::connect_timeout(&address, STALL).map_err(unsent)?;
+        socket.set_read_timeout(Some(patience)).and_then(|()| socket.set_write_timeout(Some(STALL))).map_err(unsent)?;
         let mut answer = Vec::new();
-        if url.is_secure {
-            let name = url.host.clone().try_into().map_err(|error| named(io::Error::other(error)))?;
-            let mut session =
-                ClientConnection::new(self.config.clone(), name).map_err(|error| named(io::Error::other(error)))?;
+        let read = if url.is_secure {
+            let name = url.host.clone().try_into().map_err(|error| unsent(io::Error::other(error)))?;
+            let session = ClientConnection::new(self.config.clone(), name);
+            let mut session = session.map_err(|error| unsent(io::Error::other(error)))?;
             let mut stream = Stream::new(&mut session, &mut socket);
-            stream.write_all(&request).map_err(named)?;
+            stream.write_all(&request).map_err(unsent)?;
             match stream.read_to_end(&mut answer) {
                 // Many servers close without the TLS farewell; what came is then the answer.
-                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof && !answer.is_empty() => {}
-                read => drop(read.map_err(named)?),
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof && !answer.is_empty() => Ok(()),
+                read => read.map(drop),
             }
         } else {
-            socket.write_all(&request).map_err(named)?;
-            socket.read_to_end(&mut answer).map_err(named)?;
-        }
-        Response::parse(&answer).map_err(|_| named(io::Error::other("the answer is no HTTP response")))
+            socket.write_all(&request).map_err(unsent)?;
+            socket.read_to_end(&mut answer).map(drop)
+        };
+        let unanswered = |error: io::Error| Lost::Unanswered(named("no answer", error));
+        read.map_err(unanswered)?;
+        Response::parse(&answer).map_err(|_| unanswered(io::Error::other("the answer is no HTTP response")))
     }
+}
+
+/// A request that brought no answer, with why: lost before it was sent whole, or after.
+pub enum Lost {
+    Unsent(io::Error),
+    Unanswered(io::Error),
 }
 
 /// Asks a time server for the time and sets the system's clock and the hardware clock by it.

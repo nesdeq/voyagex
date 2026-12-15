@@ -5,3 +5,4 @@ pub mod power;
 pub mod reader;
 pub mod settings;
 pub mod sources;
+pub mod work;

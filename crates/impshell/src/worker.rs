@@ -2,19 +2,23 @@ use std::collections::VecDeque;
 use std::io;
 use std::sync::mpsc::Sender;
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use voyagex_funcore::domain::edition::{self, Fetch, Outcome, Step};
-use voyagex_funcore::session;
+use voyagex_funcore::domain::work::{Outcome, Step, Twice, Work};
+use voyagex_funcore::net::http::Response;
 
-use crate::net::{self, Client};
+use crate::net::{self, Client, Lost};
 use crate::{Message, storage, sys, wifi};
 
-/// Starts the thread that runs a fetch for a panel of a width and tells the main loop once it is over.
-pub fn start(messages: Sender<Message>, width: usize) -> io::Result<()> {
+/// Starts the thread that does a piece of work on the network and hands the main loop the message its word makes.
+pub fn start(
+    messages: Sender<Message>,
+    work: impl Work + Send + 'static,
+    done: Box<dyn FnOnce(String) -> Message + Send>,
+) -> io::Result<()> {
     thread::Builder::new().name("worker".into()).spawn(move || {
-        fetch(width);
-        let _ = messages.send(Message::Fetched);
+        let word = run(&mut Twice::new(work));
+        let _ = messages.send(done(word));
     })?;
     Ok(())
 }
@@ -23,12 +27,26 @@ fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64
 }
 
-/// Does a fetch's steps one after the other, each with the outcome of the one before.
-fn fetch(width: usize) {
+/// Logs why a request brought no answer, and gives the work its outcome.
+fn sent(answer: &Option<Result<Response, Lost>>) -> Outcome<'_> {
+    match answer {
+        Some(Ok(response)) => Outcome::Got(Some(response)),
+        Some(Err(Lost::Unsent(error))) => {
+            eprintln!("{error}");
+            Outcome::Unsent
+        }
+        Some(Err(Lost::Unanswered(error))) => {
+            eprintln!("{error}");
+            Outcome::Got(None)
+        }
+        None => Outcome::Got(None),
+    }
+}
+
+/// Does the work's steps one after the other, each with the outcome of the one before, and returns its word.
+fn run(work: &mut dyn Work) -> String {
     let client = sys::report(Client::new());
-    let text = |path: &str| sys::report(storage::text(path)).unwrap_or_default();
-    let mut fetch = Fetch::new(&text(edition::FEEDS), &text(session::SETTINGS), width);
-    let mut steps = VecDeque::from(fetch.step(Outcome::Begun));
+    let mut steps = VecDeque::from(work.step(Outcome::Begun));
     while let Some(step) = steps.pop_front() {
         let next = match step {
             Step::Log(line) => {
@@ -37,16 +55,22 @@ fn fetch(width: usize) {
             }
             Step::Join => {
                 let address = sys::report(wifi::join());
-                address.iter().for_each(|address| println!("fetch: joined as {address}"));
-                fetch.step(Outcome::Joined(address.is_some()))
+                address.iter().for_each(|address| println!("joined as {address}"));
+                work.step(Outcome::Joined(address.is_some()))
             }
             Step::Clock => {
                 let is_set = sys::report(net::set_clock()).is_some();
-                fetch.step(Outcome::ClockSet { is_set, now: now() })
+                work.step(Outcome::ClockSet { is_set, now: now() })
             }
             Step::Get { url, headers } => {
-                let response = client.as_ref().and_then(|client| sys::report(client.get(&url, &headers)));
-                fetch.step(Outcome::Got(response.as_ref()))
+                let answer = client.as_ref().map(|client| client.send("GET", &url, &headers, None, net::STALL));
+                work.step(sent(&answer))
+            }
+            Step::Post { url, headers, kind, body, patience } => {
+                let patience = Duration::from_secs(patience);
+                let answer =
+                    client.as_ref().map(|client| client.send("POST", &url, &headers, Some((kind, &body)), patience));
+                work.step(sent(&answer))
             }
             Step::Write { path, bytes } => {
                 sys::report(storage::write(&path, &bytes));
@@ -54,10 +78,11 @@ fn fetch(width: usize) {
             }
             Step::Leave => {
                 wifi::leave();
-                fetch.step(Outcome::Left { now: now() })
+                work.step(Outcome::Left { now: now() })
             }
-            Step::Done => return,
+            Step::Done(word) => return word,
         };
         steps.extend(next);
     }
+    String::new()
 }

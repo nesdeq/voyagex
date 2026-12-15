@@ -29,6 +29,8 @@ const POLL: Duration = Duration::from_millis(100);
 const DRIVER_WAIT: Duration = Duration::from_secs(20);
 /// Two rounds of the supplicant's scan (5 s) and authentication (10 s).
 const LINK_WAIT: Duration = Duration::from_secs(30);
+/// The time Amazon's board code gives the slot to power down: the kernel still probes the emptied slot when an unload returns, and a load must not meet that.
+const SETTLE: Duration = Duration::from_secs(1);
 
 /// Waits until a check holds, looking every `POLL`, and fails with what was waited for once the wait is over.
 fn wait_for(what: &str, wait: Duration, mut holds: impl FnMut() -> bool) -> io::Result<()> {
@@ -89,11 +91,12 @@ fn link(control: &UnixDatagram, remote: &Path) -> io::Result<()> {
     }
 }
 
-/// Lets go of the network and unloads the driver; an interface that never came up has nothing to let go of.
+/// Lets go of the network, unloads the driver and waits for the slot to settle; an interface that never came up has nothing to let go of.
 pub fn leave() {
     if Path::new(ADDRESS).exists() {
         sys::report(sys::run("killall", &[SUPPLICANT]));
         sys::report(sys::run("ifconfig", &[INTERFACE, "down"]));
     }
     sys::report(sys::run("modprobe", &["-r", MODULE]));
+    thread::sleep(SETTLE);
 }

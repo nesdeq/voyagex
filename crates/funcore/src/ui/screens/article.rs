@@ -4,7 +4,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use crate::domain::library::{Entry, Position};
+use crate::domain::library::Position;
 use crate::format::markdown::{self, Block, Kind, Style};
 use crate::gfx::Rect;
 use crate::gfx::dither::dither;
@@ -29,11 +29,19 @@ const CAPITAL_LEAST: usize = 300;
 const CAP_TENTHS: i32 = 7;
 const BUTTON_WIDTH: i32 = 3 * TARGET;
 
-/// What a tap on the article's bar asks for.
+/// What a tap on the bar over a page asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Button {
     Back,
+    Brief,
     Size,
+}
+
+/// What stands over a text's first page: its headline, and the facts of its byline, of which an empty one is left out.
+pub struct Head<'a> {
+    pub title: &'a str,
+    pub source: &'a str,
+    pub facts: [&'a str; 3],
 }
 
 /// A line of the article, set.
@@ -43,7 +51,7 @@ struct Line {
     inset: i32,
 }
 
-/// An article set in a look: its lines in pages.
+/// An article or a brief set in a look: its lines in pages.
 pub struct Layout {
     blocks: Vec<Block>,
     lines: Vec<Line>,
@@ -82,16 +90,16 @@ fn frame<'a>(canvas: &Canvas, layout_title: &'a str, source: &'a str, foot: &'a 
 }
 
 impl Layout {
-    /// Sets an article's body in the canvas's look, hyphenated by the patterns where the look justifies, under its lead picture where it has one.
+    /// Sets a body of Markdown in the canvas's look under its head, hyphenated by the patterns where the look justifies, and under its lead picture where it has one.
     pub fn new(
         canvas: &mut Canvas,
-        entry: &Entry,
+        head: &Head,
         body: &str,
         patterns: Option<&Patterns>,
         lead: Option<&Picture>,
     ) -> Self {
         let look = canvas.look;
-        let content = canvas.frame(&frame(canvas, &entry.title, &entry.source, "")).content;
+        let content = canvas.frame(&frame(canvas, head.title, head.source, "")).content;
         let em = i32::from(look.regular.em);
         let mut blocks = markdown::parse(body);
         let (mut lines, mut rows, mut capital) = (Vec::new(), Vec::new(), None);
@@ -142,20 +150,17 @@ impl Layout {
                 });
             }
         }
-        let head = canvas.wrapped(look.headline, &entry.title, content.width, usize::MAX);
-        let facts = [entry.author.as_str(), entry.source.as_str(), entry.published.as_str()];
-        let facts: Vec<&str> = facts.into_iter().filter(|fact| !fact.is_empty()).collect();
-        let byline = canvas.label(&facts.join(&format!(" {DOT} ")));
+        let facts: Vec<&str> = head.facts.into_iter().filter(|fact| !fact.is_empty()).collect();
         let mut layout = Self {
             blocks,
             lines,
             rows,
             pages: Vec::new(),
             lead: None,
-            head,
-            byline,
-            title: entry.title.clone(),
-            source: entry.source.clone(),
+            head: canvas.wrapped(look.headline, head.title, content.width, usize::MAX),
+            byline: canvas.label(&facts.join(&format!(" {DOT} "))),
+            title: head.title.into(),
+            source: head.source.into(),
             capital,
         };
         // The picture takes the column's width, or as much of it as leaves the headline its place on the page.
@@ -210,8 +215,8 @@ impl Layout {
         }
     }
 
-    /// Paints a page, with the article's bar over its top where that is shown.
-    pub fn paint(&self, canvas: &mut Canvas, page: usize, has_bar: bool) -> Painted {
+    /// Paints a page, with a bar of these buttons over its top where there are any.
+    pub fn paint(&self, canvas: &mut Canvas, page: usize, bar: &[(Button, &str)]) -> Painted {
         let look = canvas.look;
         let page = page.min(self.pages.len() - 1);
         let turn = format!("{} / {}", page + 1, self.pages.len());
@@ -253,18 +258,20 @@ impl Layout {
             y += row.height;
         }
         let mut buttons = Vec::new();
-        if has_bar {
-            canvas.fill(&Rect { left: 0, top: 0, width: canvas.area().width, height: content.top }, look.ground);
-            for (place, (button, word)) in [(Button::Back, "Back"), (Button::Size, "Text size")].into_iter().enumerate()
-            {
+        if !bar.is_empty() {
+            let width = canvas.area().width;
+            canvas.fill(&Rect { left: 0, top: 0, width, height: content.top }, look.ground);
+            let count = bar.len() as i32;
+            let each = ((width - 2 * look.margin - (count - 1) * PAD) / count).min(BUTTON_WIDTH);
+            for (place, (button, word)) in bar.iter().enumerate() {
                 let area = Rect {
-                    left: look.margin + place as i32 * (BUTTON_WIDTH + PAD),
+                    left: look.margin + place as i32 * (each + PAD),
                     top: (content.top - TARGET) / 2,
-                    width: BUTTON_WIDTH,
+                    width: each,
                     height: TARGET,
                 };
                 canvas.button(&area, word);
-                buttons.push((area, button));
+                buttons.push((area, *button));
             }
         }
         Painted { top: content.top, close: framed.close, buttons, has_picture: page == 0 && self.lead.is_some() }

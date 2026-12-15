@@ -1,11 +1,14 @@
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::domain::library;
 use crate::domain::settings::{Language, Settings};
+use crate::domain::work::{Outcome, Step, Work};
 use crate::format::json::{self, Value};
 use crate::format::markdown;
+use crate::net::http::{Response, Url};
 
 /// The path in the home of the OpenAI API key.
 pub const KEY: &str = "secrets/openai";
@@ -14,8 +17,15 @@ pub const ENDPOINT: &str = "https://api.openai.com/v1/responses";
 pub const JSON: &str = "application/json";
 /// The tokens a request may spend on thinking and its answer: what OpenAI's reasoning guide advises to reserve.
 const MOST_TOKENS: f64 = 25_000.0;
+/// The seconds OpenAI may take to begin its answer: the time after which its own clients give a request up.
+const PATIENCE: u64 = 600;
 const OK: u16 = 200;
 const SCHEMA: &str = "brief";
+const NO_KEY: &str = "No OpenAI key is kept. Give one from the computer: vx key openai";
+const NO_NETWORK: &str = "No known Wi-Fi network took the Kindle in.";
+const NO_ANSWER: &str = "OpenAI did not answer.";
+const UNREAD: &str = "OpenAI\u{2019}s answer is not read.";
+const EMPTY: &str = "OpenAI\u{2019}s answer holds no brief.";
 const INSTRUCTIONS: &str = "You write a brief of the article the user sends, for a reader who may never read the article itself. Write as an analyst: plain declarative sentences, no praise, no filler, and nothing the article does not say. thesis: the article's claim in one sentence. points: its argument in four to six points, one sentence each. evidence: the facts, numbers and studies the argument rests on. contested: what in it is disputed, weak or left out. matters: why it matters, in two sentences. quotes: two or three passages copied from the article word for word, in the article's own language. Write everything but the quotes in ";
 
 /// How a part of a brief is set.
@@ -102,7 +112,7 @@ pub fn brief(status: u16, answer: &str, settings: &Settings, article: &str) -> R
             None => format!("OpenAI answered {status}."),
         });
     }
-    let answer = answer.as_ref().ok_or("OpenAI's answer is not read.")?;
+    let answer = answer.as_ref().ok_or(UNREAD)?;
     if let Some(reason) = told(&["incomplete_details", "reason"]) {
         return Err(format!("The answer was cut short: {reason}."));
     }
@@ -122,7 +132,7 @@ pub fn brief(status: u16, answer: &str, settings: &Settings, article: &str) -> R
             _ => {}
         }
     }
-    let parts = written.and_then(json::parse).ok_or("OpenAI's answer holds no brief.")?;
+    let parts = written.and_then(json::parse).ok_or(EMPTY)?;
     let (_, text) = library::split(article).unwrap_or_default();
     let article: Vec<String> = markdown::parse(text).into_iter().map(|block| block.text).collect();
     let headings = usize::from(settings.language == Language::German);
@@ -145,7 +155,7 @@ pub fn brief(status: u16, answer: &str, settings: &Settings, article: &str) -> R
         }
     }
     if markdown.is_empty() {
-        return Err("OpenAI's answer holds no brief.".into());
+        return Err(EMPTY.into());
     }
     let tokens = |path: &[&str]| path.iter().try_fold(answer, |value, name| value.get(name)).and_then(Value::as_number);
     let (taken, given) = (tokens(&["usage", "input_tokens"]), tokens(&["usage", "output_tokens"]));
@@ -159,6 +169,70 @@ pub fn brief(status: u16, answer: &str, settings: &Settings, article: &str) -> R
         count(given),
         count(thought)
     ))
+}
+
+/// A brief being asked for: a state machine that asks for one effect at a time.
+pub struct Request {
+    key: String,
+    settings: Settings,
+    /// The article's file, and the path its brief is kept at.
+    article: String,
+    path: String,
+    /// Why there is no brief, once that is so.
+    cause: Option<String>,
+}
+
+impl Request {
+    /// The request for a brief of the article at a path, from the key's file, the settings' file and the article's.
+    pub fn new(key: &str, settings: &str, article: &str, path: &str) -> Self {
+        Self {
+            key: key.trim().into(),
+            settings: Settings::parse(settings),
+            article: article.into(),
+            path: library::brief_path(path).unwrap_or_default(),
+            cause: None,
+        }
+    }
+}
+
+impl Work for Request {
+    fn step(&mut self, outcome: Outcome) -> Vec<Step> {
+        match (outcome, Url::parse(ENDPOINT)) {
+            (Outcome::Begun, _) if self.key.is_empty() => vec![Step::Done(NO_KEY.into())],
+            (Outcome::Begun, _) => vec![Step::Log("brief begins".into()), Step::Join],
+            (Outcome::Joined(true), Some(url)) => {
+                let (headers, body) = request(&self.key, &self.settings, &self.article);
+                vec![Step::Post { url, headers, kind: JSON, body, patience: PATIENCE }]
+            }
+            (Outcome::Joined(_), _) => {
+                self.cause = Some(NO_NETWORK.into());
+                vec![Step::Leave]
+            }
+            (Outcome::Got(response), _) => {
+                let text = |response: &Response| String::from_utf8_lossy(&response.body).into_owned();
+                let made = match response {
+                    Some(response) => brief(response.status, &text(response), &self.settings, &self.article),
+                    None => Err(NO_ANSWER.into()),
+                };
+                match made {
+                    Ok(markdown) => {
+                        vec![Step::Write { path: self.path.clone(), bytes: markdown.into_bytes() }, Step::Leave]
+                    }
+                    Err(cause) => {
+                        self.cause = Some(cause);
+                        vec![Step::Leave]
+                    }
+                }
+            }
+            (Outcome::Unsent, _) => self.step(Outcome::Got(None)),
+            (Outcome::ClockSet { .. }, _) => vec![Step::Leave],
+            (Outcome::Left { .. }, _) => {
+                let word = self.cause.take().unwrap_or_default();
+                let told = if word.is_empty() { "written" } else { word.as_str() };
+                vec![Step::Log(format!("brief ends: {told}")), Step::Done(word)]
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -266,7 +340,42 @@ mod tests {
         );
         let no = "{\"status\": \"completed\", \"output\": [{\"type\": \"message\", \"content\": [{\"type\": \"refusal\", \"refusal\": \"No.\"}]}]}";
         assert_eq!(brief(200, no, &settings, ARTICLE), Err("The model refused: No.".into()));
-        assert_eq!(brief(200, "{}", &settings, ARTICLE), Err("OpenAI's answer holds no brief.".into()));
-        assert_eq!(brief(200, "not JSON", &settings, ARTICLE), Err("OpenAI's answer is not read.".into()));
+        assert_eq!(brief(200, "{}", &settings, ARTICLE), Err(EMPTY.into()));
+        assert_eq!(brief(200, "not JSON", &settings, ARTICLE), Err(UNREAD.into()));
+    }
+
+    const PATH: &str = "library/aeon/2026-12-14-the-long-way-round.md";
+
+    #[test]
+    fn request_runs_to_a_written_brief() {
+        let mut request = Request::new("sk-test\n", "", ARTICLE, PATH);
+        assert_eq!(request.step(Outcome::Begun), [Step::Log("brief begins".into()), Step::Join]);
+        let steps = request.step(Outcome::Joined(true));
+        let [Step::Post { url, headers, kind, patience, .. }] = steps.as_slice() else { panic!("a post: {steps:?}") };
+        assert_eq!((url.to_string().as_str(), *kind, *patience), (ENDPOINT, JSON, 600), "to OpenAI, with ten minutes");
+        assert_eq!(headers[0].1, "Bearer sk-test");
+        let parts = Value::object([("thesis", Value::text("Rivers win slowly."))]);
+        let answered = Response { status: 200, headers: Vec::new(), body: answer(&parts).into_bytes() };
+        let steps = request.step(Outcome::Got(Some(&answered)));
+        let [Step::Write { path, bytes }, Step::Leave] = steps.as_slice() else { panic!("a brief's file: {steps:?}") };
+        assert_eq!(path, "library/aeon/2026-12-14-the-long-way-round.brief.md", "the brief goes beside its article");
+        assert!(String::from_utf8_lossy(bytes).starts_with("## Thesis\n\nRivers win slowly.\n\n"));
+        let ended = [Step::Log("brief ends: written".into()), Step::Done(String::new())];
+        assert_eq!(request.step(Outcome::Left { now: 0 }), ended, "a brief that is written ends without a word");
+    }
+
+    #[test]
+    fn request_ends_with_why_it_failed() {
+        let mut request = Request::new("", "", ARTICLE, PATH);
+        assert_eq!(request.step(Outcome::Begun), [Step::Done(NO_KEY.into())], "without a key nothing is asked");
+        let mut request = Request::new("sk-test", "", ARTICLE, PATH);
+        request.step(Outcome::Begun);
+        assert_eq!(request.step(Outcome::Joined(false)), [Step::Leave], "without a network nothing is sent");
+        let ended = [Step::Log(format!("brief ends: {NO_NETWORK}")), Step::Done(NO_NETWORK.into())];
+        assert_eq!(request.step(Outcome::Left { now: 0 }), ended);
+        let mut request = Request::new("sk-test", "", ARTICLE, PATH);
+        request.step(Outcome::Joined(true));
+        assert_eq!(request.step(Outcome::Got(None)), [Step::Leave], "an answer that never came");
+        assert_eq!(request.step(Outcome::Left { now: 0 }).last(), Some(&Step::Done(NO_ANSWER.into())));
     }
 }

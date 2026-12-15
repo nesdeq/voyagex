@@ -4,9 +4,11 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fs, io};
 
+use voyagex_funcore::domain::brief::{self, Request};
+use voyagex_funcore::domain::edition::{self, Fetch};
+use voyagex_funcore::domain::library;
 use voyagex_funcore::domain::power::GOVERNOR;
 use voyagex_funcore::domain::settings::Theme;
-use voyagex_funcore::domain::{edition, library};
 use voyagex_funcore::gfx::WHITE;
 use voyagex_funcore::gfx::face::{self, Fonts};
 use voyagex_funcore::gfx::picture::Picture;
@@ -20,6 +22,12 @@ use crate::sys::report;
 use crate::{Message, console, input, power, storage, sys, worker};
 
 const KERNEL_RELEASE: &str = "/proc/sys/kernel/osrelease";
+const NO_THREAD: &str = "The Kindle could not start the request.";
+
+/// The text of a file in the home, empty where it is not read.
+fn text(path: &str) -> String {
+    report(storage::text(path)).unwrap_or_default()
+}
 
 /// The interface with what its steps act on.
 struct App {
@@ -92,10 +100,23 @@ impl App {
                     report(storage::write(&path, text.as_bytes()));
                     Vec::new()
                 }
-                Step::Fetch => match report(worker::start(self.messages.clone(), self.picture.width())) {
-                    Some(()) => Vec::new(),
-                    None => self.tell(Happening::Fetched),
-                },
+                Step::Fetch => {
+                    let fetch = Fetch::new(&text(edition::FEEDS), &text(session::SETTINGS), self.picture.width());
+                    let done = Box::new(|_| Message::Fetched);
+                    match report(worker::start(self.messages.clone(), fetch, done)) {
+                        Some(()) => Vec::new(),
+                        None => self.tell(Happening::Fetched),
+                    }
+                }
+                Step::Brief(path) => {
+                    let request = Request::new(&text(brief::KEY), &text(session::SETTINGS), &text(&path), &path);
+                    let article = path.clone();
+                    let done = Box::new(move |word| Message::Briefed(article, word));
+                    match report(worker::start(self.messages.clone(), request, done)) {
+                        Some(()) => Vec::new(),
+                        None => self.tell(Happening::Briefed { path: &path, word: NO_THREAD }),
+                    }
+                }
                 Step::End(ending) => return Ok(Some(ending)),
             };
             steps.extend(next);
@@ -130,7 +151,6 @@ pub fn run() -> io::Result<Ending> {
     let display = Display::open()?;
     let geometry = display.geometry();
     println!("{geometry}");
-    let text = |path: &str| report(storage::text(path)).unwrap_or_default();
     let hyphen = |name: &str| text(&format!("{}/{name}", session::HYPHEN));
     let setup = Setup {
         settings: &text(session::SETTINGS),
@@ -171,7 +191,7 @@ pub fn run() -> io::Result<Ending> {
                 return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "every sender ended"));
             }
         };
-        let is_from_outside = !matches!(message, None | Some(Message::Fetched));
+        let is_from_outside = !matches!(message, None | Some(Message::Fetched | Message::Briefed(..)));
         if is_from_outside && proof.give() {
             match fs::remove_file(&tries) {
                 Ok(()) => println!("session reached"),
@@ -180,6 +200,7 @@ pub fn run() -> io::Result<Ending> {
                 Err(error) => eprintln!("{}", sys::at(&tries)(error)),
             }
         }
+        let (article, word);
         let happening = match message {
             None => Happening::Tick,
             Some(Message::Event(device, event)) => match kinds[device] {
@@ -193,6 +214,10 @@ pub fn run() -> io::Result<Ending> {
             Some(Message::Request) => continue,
             Some(Message::Fetch) => Happening::FetchAsked,
             Some(Message::Fetched) => Happening::Fetched,
+            Some(Message::Briefed(of, said)) => {
+                (article, word) = (of, said);
+                Happening::Briefed { path: &article, word: &word }
+            }
             Some(Message::End(ending)) => {
                 app.feed(Happening::Leaving)?;
                 return Ok(ending);

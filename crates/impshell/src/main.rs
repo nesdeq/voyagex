@@ -28,6 +28,8 @@ enum Message {
     Fetch,
     /// The worker's fetch is over.
     Fetched,
+    /// The worker's request for the brief of the article at this path is over, with this word.
+    Briefed(String, String),
     /// The console was asked to end the session.
     End(Ending),
 }

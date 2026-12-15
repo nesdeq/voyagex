@@ -32,7 +32,7 @@ Rules for every change:
 | Display | `/dev/fb0`, `mxc_epdc_fb` | 1072x1448 visible, stride 1088, one gray byte per pixel (0 is black), rotate 3. A picture shows on `MXCFB_SEND_UPDATE` (`_IOW('F', 0x2E)`, the 72-byte `mxcfb_update_data` with Amazon's two histogram waveforms); `MXCFB_WAIT_FOR_UPDATE_COMPLETE` (`_IOWR('F', 0x2F)`) returns when it is up |
 | Touch | `/dev/input/event1`, `cyttsp4_mt` | multi-touch protocol B: `ABS_MT_SLOT`, `ABS_MT_TRACKING_ID`, `ABS_MT_POSITION_X` and `_Y` in display pixels, `BTN_TOUCH` |
 | Page keys | `/dev/input/event2`, `fsr_keypad` | four pressure sensors, `KEY_PAGEUP` (104) and `KEY_PAGEDOWN` (109). The driver sends keys, each with a haptic click, only after `KEYPAD_IOCTL_EVENT_ENABLE` (`_IOW('B', 0x03, u32)`) on `/dev/keypad`, which impshell does at start. A squeeze also shows up as a touch within 13 px of the screen's edge |
-| Power key | `/dev/input/event0`, `max77696-onkey` | `KEY_POWER` (116); wakes the Kindle from suspend, and the waking press arrives as an event |
+| Power key | `/dev/input/event0`, `max77696-onkey` | `KEY_POWER` (116); wakes the Kindle from suspend, and the waking press arrives as an event. Held for 12 s (the board file's `manual_reset_time`) it restarts the Kindle whatever runs |
 | Frontlight | `/sys/class/backlight/max77696-bl/brightness` | 0 to 4095, 512 after boot |
 | Battery | `/sys/class/power_supply/max77696-battery/uevent` | capacity in percent, mV, mA, temperature |
 | Cable | `/sys/devices/system/wario_charger/wario_charger0/connected` | 1 while a USB cable is plugged in, 0 without |
@@ -42,7 +42,7 @@ Rules for every change:
 | CPU frequency | `/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor` | `performance` from Amazon's `system` job; voyagex writes `ondemand` at start |
 | Watchdog | none in userspace | 60 s hardware watchdog that the kernel itself pings every 15 s: it catches a hung kernel, not a hung session |
 | USB | modules `g_file_storage`, `g_serial`, `g_ether` on `arcotg_udc` | one gadget at a time |
-| Wi-Fi | modules `ath6kl_sdio`, `cfg80211` (AR6003, nl80211) | Amazon loads them with `recovery_enable=1 suspend_mode=1 board_data_file=/opt/ar6k/target/AR6003/hw2.1.1/bin/AR6003_wfo_calfile.bin`; `wlan0` appears about 1 s after the load and is ready once `/sys/class/net/wlan0/address` is no longer all zeroes. `wpa_supplicant -D nl80211` and busybox `udhcpc` join a network without any of Amazon's daemons |
+| Wi-Fi | modules `ath6kl_sdio`, `cfg80211` (AR6003, nl80211) | Amazon loads them with `recovery_enable=1 suspend_mode=1 board_data_file=/opt/ar6k/target/AR6003/hw2.1.1/bin/AR6003_wfo_calfile.bin`; `wlan0` appears about 1 s after the load and is ready once `/sys/class/net/wlan0/address` is no longer all zeroes. `wpa_supplicant -D nl80211` and busybox `udhcpc` join a network without any of Amazon's daemons. The load powers the chip and has the kernel find it as an SDIO card on `mmc1`; the unload cuts the power and returns once one of its looks, 100 ms apart and ten at most, finds the slot unpowered, while the kernel still probes the emptied slot at four clock rates (0.33 s in the boot log). voyagex waits 1 s after an unload, the time Amazon's board code gives the slot ([Unverified](#unverified)) |
 | Haptics, light sensor, cover sensor | `/dev/haptic`, `/dev/als`, `/dev/hall` | present |
 
 Storage, eMMC `mmcblk0`:
@@ -113,7 +113,7 @@ The console is a root shell for whoever holds the cable.
 ```
 crates/funcore    decisions and formats; tested on the host
 crates/funcore/assets/pictures  the pictures the decoders' tests read, written by scripts/testpictures.py
-crates/impshell   the voyagex binary: sys (ioctl, programs), display, input, power, storage, wifi, net (sockets, TLS), worker (a fetch's thread), console, app (the main loop), main
+crates/impshell   the voyagex binary: sys (ioctl, programs), display, input, power, storage, wifi, net (sockets, TLS), worker (the thread of a fetch or of a brief's request), console, app (the main loop), main
 crates/flasher    vx: port (serial console), push (file transfer), fonts (the strikes' baker), setup (networks, the clock, the API key), main (commands)
 device/           voyagex.conf (the upstart job), start.sh, dhcp.sh (run by the DHCP client), install.sh, uninstall.sh
 tools/rustc-remap the compiler wrapper that keeps this computer's paths out of what is built
@@ -126,7 +126,7 @@ hyphen/           the fetched hyphenation patterns; not in the repository
 fixtures/library  articles of filler text in the library's form, one with a drawn lead image, for the host renderer and for trying the reader
 ```
 
-On the Kindle's userstore, in `voyagex/`: `voyagex` (the binary), `start.sh`, `dhcp.sh`, `voyagex.conf` (the job as installed), `boot` (the flag), `tries` (the count), `log` and `log.1` (this boot's sessions and the boot's before), `fonts/` (the strikes), `hyphen/` (the patterns), `library/` (the articles and their lead images), `state/` (`settings`, `index`, `feeds`, `edition`), `secrets/` (`networks`: the Wi-Fi networks' names and passphrases; `openai`: the API key; both in the clear). On its root filesystem: `/etc/upstart/voyagex.conf`, nothing else.
+On the Kindle's userstore, in `voyagex/`: `voyagex` (the binary), `start.sh`, `dhcp.sh`, `voyagex.conf` (the job as installed), `boot` (the flag), `tries` (the count), `log` and `log.1` (this boot's sessions and the boot's before), `fonts/` (the strikes), `hyphen/` (the patterns), `library/` (the articles, their lead images and their briefs), `state/` (`settings`, `index`, `feeds`, `edition`), `secrets/` (`networks`: the Wi-Fi networks' names and passphrases; `openai`: the API key; both in the clear). On its root filesystem: `/etc/upstart/voyagex.conf`, nothing else.
 
 ## Build
 
@@ -176,6 +176,8 @@ A push sends the file as base64 in `sh` requests to a `.new` file beside its pla
 |---|---|---|
 | the binary crashes or does not start | the rescue, at once | `vx flash` |
 | the binary hangs, its console dead | nothing, until the Kindle is restarted by force three times; then the rescue | `vx flash` |
+| a command run over the console hangs | the console is dead and the interface goes on | hold the power key for 12 s; the Kindle boots into voyagex |
+| the Wi-Fi driver's load or unload hangs | the fetch or brief never ends: no other runs, and the Kindle stays awake under its sleep screen | hold the power key for 12 s |
 | `start.sh` is broken or missing | the task ends, Amazon's interface boots | `vx install` on the USB drive, restart |
 | the kernel hangs | the hardware watchdog resets the Kindle | |
 
@@ -194,7 +196,9 @@ cargo build --release -p voyagex-impshell --target armv7-unknown-linux-musleabih
 ## Unverified
 
 - The `poweroff` and `stock` endings: they run Amazon's `poweroff` and `reboot` as the verified `reboot` ending does.
-- A restart forced by holding the power button during a hung session. `reboot -f` from the console, which also skips the shutdown, was followed by a normal boot.
+- A restart forced by holding the power key while the interface itself hangs. With a hung console command and the interface alive, it was followed by a normal boot into voyagex with the library, the index and the settings intact.
+- What hangs when the Wi-Fi driver is loaded a third of a second after its unload. A shell script on the console did that and its third load never returned; the kernel's log of it is lost. The sources say why it can: `wifi_card_enable` switches the chip's power on while `mmc_rescan` may still be probing the slot the unload emptied. Amazon's own job bounds each load and unload to 120 s and reboots after that; voyagex waits 1 s after an unload and bounds neither.
+- Why the first request after joining a network now and then ends in the TLS handshake (2 of 6 first requests, none of about 470 later ones). Such a request is sent once more.
 - Why a suspend is refused on a computer's USB port: the kernel returns `EBUSY` where a wake-capable interrupt is pending as it enters the suspend, and which one is pending was not found. A charger without a computer behind it was not tried.
 - How a page turn looks on the panel: the `REAGL` updates are taken by the driver, and nobody has yet judged by eye the traces they leave or whether a full refresh every 6 turns is the right count.
 - The light sensor and the cover sensor, and haptics other than the page keys' own click.

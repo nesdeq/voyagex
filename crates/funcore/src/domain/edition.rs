@@ -10,6 +10,7 @@ use crate::domain::library::{self, Article};
 use crate::domain::reader;
 use crate::domain::settings::Settings;
 use crate::domain::sources::Source;
+use crate::domain::work::{Outcome, Step, Work};
 use crate::format::rss::{self, Item};
 use crate::net::http::{Response, Url};
 
@@ -116,44 +117,6 @@ impl Feeds {
     }
 }
 
-/// What a fetch has the shell do next.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Step {
-    /// Print a line to the log.
-    Log(String),
-    /// Bring Wi-Fi up and join a known network; the outcome is `Joined`.
-    Join,
-    /// Set the clocks by the time servers; the outcome is `ClockSet`.
-    Clock,
-    /// Get an address with these headers; the outcome is `Got`.
-    Get { url: Url, headers: Vec<(String, String)> },
-    /// Write a file at this path from the home.
-    Write { path: String, bytes: Vec<u8> },
-    /// Take Wi-Fi down; the outcome is `Left`.
-    Leave,
-    /// The fetch is over.
-    Done,
-}
-
-/// How the step before went.
-#[derive(Clone, Copy, Debug)]
-pub enum Outcome<'a> {
-    /// Nothing was done yet.
-    Begun,
-    Joined(bool),
-    /// Whether the clocks were set, and what they show: seconds of UTC.
-    ClockSet {
-        is_set: bool,
-        now: i64,
-    },
-    /// The answer, or none where the request failed.
-    Got(Option<&'a Response>),
-    /// Wi-Fi is down, at this second of UTC.
-    Left {
-        now: i64,
-    },
-}
-
 /// An article whose page is read and whose lead image is still to come.
 struct Draft {
     source: Source,
@@ -199,9 +162,10 @@ impl Fetch {
             failed: 0,
         }
     }
+}
 
-    /// Takes how the last step went and gives the steps that follow, the last of them the one whose outcome comes next.
-    pub fn step(&mut self, outcome: Outcome) -> Vec<Step> {
+impl Work for Fetch {
+    fn step(&mut self, outcome: Outcome) -> Vec<Step> {
         match outcome {
             Outcome::Begun => vec![Step::Log("fetch begins".into()), Step::Join],
             Outcome::Joined(false) => vec![Step::Log("fetch: no network".into()), Step::Leave],
@@ -227,6 +191,7 @@ impl Fetch {
                 steps.extend(self.next());
                 steps
             }
+            Outcome::Unsent => self.step(Outcome::Got(None)),
             Outcome::Left { now } => {
                 let mut steps = vec![Step::Write { path: FEEDS.into(), bytes: self.feeds.write().into_bytes() }];
                 if self.has_joined {
@@ -234,12 +199,14 @@ impl Fetch {
                     steps.push(Step::Write { path: LAST.into(), bytes: edition.write().into_bytes() });
                 }
                 steps.push(Step::Log(format!("fetch ends: {} kept, {} failed", self.kept, self.failed)));
-                steps.push(Step::Done);
+                steps.push(Step::Done(String::new()));
                 steps
             }
         }
     }
+}
 
+impl Fetch {
     /// The step that gets an address for a job; a feed is asked only for what is newer than what it last answered with.
     fn get(&mut self, job: &Job, url: &Url) -> Step {
         let mut headers = Vec::new();
@@ -476,7 +443,7 @@ mod tests {
         );
         assert_eq!((writes(&steps), written(&steps[0])), (vec![FEEDS, LAST], kept), "what the next fetch starts from");
         assert_eq!(written(&steps[1]), format!("fetched {}\nkept 2\nfailed 0\n", NOW + 9), "and what this one did");
-        assert_eq!(steps[2..], [Step::Log("fetch ends: 2 kept, 0 failed".into()), Step::Done]);
+        assert_eq!(steps[2..], [Step::Log("fetch ends: 2 kept, 0 failed".into()), Step::Done(String::new())]);
     }
 
     #[test]
