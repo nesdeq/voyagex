@@ -29,6 +29,7 @@ usage: vx COMMAND
   wifi list         list the networks the Kindle knows
   wifi forget SSID  forget a network
   clock             set the Kindle's clocks and zone to this computer's
+  key openai        ask for the OpenAI API key and keep it
   log               print the log of this boot's sessions
   wait              wait until a console is plugged in and answers, as after a reboot
   restart           run the binary on the Kindle anew
@@ -105,6 +106,9 @@ fn run(arguments: &[String]) -> io::Result<ExitCode> {
             true => Ok(ExitCode::SUCCESS),
             false => usage(),
         },
+        [command, name] if command == "key" && name == "openai" => {
+            setup::openai(&mut Port::open()?).map(|()| ExitCode::SUCCESS)
+        }
         [command] if command == "clock" => {
             let mut port = Port::open()?;
             setup::clock(&mut port)?;

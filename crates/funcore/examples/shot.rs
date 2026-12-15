@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::{env, fs};
 
 use voyagex_funcore::codec::png;
-use voyagex_funcore::domain::library::LIBRARY;
+use voyagex_funcore::domain::library::{self, LIBRARY};
 use voyagex_funcore::domain::settings::Theme;
 use voyagex_funcore::gfx::WHITE;
 use voyagex_funcore::gfx::face::{Fonts, file_name};
@@ -18,17 +18,20 @@ const WIDTH: usize = 1072;
 const HEIGHT: usize = 1448;
 const FIXTURES: &str = "fixtures";
 const STRIKES: &str = "fonts/strikes";
+/// The endings of a lead picture's file and of the fixture image it is made from.
+const LEAD: &str = ".lead.png";
+const IMAGE: &str = ".jpg";
 /// 2026-12-15 16:41:01 UTC.
 const MOMENT: i64 = 1_797_352_861;
 /// The inputs that walk through the screens, each with the name of the picture that is kept after it.
 const WALK: [(&str, &str); 9] = [
-    ("tap 500 820", "article-1"),
+    ("tap 500 440", "article-1"),
     ("key next", "article-2"),
     ("tap 500 40", "bar"),
     ("swipe 500 1200 500 300", "front-again"),
     ("key power", "sleep"),
     ("key power", "awake"),
-    ("tap 500 520", "long-1"),
+    ("tap 500 240", "long-1"),
     ("swipe 900 700 200 700", "long-2"),
     ("tap 900 700", "long-3"),
 ];
@@ -53,8 +56,20 @@ impl Shell {
                     self.view.feed(Happening::Listed(&files), &now, &mut self.picture, &self.fonts)
                 }
                 Step::Read(path) => {
-                    let text = fs::read_to_string(Path::new(FIXTURES).join(&path)).unwrap_or_default();
-                    self.view.feed(Happening::Loaded { path: &path, text: &text }, &now, &mut self.picture, &self.fonts)
+                    // The fixtures hold a lead image as a fetch would get it; what a fetch keeps ready of it is made here.
+                    let bytes = match path.strip_suffix(LEAD) {
+                        Some(stem) => fs::read(Path::new(FIXTURES).join([stem, IMAGE].concat()))
+                            .ok()
+                            .and_then(|image| library::lead(&image, WIDTH)),
+                        None => fs::read(Path::new(FIXTURES).join(&path)).ok(),
+                    };
+                    let bytes = bytes.unwrap_or_default();
+                    self.view.feed(
+                        Happening::Loaded { path: &path, bytes: &bytes },
+                        &now,
+                        &mut self.picture,
+                        &self.fonts,
+                    )
                 }
                 Step::Suspend => self.view.feed(Happening::Refused, &now, &mut self.picture, &self.fonts),
                 Step::Log(line) => {
@@ -99,7 +114,9 @@ fn main() {
     for theme in Theme::ALL {
         println!("{}", theme.name());
         let settings = format!("theme {}\nsize {size}\nzone CET-1CEST,M3.5.0,M10.5.0/3\n", theme.name());
-        let setup = Setup { settings: &settings, index: "", patterns: &patterns, exceptions: &exceptions };
+        let edition = format!("fetched {MOMENT}\n");
+        let setup =
+            Setup { settings: &settings, index: "", edition: &edition, patterns: &patterns, exceptions: &exceptions };
         let mut fonts = Fonts::default();
         for kind in themes::strikes(theme) {
             let path = Path::new(STRIKES).join(file_name(kind.face, kind.em));

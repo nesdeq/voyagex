@@ -1,10 +1,21 @@
+use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::codec::Flaw;
+use crate::codec::bytes::be32;
 use crate::codec::checksum::{adler32, crc32};
+use crate::codec::inflate::unzlib;
 
 const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 const BITS_PER_SAMPLE: u8 = 8;
 const GRAYSCALE: u8 = 0;
+const COLOUR: u8 = 2;
+const PALETTE: u8 = 3;
+const GRAY_ALPHA: u8 = 4;
+const COLOUR_ALPHA: u8 = 6;
+/// The seven passes of an interlaced picture: the pixel each begins at and how far apart its pixels lie, across and down (PNG, 8.2).
+const PASSES: [(usize, usize, usize, usize); 7] =
+    [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)];
 /// The filter byte of a row that is kept as it is.
 const NO_FILTER: u8 = 0;
 /// The most bytes a stored DEFLATE block holds.
@@ -43,11 +54,145 @@ pub fn encode(width: usize, height: usize, pixels: &[u8]) -> Vec<u8> {
     file
 }
 
+/// The light of a colour: the weights of JPEG's own (ITU-R BT.601), so that a picture is as gray from either kind of file.
+fn luma(red: u8, green: u8, blue: u8) -> u8 {
+    ((77 * u32::from(red) + 150 * u32::from(green) + 29 * u32::from(blue)) >> 8) as u8
+}
+
+/// A gray seen through its opacity on white.
+fn on_white(gray: u8, opacity: u8) -> u8 {
+    let (gray, opacity) = (u32::from(gray), u32::from(opacity));
+    ((gray * opacity + 255 * (255 - opacity) + 127) / 255) as u8
+}
+
+/// The byte a filter foretells from its neighbours to the left, above, and above to the left (PNG, 9.4).
+fn paeth(left: u8, above: u8, corner: u8) -> u8 {
+    let (a, b, c) = (i16::from(left), i16::from(above), i16::from(corner));
+    let guess = a + b - c;
+    let (to_a, to_b, to_c) = ((guess - a).abs(), (guess - b).abs(), (guess - c).abs());
+    if to_a <= to_b && to_a <= to_c {
+        left
+    } else if to_b <= to_c {
+        above
+    } else {
+        corner
+    }
+}
+
+/// Undoes a row's filter in place, from the row above it; `step` is the bytes of a pixel.
+fn unfilter(filter: u8, row: &mut [u8], above: &[u8], step: usize) -> Result<(), Flaw> {
+    for at in 0..row.len() {
+        let (left, corner) = if at >= step { (row[at - step], above[at - step]) } else { (0, 0) };
+        let foretold = match filter {
+            NO_FILTER => 0,
+            1 => left,
+            2 => above[at],
+            3 => ((u16::from(left) + u16::from(above[at])) / 2) as u8,
+            4 => paeth(left, above[at], corner),
+            _ => return Err(Flaw),
+        };
+        row[at] = row[at].wrapping_add(foretold);
+    }
+    Ok(())
+}
+
+/// A PNG file's picture in gray: its width, its height and its pixels, a byte each, black at 0, what is clear set on white.
+pub fn decode(file: &[u8]) -> Result<(usize, usize, Vec<u8>), Flaw> {
+    let mut rest = file.strip_prefix(&SIGNATURE).ok_or(Flaw)?;
+    let (mut header, mut palette, mut opacities, mut data) = (None, Vec::new(), &[][..], Vec::new());
+    while let Some(length) = be32(rest, 0) {
+        let kind = rest.get(4..8).ok_or(Flaw)?;
+        let body = rest.get(8..).and_then(|rest| rest.get(..length as usize)).ok_or(Flaw)?;
+        match kind {
+            b"IHDR" => header = Some(body),
+            b"PLTE" => palette = body.as_chunks().0.iter().map(|&[red, green, blue]| luma(red, green, blue)).collect(),
+            b"tRNS" => opacities = body,
+            b"IDAT" => data.extend_from_slice(body),
+            b"IEND" => break,
+            _ => {}
+        }
+        rest = rest.get(8 + body.len() + 4..).ok_or(Flaw)?;
+    }
+    let header = header.ok_or(Flaw)?;
+    let &[_, _, _, _, _, _, _, _, depth, kind, 0, 0, interlace] = header else { return Err(Flaw) };
+    let (width, height) = (be32(header, 0).ok_or(Flaw)? as usize, be32(header, 4).ok_or(Flaw)? as usize);
+    let depth = usize::from(depth);
+    let samples = match (kind, depth) {
+        (GRAYSCALE, 1 | 2 | 4 | 8 | 16) | (PALETTE, 1 | 2 | 4 | 8) => 1,
+        (GRAY_ALPHA, 8 | 16) => 2,
+        (COLOUR, 8 | 16) => 3,
+        (COLOUR_ALPHA, 8 | 16) => 4,
+        _ => return Err(Flaw),
+    };
+    let passes: &[(usize, usize, usize, usize)] = match interlace {
+        0 => &[(0, 0, 1, 1)],
+        1 => &PASSES,
+        _ => return Err(Flaw),
+    };
+    // The pixels a pass holds across and down, and the bytes of one of its rows.
+    let extent = |(left, top, across, down): (usize, usize, usize, usize)| {
+        let (wide, high) = (width.saturating_sub(left).div_ceil(across), height.saturating_sub(top).div_ceil(down));
+        (wide, high, (wide as u64 * (samples * depth) as u64).div_ceil(8))
+    };
+    let rows = unzlib(&data)?;
+    let needed: u64 = passes
+        .iter()
+        .map(|pass| extent(*pass))
+        .filter(|(wide, _, _)| *wide > 0)
+        .map(|(_, high, bytes)| high as u64 * (1 + bytes))
+        .sum();
+    // A header may claim any size: the rows it claims are all there, or it is no picture.
+    if width == 0 || height == 0 || (rows.len() as u64) < needed {
+        return Err(Flaw);
+    }
+    // One sample of a row, by its place among the row's samples; of 16 bits the higher eight.
+    let sample = |row: &[u8], place: usize| match depth {
+        8 => row[place],
+        16 => row[2 * place],
+        _ => {
+            let bit = place * depth;
+            row[bit / 8] >> (8 - depth - bit % 8) & ((1 << depth) - 1)
+        }
+    };
+    let gray = |row: &[u8], pixel: usize| {
+        let at = |channel: usize| sample(row, pixel * samples + channel);
+        match kind {
+            GRAYSCALE if depth < 8 => (u32::from(at(0)) * 255 / ((1 << depth) - 1)) as u8,
+            GRAYSCALE => at(0),
+            PALETTE => {
+                let entry = usize::from(at(0));
+                on_white(palette.get(entry).copied().unwrap_or(0), opacities.get(entry).copied().unwrap_or(u8::MAX))
+            }
+            GRAY_ALPHA => on_white(at(0), at(1)),
+            COLOUR => luma(at(0), at(1), at(2)),
+            _ => on_white(luma(at(0), at(1), at(2)), at(3)),
+        }
+    };
+    let mut pixels = vec![0; width.checked_mul(height).ok_or(Flaw)?];
+    let step = (samples * depth).div_ceil(8);
+    let mut coded = rows.as_slice();
+    for pass in passes {
+        let (wide, high, bytes) = extent(*pass);
+        let bytes = bytes as usize;
+        let mut above = vec![0; bytes];
+        for line in 0..if wide > 0 { high } else { 0 } {
+            let (filter, row) = coded[..1 + bytes].split_first().ok_or(Flaw)?;
+            let mut row = row.to_vec();
+            unfilter(*filter, &mut row, &above, step)?;
+            let (left, top, across, down) = *pass;
+            let start = (top + line * down) * width + left;
+            for pixel in 0..wide {
+                pixels[start + pixel * across] = gray(&row, pixel);
+            }
+            (above, coded) = (row, &coded[1 + bytes..]);
+        }
+    }
+    Ok((width, height, pixels))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::bytes::be32;
-    use crate::codec::inflate::unzlib;
 
     #[test]
     fn encoded_picture_reads_back() {
@@ -71,5 +216,50 @@ mod tests {
         let length = be32(&file, 33).expect("the data chunk's length") as usize;
         let rows = unzlib(&file[41..41 + length]).expect("a zlib stream of two stored blocks");
         assert_eq!(rows.len(), 301 * 300, "every row with its filter byte");
+        assert_eq!(decode(&file), Ok((300, 300, pixels)), "and the picture reads back");
+    }
+
+    macro_rules! picture {
+        ($name:literal) => {
+            (
+                $name,
+                include_bytes!(concat!("../../assets/pictures/", $name, ".png")),
+                include_bytes!(concat!("../../assets/pictures/", $name, ".gray")),
+            )
+        };
+    }
+
+    /// Pictures of 9 by 7 pixels whose rows use the five filters in turn, each with the gray it stands for.
+    const PICTURES: [(&str, &[u8], &[u8]); 5] = [
+        picture!("colour"),
+        picture!("colour_clear_16"),
+        picture!("gray_clear"),
+        picture!("gray_2"),
+        picture!("palette_4"),
+    ];
+
+    #[test]
+    fn every_kind_of_picture_is_read() {
+        for (name, file, gray) in PICTURES {
+            assert_eq!(decode(file), Ok((9, 7, gray.to_vec())), "{name}");
+        }
+    }
+
+    #[test]
+    fn what_is_no_picture_is_refused() {
+        let (_, file, _) = PICTURES[0];
+        assert_eq!(decode(b"not a picture"), Err(Flaw), "another kind of file");
+        assert_eq!(decode(&file[..file.len() / 2]), Err(Flaw), "a file cut short");
+        let mut vast = file.to_vec();
+        vast[16..24].fill(0x7F);
+        assert_eq!(decode(&vast), Err(Flaw), "a header that claims more rows than the file holds");
+        for (_, file, _) in PICTURES {
+            let mut bent = file.to_vec();
+            for at in 8..file.len() {
+                bent[at] ^= 1 << (at % 8);
+                let _ = decode(&bent);
+                bent[at] ^= 1 << (at % 8);
+            }
+        }
     }
 }

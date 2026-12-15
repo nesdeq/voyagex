@@ -28,10 +28,11 @@ impl Client {
         Ok(Self { config: Arc::new(config) })
     }
 
-    /// Gets an address over a connection of its own and returns the answer.
-    pub fn get(&self, url: &Url) -> io::Result<Response> {
+    /// Gets an address with these headers over a connection of its own and returns the answer.
+    pub fn get(&self, url: &Url, headers: &[(String, String)]) -> io::Result<Response> {
         let named = |error: io::Error| io::Error::new(error.kind(), format!("{url}: {error}"));
-        let request = http::request("GET", url, &[], None);
+        let headers: Vec<(&str, &str)> = headers.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
+        let request = http::request("GET", url, &headers, None);
         let address = (url.host.as_str(), url.port).to_socket_addrs().map_err(named)?.next();
         let address = address.ok_or_else(|| named(io::Error::other("the name has no address")))?;
         let mut socket = TcpStream::connect_timeout(&address, STALL).map_err(named)?;

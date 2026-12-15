@@ -4,6 +4,8 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::codec::png;
+use crate::domain::edition::{self, Edition};
 use crate::domain::library::{self, Entry, Index, Progress};
 use crate::domain::power::{self, Supply};
 use crate::domain::settings::{SIZES, Settings};
@@ -25,6 +27,10 @@ use crate::ui::{notice, themes};
 const MILLISECONDS: u64 = 1000;
 /// The partial page turns after which a full refresh clears their traces: KOReader's default.
 const FULL_EVERY: u32 = 6;
+/// The field of an article's front matter that names its lead image.
+const IMAGE: &str = "image";
+/// A wake this many seconds before the alarm's time is the alarm's: the clock that wakes the Kindle and the system's count whole seconds and stand up to one apart (measured: a wake in the second before).
+const ALARM_SLACK: i64 = 1;
 
 /// A moment on the wall clock, as an input record carries it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -45,6 +51,7 @@ pub struct Now {
 pub struct Setup<'a> {
     pub settings: &'a str,
     pub index: &'a str,
+    pub edition: &'a str,
     pub patterns: &'a str,
     pub exceptions: &'a str,
 }
@@ -74,8 +81,8 @@ pub enum Happening<'a> {
     Supply { battery: &'a str, cable: &'a str },
     /// The library's files, as asked for, each by its path from the home.
     Listed(&'a [String]),
-    /// A file's text, as asked for; empty where it is not there.
-    Loaded { path: &'a str, text: &'a str },
+    /// A file's bytes, as asked for; none where it is not there.
+    Loaded { path: &'a str, bytes: &'a [u8] },
 }
 
 /// What the interface has the shell do, in order.
@@ -113,6 +120,8 @@ struct Reading {
     has_bar: bool,
     painted: Painted,
     body: String,
+    /// The lead picture as it is kept, for the layout of another text size.
+    lead: Option<Picture>,
 }
 
 enum Screen {
@@ -127,6 +136,8 @@ enum Awaiting {
     Entries(usize),
     /// The article at this place in the index, to be opened.
     Article(usize),
+    /// The lead picture of the article at this place in the index, whose file's text this is.
+    Lead(usize, String),
 }
 
 /// The interface: what is on the screen, and what each happening makes of it.
@@ -135,6 +146,7 @@ pub struct View {
     look: Look,
     patterns: Patterns,
     index: Index,
+    edition: Edition,
     screen: Screen,
     /// The front page's page, what it last painted, and the article that was last opened.
     list_page: usize,
@@ -158,6 +170,8 @@ pub struct View {
     alarm: Option<i64>,
     /// Since when the Kindle keeps its sleep screen awake, a suspend having been refused; on the clock of `Now::up`.
     dozing_from: Option<u64>,
+    /// Whether the Kindle keeps its sleep screen awake until the fetch that runs is over.
+    is_delivering: bool,
 }
 
 impl View {
@@ -168,6 +182,7 @@ impl View {
             settings,
             patterns: Patterns::parse(setup.patterns, setup.exceptions),
             index: Index::parse(setup.index),
+            edition: Edition::parse(setup.edition),
             screen: Screen::Front,
             list_page: 0,
             front: None,
@@ -184,6 +199,7 @@ impl View {
             is_power_down: false,
             alarm: None,
             dozing_from: None,
+            is_delivering: false,
         }
     }
 
@@ -208,30 +224,58 @@ impl View {
         match happening {
             Happening::Started => {
                 self.idle_from = now.up;
-                vec![Step::List, Step::ReadSupply]
+                let mut steps = vec![Step::List, Step::ReadSupply];
+                steps.extend(self.due(now));
+                steps
             }
             Happening::Listed(files) => {
-                self.index.keep(files);
-                let missing = self.index.missing(files);
+                let known = self.index.entries.len();
+                self.reindex(|index| index.keep(files));
+                let is_changed = self.index.entries.len() != known;
+                let missing: Vec<String> = self.index.missing(files).into_iter().map(String::from).collect();
                 self.awaiting = Awaiting::Entries(missing.len());
                 match missing.is_empty() {
-                    true => self.indexed(now, picture, fonts),
-                    false => missing.into_iter().map(|path| Step::Read(path.into())).collect(),
+                    true => self.indexed(is_changed, now, picture, fonts),
+                    false => missing.into_iter().map(Step::Read).collect(),
                 }
             }
-            Happening::Loaded { path, text } => match core::mem::replace(&mut self.awaiting, Awaiting::Nothing) {
-                Awaiting::Entries(left) => {
-                    self.index.add(Entry::of_file(path, text).unwrap_or_else(|| Entry {
-                        path: path.into(),
-                        title: path.into(),
-                        ..Entry::default()
-                    }));
-                    self.awaiting = Awaiting::Entries(left.saturating_sub(1));
-                    if left > 1 { Vec::new() } else { self.indexed(now, picture, fonts) }
+            Happening::Loaded { path, bytes } if path == edition::LAST => {
+                self.edition = Edition::parse(core::str::from_utf8(bytes).unwrap_or_default());
+                Vec::new()
+            }
+            Happening::Loaded { path, bytes } => {
+                let text = core::str::from_utf8(bytes).unwrap_or_default();
+                match core::mem::replace(&mut self.awaiting, Awaiting::Nothing) {
+                    Awaiting::Entries(left) => {
+                        let entry = Entry::of_file(path, text);
+                        let entry = entry.unwrap_or_else(|| Entry {
+                            path: path.into(),
+                            title: path.into(),
+                            ..Entry::default()
+                        });
+                        self.reindex(|index| index.add(entry));
+                        self.awaiting = Awaiting::Entries(left.saturating_sub(1));
+                        if left > 1 { Vec::new() } else { self.indexed(true, now, picture, fonts) }
+                    }
+                    Awaiting::Article(at) => {
+                        let has_image =
+                            library::split(text).is_some_and(|(fields, _)| fields.iter().any(|(key, _)| *key == IMAGE));
+                        match library::lead_path(path).filter(|_| has_image) {
+                            Some(lead) => {
+                                self.awaiting = Awaiting::Lead(at, text.into());
+                                vec![Step::Read(lead)]
+                            }
+                            None => self.open(at, text, None, picture, fonts),
+                        }
+                    }
+                    Awaiting::Lead(at, file) => {
+                        let lead =
+                            png::decode(bytes).ok().map(|(width, height, pixels)| Picture::of(width, height, pixels));
+                        self.open(at, &file, lead, picture, fonts)
+                    }
+                    Awaiting::Nothing => Vec::new(),
                 }
-                Awaiting::Article(at) => self.open(at, text, picture, fonts),
-                Awaiting::Nothing => Vec::new(),
-            },
+            }
             Happening::Event(Device::Panel, event) => match self.tracker.feed(&event) {
                 Some(gesture) => self.take(Input::Gesture(gesture), now, picture, fonts),
                 None => Vec::new(),
@@ -258,7 +302,7 @@ impl View {
             Happening::Request(input) => self.take(input, now, picture, fonts),
             Happening::Tick if self.tick_in(now) > 0 => Vec::new(),
             Happening::Tick => match (self.dozing_from, self.alarm) {
-                (Some(_), Some(alarm)) if now.wall.seconds >= alarm => self.wake(now, picture, fonts),
+                (Some(_), Some(alarm)) if now.wall.seconds >= alarm => self.deliver(),
                 (Some(_), _) => vec![Step::Suspend],
                 // A fetch keeps the Kindle awake.
                 (None, _) if self.is_fetching => {
@@ -272,7 +316,10 @@ impl View {
             },
             Happening::Woke => {
                 self.woke = Some(now.wall);
-                self.wake(now, picture, fonts)
+                match self.alarm.is_some_and(|alarm| now.wall.seconds + ALARM_SLACK >= alarm) {
+                    true => self.deliver(),
+                    false => self.wake(now, picture, fonts),
+                }
             }
             Happening::Refused => {
                 self.dozing_from = Some(now.up);
@@ -286,7 +333,7 @@ impl View {
             }
             Happening::Fetched => {
                 (self.is_fetching, self.idle_from) = (false, now.up);
-                Vec::new()
+                vec![Step::Read(edition::LAST.into()), Step::List]
             }
             Happening::Supply { battery, cable } => {
                 let is_sleep_due = core::mem::take(&mut self.is_sleep_due);
@@ -315,11 +362,40 @@ impl View {
         }
     }
 
-    /// The index is whole: keeps it and shows the front page.
-    fn indexed(&mut self, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
+    /// Changes the index and keeps the places it is held at on their articles; an open article whose entry is gone is left.
+    fn reindex(&mut self, change: impl FnOnce(&mut Index)) {
+        let path = |index: &Index, at: Option<usize>| Some(index.entries.get(at?)?.path.clone());
+        let open = if let Screen::Article(reading) = &self.screen { Some(reading.at) } else { None };
+        let (current, open) = (path(&self.index, self.current), path(&self.index, open));
+        change(&mut self.index);
+        let place = |index: &Index, path: Option<String>| {
+            index.entries.iter().position(|entry| Some(&entry.path) == path.as_ref())
+        };
+        self.current = place(&self.index, current);
+        match (&mut self.screen, place(&self.index, open)) {
+            (Screen::Article(reading), Some(at)) => reading.at = at,
+            (screen, _) => *screen = Screen::Front,
+        }
+    }
+
+    /// The index is whole: keeps it, and shows the front page where that is the screen and it has changed.
+    fn indexed(&mut self, is_changed: bool, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
         self.awaiting = Awaiting::Nothing;
-        self.paint(now, picture, fonts);
-        vec![Step::Write(library::INDEX.into(), self.index.write()), self.full(picture)]
+        let mut steps = vec![Step::Write(library::INDEX.into(), self.index.write())];
+        let is_shown = matches!(self.screen, Screen::Front) && self.dozing_from.is_none();
+        if core::mem::take(&mut self.is_delivering) {
+            steps.extend(self.rest(now));
+        } else if is_shown && (is_changed || self.front.is_none()) {
+            self.paint(now, picture, fonts);
+            steps.push(self.full(picture));
+        }
+        steps
+    }
+
+    /// The step that starts a fetch where the edition's time has come since the last one and none runs.
+    fn due(&mut self, now: &Now) -> Option<Step> {
+        let is_due = self.edition.is_due(&self.settings.zone(), now.wall.seconds, power::EDITION);
+        (is_due && !core::mem::replace(&mut self.is_fetching, true)).then_some(Step::Fetch)
     }
 
     /// Paints the screen that is shown.
@@ -338,7 +414,7 @@ impl View {
         }
     }
 
-    /// The step that shows a new screen: every pixel driven, which clears the traces of the pages before.
+    /// The step that shows a new screen or a page with a picture: every pixel driven, which clears the traces of the pages before.
     fn full(&mut self, picture: &Picture) -> Step {
         self.turns = 0;
         Step::Show(Refresh { area: picture.area(), waveform: Waveform::Gc16, is_full: true })
@@ -347,14 +423,15 @@ impl View {
     /// The step that shows a page turn.
     fn turn(&mut self, picture: &Picture) -> Step {
         self.turns += 1;
-        match self.turns >= FULL_EVERY {
+        let has_picture = matches!(&self.screen, Screen::Article(reading) if reading.painted.has_picture);
+        match self.turns >= FULL_EVERY || has_picture {
             true => self.full(picture),
             false => Step::Show(Refresh { area: picture.area(), waveform: self.look.turn, is_full: false }),
         }
     }
 
     fn take(&mut self, input: Input, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
-        if self.dozing_from.is_some() {
+        if self.dozing_from.is_some() || self.is_delivering {
             return if input == Input::Key(Key::Power) { self.wake(now, picture, fonts) } else { Vec::new() };
         }
         if input == Input::Key(Key::Power) {
@@ -376,8 +453,11 @@ impl View {
             Input::Gesture(Gesture::Tap(at)) => {
                 let rows = self.front.iter().flat_map(|front| &front.rows);
                 let Some((_, entry)) = rows.into_iter().find(|(area, _)| contains(area, at)) else { return Vec::new() };
+                let Some(path) = self.index.entries.get(*entry).map(|entry| entry.path.clone()) else {
+                    return Vec::new();
+                };
                 self.awaiting = Awaiting::Article(*entry);
-                return vec![Step::Read(self.index.entries[*entry].path.clone())];
+                return vec![Step::Read(path)];
             }
             Input::Key(Key::Next) => self.list_page + 1,
             Input::Key(Key::Previous) => self.list_page.saturating_sub(1),
@@ -393,18 +473,25 @@ impl View {
         vec![self.turn(picture)]
     }
 
-    /// Lays out the article whose file has come and shows it where the reader left it.
-    fn open(&mut self, at: usize, file: &str, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
+    /// Lays out the article whose file has come, under its lead picture where one came, and shows it where the reader left it.
+    fn open(
+        &mut self,
+        at: usize,
+        file: &str,
+        lead: Option<Picture>,
+        picture: &mut Picture,
+        fonts: &Fonts,
+    ) -> Vec<Step> {
         let Some(entry) = self.index.entries.get(at) else { return Vec::new() };
         let body: String = library::split(file).map_or("", |(_, body)| body).into();
         let mut canvas = Canvas { picture, fonts, look: &self.look };
-        let layout = Layout::new(&mut canvas, entry, &body, Some(&self.patterns));
+        let layout = Layout::new(&mut canvas, entry, &body, Some(&self.patterns), lead.as_ref());
         let page = match entry.progress {
             Progress::Begun(position, _) => layout.page_of(position),
             Progress::Unread | Progress::Read => 0,
         };
         let painted = layout.paint(&mut canvas, page, false);
-        self.screen = Screen::Article(Box::new(Reading { at, layout, page, has_bar: false, painted, body }));
+        self.screen = Screen::Article(Box::new(Reading { at, layout, page, has_bar: false, painted, body, lead }));
         self.current = Some(at);
         self.arrived();
         vec![self.full(picture)]
@@ -488,42 +575,52 @@ impl View {
         self.look = themes::look(self.settings.theme, self.settings.size);
         let position = reading.layout.position_of(reading.page);
         let mut canvas = Canvas { picture, fonts, look: &self.look };
-        reading.layout = Layout::new(&mut canvas, &self.index.entries[reading.at], &reading.body, Some(&self.patterns));
+        let entry = &self.index.entries[reading.at];
+        reading.layout = Layout::new(&mut canvas, entry, &reading.body, Some(&self.patterns), reading.lead.as_ref());
         reading.page = reading.layout.page_of(position);
         reading.painted = reading.layout.paint(&mut canvas, reading.page, reading.has_bar);
         vec![Step::Write(session::SETTINGS.into(), self.settings.write()), self.full(picture)]
     }
 
-    /// Shows the screen the Kindle went to sleep on, and tells whether the edition's time has come.
+    /// Shows the screen the Kindle went to sleep on, and fetches where the edition's time has passed without a fetch.
     fn wake(&mut self, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
-        self.dozing_from = None;
+        (self.dozing_from, self.is_delivering, self.alarm) = (None, false, None);
         self.idle_from = now.up;
         self.tracker = Tracker::new(self.width);
-        let is_edition_due = self.alarm.take().is_some_and(|alarm| now.wall.seconds >= alarm);
         self.paint(now, picture, fonts);
         let mut steps = vec![Step::Log("wake".into()), Step::Light(self.light), self.full(picture), Step::ReadSupply];
-        if is_edition_due {
-            steps.push(Step::Log("edition due".into()));
-        }
+        steps.extend(self.due(now));
         steps
     }
 
-    /// Shows the sleep screen and suspends with the alarm set for the next edition.
+    /// The edition's time has come under the sleep screen: the screen stays, and the fetch's end sends the Kindle back to sleep.
+    fn deliver(&mut self) -> Vec<Step> {
+        (self.dozing_from, self.is_delivering, self.alarm) = (None, true, None);
+        let mut steps = vec![Step::Log("edition due".into())];
+        steps.extend((!core::mem::replace(&mut self.is_fetching, true)).then_some(Step::Fetch));
+        steps
+    }
+
+    /// Shows the sleep screen and puts the Kindle to rest.
     fn sleep(&mut self, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
-        let (hour, minute) = power::EDITION;
-        let alarm = self.settings.zone().next(now.wall.seconds, hour, minute);
-        self.alarm = Some(alarm);
         let mut canvas = Canvas { picture, fonts, look: &self.look };
         (self.look.art)(&mut canvas);
         let mut steps = self.kept();
-        steps.extend([
-            Step::Log(format!("sleep, alarm {alarm}")),
-            self.full(picture),
-            Step::Light(0),
-            Step::Alarm(alarm),
-            Step::Suspend,
-        ]);
+        steps.extend([self.full(picture), Step::Light(0)]);
+        steps.extend(self.rest(now));
         steps
+    }
+
+    /// The steps that suspend the Kindle under its sleep screen with the alarm set for the next edition; a fetch that runs is waited for.
+    fn rest(&mut self, now: &Now) -> Vec<Step> {
+        if self.is_fetching {
+            self.is_delivering = true;
+            return vec![Step::Log("sleep after the fetch".into())];
+        }
+        let (hour, minute) = power::EDITION;
+        let alarm = self.settings.zone().next(now.wall.seconds, hour, minute);
+        self.alarm = Some(alarm);
+        vec![Step::Log(format!("sleep, alarm {alarm}")), Step::Alarm(alarm), Step::Suspend]
     }
 }
 
@@ -542,6 +639,7 @@ mod tests {
     /// 06:30 UTC of the day after.
     const MORNING: i64 = 1_797_402_600;
     const PATH: &str = "library/aeon/2026-12-14-a.md";
+    const LEAD: &str = "library/aeon/2026-12-14-a.lead.png";
 
     struct Bench {
         view: View,
@@ -550,9 +648,15 @@ mod tests {
     }
 
     impl Bench {
-        fn new() -> Self {
-            let setup = Setup { settings: "", index: "", patterns: "", exceptions: "" };
+        /// An interface whose last edition came at a moment.
+        fn fetched(at: i64) -> Self {
+            let edition = Edition { fetched: at, ..Edition::default() }.write();
+            let setup = Setup { settings: "", index: "", edition: &edition, patterns: "", exceptions: "" };
             Self { view: View::new(&setup, 1072), picture: Picture::new(1072, 1448, WHITE), fonts: Fonts::default() }
+        }
+
+        fn new() -> Self {
+            Self::fetched(EVENING)
         }
 
         fn feed(&mut self, happening: Happening, seconds: i64, up: u64) -> Vec<Step> {
@@ -566,22 +670,31 @@ mod tests {
             self.feed(power_key(seconds, 0), seconds, up)
         }
 
-        /// A library of one article of 300 paragraphs, more than ten pages, indexed and shown on the front page.
-        fn with_article() -> (Self, String) {
+        /// A library of one article of 300 paragraphs, more than ten pages, indexed and shown on the front page; its file comes with a line more of front matter.
+        fn with_article(field: &str) -> (Self, String) {
             let mut bench = Self::new();
             let body: String = (0..300).map(|number| format!("Paragraph {number} of the piece.\n\n")).collect();
-            let file = format!("---\ntitle: A Piece\nsource: aeon\npublished: 2026-12-14\nwords: 200\n---\n\n{body}");
+            let file =
+                format!("---\ntitle: A Piece\nsource: aeon\npublished: 2026-12-14\nwords: 200\n{field}---\n\n{body}");
             let files = [String::from(PATH)];
             assert_eq!(
                 bench.feed(Happening::Listed(&files), EVENING, 0),
                 [Step::Read(PATH.into())],
                 "the article the index lacks"
             );
-            let steps = bench.feed(Happening::Loaded { path: PATH, text: &file }, EVENING, 0);
+            let steps = bench.feed(Happening::Loaded { path: PATH, bytes: file.as_bytes() }, EVENING, 0);
             assert!(
                 matches!(steps.as_slice(), [Step::Write(path, index), Step::Show(_)] if path == library::INDEX && index.contains("A Piece"))
             );
             (bench, file)
+        }
+
+        /// The same, its article opened.
+        fn reading() -> Self {
+            let (mut bench, file) = Self::with_article("");
+            bench.tap(500, 200);
+            bench.feed(Happening::Loaded { path: PATH, bytes: file.as_bytes() }, EVENING, 0);
+            bench
         }
 
         fn tap(&mut self, x: i32, y: i32) -> Vec<Step> {
@@ -612,17 +725,23 @@ mod tests {
             [Step::Write(library::INDEX.into(), String::new()), shown],
             "an empty library shows an empty front page"
         );
+        let mut late = Bench::fetched(EVENING - 86_400);
+        assert_eq!(
+            late.feed(Happening::Started, EVENING, 0),
+            [Step::List, Step::ReadSupply, Step::Fetch],
+            "an edition that is due is fetched"
+        );
     }
 
     #[test]
     fn article_opens_turns_and_is_left() {
-        let (mut bench, file) = Bench::with_article();
+        let (mut bench, file) = Bench::with_article("");
         assert_eq!(
             bench.tap(500, 200),
             [Step::Log("tap 500 200".into()), Step::Read(PATH.into()), Step::ReadSupply],
             "a tap on its line asks for the article"
         );
-        let opened = bench.feed(Happening::Loaded { path: PATH, text: &file }, EVENING, 0);
+        let opened = bench.feed(Happening::Loaded { path: PATH, bytes: file.as_bytes() }, EVENING, 0);
         assert_eq!(opened, [whole(&bench.picture, Waveform::Gc16, true)], "it opens as a new screen");
         let turned = bench.tap(900, 700);
         assert_eq!(
@@ -651,10 +770,34 @@ mod tests {
     }
 
     #[test]
-    fn sixth_turn_is_a_full_refresh() {
-        let (mut bench, file) = Bench::with_article();
+    fn lead_picture_heads_the_first_page() {
+        let (mut bench, file) = Bench::with_article("image: 2026-12-14-a.jpg\n");
         bench.tap(500, 200);
-        bench.feed(Happening::Loaded { path: PATH, text: &file }, EVENING, 0);
+        let asked = bench.feed(Happening::Loaded { path: PATH, bytes: file.as_bytes() }, EVENING, 0);
+        assert_eq!(asked, [Step::Read(LEAD.into())], "an article that names an image is opened with its picture");
+        let lead = png::encode(4, 2, &[0; 8]);
+        let opened = bench.feed(Happening::Loaded { path: LEAD, bytes: &lead }, EVENING, 0);
+        assert_eq!(opened, [whole(&bench.picture, Waveform::Gc16, true)]);
+        let black = bench.picture.pixels().iter().filter(|pixel| **pixel == 0).count();
+        assert!(black > 400 * 200, "the picture fills the column's width: {black} black pixels");
+        bench.tap(900, 700);
+        let back = bench.feed(Happening::Request(Input::Key(Key::Previous)), EVENING, 0);
+        assert_eq!(
+            back[1],
+            whole(&bench.picture, Waveform::Gc16, true),
+            "a turn to the picture's page drives it whole"
+        );
+
+        let (mut bench, file) = Bench::with_article("image: 2026-12-14-a.jpg\n");
+        bench.tap(500, 200);
+        bench.feed(Happening::Loaded { path: PATH, bytes: file.as_bytes() }, EVENING, 0);
+        let opened = bench.feed(Happening::Loaded { path: LEAD, bytes: &[] }, EVENING, 0);
+        assert_eq!(opened, [whole(&bench.picture, Waveform::Gc16, true)], "without its picture's file it opens bare");
+    }
+
+    #[test]
+    fn sixth_turn_is_a_full_refresh() {
+        let mut bench = Bench::reading();
         let shows: Vec<Step> = (0..6).map(|_| bench.tap(900, 700).remove(1)).collect();
         let partial = whole(&bench.picture, Waveform::Reagl, false);
         assert_eq!(
@@ -667,9 +810,7 @@ mod tests {
 
     #[test]
     fn bar_goes_back_and_changes_the_size() {
-        let (mut bench, file) = Bench::with_article();
-        bench.tap(500, 200);
-        bench.feed(Happening::Loaded { path: PATH, text: &file }, EVENING, 0);
+        let mut bench = Bench::reading();
         assert_eq!(bench.tap(500, 40).len(), 3, "a tap in the top band shows the bar");
         let sized = bench.tap(600, 60);
         assert!(
@@ -686,9 +827,9 @@ mod tests {
         let shown = whole(&bench.picture, Waveform::Gc16, true);
         let steps = bench.press_power(EVENING, 0);
         let slept = [
-            Step::Log(format!("sleep, alarm {MORNING}")),
             shown.clone(),
             Step::Light(0),
+            Step::Log(format!("sleep, alarm {MORNING}")),
             Step::Alarm(MORNING),
             Step::Suspend,
         ];
@@ -701,8 +842,78 @@ mod tests {
         assert_eq!(bench.feed(power_key(EVENING + 60, 0), EVENING + 60, 0), [], "nor does its release");
         let again = bench.press_power(EVENING + 61, 0);
         assert_eq!(again.last(), Some(&Step::Suspend), "a press after the wake does, once the key is let go");
-        let steps = bench.feed(Happening::Woke, MORNING, 0);
-        assert_eq!(steps.last(), Some(&Step::Log("edition due".into())), "the alarm's wake brings the edition");
+    }
+
+    #[test]
+    fn alarm_delivers_the_edition_under_the_sleep_screen() {
+        let mut bench = Bench::new();
+        bench.press_power(EVENING, 0);
+        let steps = bench.feed(Happening::Woke, MORNING - 1, 0);
+        assert_eq!(
+            steps,
+            [Step::Log("edition due".into()), Step::Fetch],
+            "the alarm's wake, which the system's clock may tell a second early, fetches and shows nothing"
+        );
+        let tap = Input::Gesture(Gesture::Tap(Point { x: 500, y: 700 }));
+        assert_eq!(bench.feed(Happening::Request(tap), MORNING, 0), [], "the sleep screen takes no tap");
+        let steps = bench.feed(Happening::Fetched, MORNING + 40, 0);
+        assert_eq!(steps, [Step::Read(edition::LAST.into()), Step::List], "the fetch's end asks what it brought");
+        let edition = Edition { fetched: MORNING + 40, kept: 3, failed: 0 }.write();
+        bench.feed(Happening::Loaded { path: edition::LAST, bytes: edition.as_bytes() }, MORNING + 40, 0);
+        let steps = bench.feed(Happening::Listed(&[]), MORNING + 40, 0);
+        let next = MORNING + 86_400;
+        assert_eq!(
+            steps[1..],
+            [Step::Log(format!("sleep, alarm {next}")), Step::Alarm(next), Step::Suspend],
+            "and the Kindle sleeps again, until the next edition"
+        );
+        let woken = bench.feed(Happening::Woke, MORNING + 3600, 0);
+        assert_eq!(woken.last(), Some(&Step::ReadSupply), "a wake after it finds the edition in and fetches nothing");
+    }
+
+    #[test]
+    fn missed_edition_is_fetched_at_the_next_wake() {
+        let mut bench = Bench::new();
+        bench.press_power(EVENING, 0);
+        bench.feed(Happening::Woke, MORNING, 0);
+        let woken = bench.press_power(MORNING + 5, 0);
+        assert_eq!(woken[0], Step::Log("wake".into()), "the power key ends the wait under the sleep screen");
+        bench.feed(Happening::Fetched, MORNING + 40, 0);
+        let last = Edition { fetched: EVENING, ..Edition::default() }.write();
+        bench.feed(Happening::Loaded { path: edition::LAST, bytes: last.as_bytes() }, MORNING + 40, 0);
+        let steps = bench.feed(Happening::Listed(&[]), MORNING + 40, 0);
+        assert_eq!(steps.len(), 1, "a fetch that ends while the reader reads sends nothing to sleep");
+        let slept = bench.press_power(MORNING + 60, 0);
+        assert_eq!(slept.last(), Some(&Step::Suspend));
+        let woken = bench.feed(Happening::Woke, MORNING + 120, 0);
+        assert_eq!(woken.last(), Some(&Step::Fetch), "a fetch that reached no network leaves the edition due");
+        let slept = bench.press_power(MORNING + 130, 0);
+        assert_eq!(slept.last(), Some(&Step::Log("sleep after the fetch".into())), "a fetch that runs is waited for");
+    }
+
+    #[test]
+    fn fetch_brings_articles_to_the_front_page() {
+        let mut bench = Bench::reading();
+        bench.tap(900, 700);
+        bench.feed(Happening::Fetched, EVENING, 0);
+        let files = [String::from("library/aeon/2026-12-15-b.md"), String::from(PATH)];
+        assert_eq!(bench.feed(Happening::Listed(&files), EVENING, 0), [Step::Read(files[0].clone())]);
+        let newer = "---\ntitle: Newer\nsource: aeon\npublished: 2026-12-15\nwords: 9\n---\n\nText.\n";
+        let steps = bench.feed(Happening::Loaded { path: &files[0], bytes: newer.as_bytes() }, EVENING, 0);
+        assert!(matches!(steps.as_slice(), [Step::Write(path, _)] if path == library::INDEX), "an open article stays");
+        let swipe = Input::Gesture(Gesture::between(Point { x: 500, y: 1200 }, Point { x: 500, y: 300 }));
+        let left = bench.feed(Happening::Request(swipe), EVENING, 0);
+        let Step::Write(_, index) = &left[1] else { panic!("the index is kept: {left:?}") };
+        let entries = Index::parse(index).entries;
+        assert_eq!(entries[0].progress, Progress::Unread, "the newer article stands first, unread");
+        assert_ne!(entries[1].progress, Progress::Unread, "and the open one keeps its own progress behind it");
+
+        let (mut bench, _) = Bench::with_article("");
+        bench.feed(Happening::Fetched, EVENING, 0);
+        let steps = bench.feed(Happening::Listed(&[String::from(PATH)]), EVENING, 0);
+        assert_eq!(steps.len(), 1, "a fetch that brought nothing repaints nothing");
+        let steps = bench.feed(Happening::Listed(&[]), EVENING, 0);
+        assert_eq!(steps.len(), 2, "a front page whose article is gone is shown anew");
     }
 
     #[test]
@@ -722,11 +933,13 @@ mod tests {
         let near = Now { wall: Stamp { seconds: MORNING - 5, micros: 0 }, up: idle + 10 };
         assert_eq!(bench.view.tick_in(&near), 5 * MILLISECONDS, "the alarm comes before the next try");
         let steps = bench.feed(Happening::Tick, MORNING, idle + 20);
-        assert_eq!(steps.last(), Some(&Step::Log("edition due".into())), "at the alarm's time it wakes by itself");
+        assert_eq!(steps, [Step::Log("edition due".into()), Step::Fetch], "at the alarm's time it fetches by itself");
+        bench.feed(Happening::Fetched, MORNING + 40, idle + 30);
+        let steps = bench.feed(Happening::Listed(&[]), MORNING + 40, idle + 30);
+        assert_eq!(steps.last(), Some(&Step::Suspend), "and tries to sleep again");
+        bench.feed(Happening::Refused, MORNING + 40, 2 * idle);
 
-        bench.press_power(MORNING + 60, 2 * idle);
-        bench.feed(Happening::Refused, MORNING + 60, 2 * idle);
-        let woken = [Step::Log("wake".into()), Step::Light(power::BOOT_LIGHT), shown, Step::ReadSupply];
+        let woken = [Step::Log("wake".into()), Step::Light(power::BOOT_LIGHT), shown, Step::ReadSupply, Step::Fetch];
         assert_eq!(bench.press_power(MORNING + 90, 2 * idle), woken, "the power key ends the doze");
     }
 
@@ -756,11 +969,11 @@ mod tests {
         let again = bench.feed(Happening::FetchAsked, EVENING, 1);
         assert_eq!(again, [Step::Log("a fetch runs already".into())], "a second is not, while the first runs");
         assert_eq!(bench.feed(Happening::Tick, EVENING, idle), [], "the idle time does not sleep a fetch");
-        assert_eq!(bench.feed(Happening::Fetched, EVENING, idle + 5), [], "the fetch ends");
+        bench.feed(Happening::Fetched, EVENING, idle + 5);
         assert_eq!(
             bench.feed(Happening::Tick, EVENING, 2 * idle + 5),
             [Step::ReadSupply],
-            "and the idle time counts again"
+            "once it has ended the idle time counts again"
         );
     }
 

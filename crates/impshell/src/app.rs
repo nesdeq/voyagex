@@ -4,9 +4,9 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fs, io};
 
-use voyagex_funcore::domain::library;
 use voyagex_funcore::domain::power::GOVERNOR;
 use voyagex_funcore::domain::settings::Theme;
+use voyagex_funcore::domain::{edition, library};
 use voyagex_funcore::gfx::WHITE;
 use voyagex_funcore::gfx::face::{self, Fonts};
 use voyagex_funcore::gfx::picture::Picture;
@@ -30,6 +30,8 @@ struct App {
     started: Instant,
     /// The way a worker tells the main loop of its end.
     messages: Sender<Message>,
+    /// The console's wait for the input that is being taken; letting go of it ends the wait.
+    taken: Option<Sender<()>>,
 }
 
 impl App {
@@ -66,10 +68,14 @@ impl App {
                     report(power::set_alarm(utc));
                     Vec::new()
                 }
-                Step::Suspend => match report(power::suspend()) {
-                    Some(()) => self.tell(Happening::Woke),
-                    None => self.tell(Happening::Refused),
-                },
+                Step::Suspend => {
+                    // The console answers before the Kindle sleeps: a suspend takes the port with it.
+                    self.taken = None;
+                    match report(power::suspend()) {
+                        Some(()) => self.tell(Happening::Woke),
+                        None => self.tell(Happening::Refused),
+                    }
+                }
                 Step::ReadSupply => {
                     let (battery, cable) = report(power::supply()).unwrap_or_default();
                     self.tell(Happening::Supply { battery: &battery, cable: &cable })
@@ -79,14 +85,14 @@ impl App {
                     self.tell(Happening::Listed(&files))
                 }
                 Step::Read(path) => {
-                    let text = report(storage::read(&path)).unwrap_or_default();
-                    self.tell(Happening::Loaded { path: &path, text: &text })
+                    let bytes = report(storage::read(&path)).unwrap_or_default();
+                    self.tell(Happening::Loaded { path: &path, bytes: &bytes })
                 }
                 Step::Write(path, text) => {
-                    report(storage::write(&path, &text));
+                    report(storage::write(&path, text.as_bytes()));
                     Vec::new()
                 }
-                Step::Fetch => match report(worker::start(self.messages.clone())) {
+                Step::Fetch => match report(worker::start(self.messages.clone(), self.picture.width())) {
                     Some(()) => Vec::new(),
                     None => self.tell(Happening::Fetched),
                 },
@@ -124,11 +130,12 @@ pub fn run() -> io::Result<Ending> {
     let display = Display::open()?;
     let geometry = display.geometry();
     println!("{geometry}");
-    let text = |path: &str| report(storage::read(path)).unwrap_or_default();
+    let text = |path: &str| report(storage::text(path)).unwrap_or_default();
     let hyphen = |name: &str| text(&format!("{}/{name}", session::HYPHEN));
     let setup = Setup {
         settings: &text(session::SETTINGS),
         index: &text(library::INDEX),
+        edition: &text(edition::LAST),
         patterns: &hyphen(session::PATTERNS),
         exceptions: &hyphen(session::EXCEPTIONS),
     };
@@ -149,6 +156,7 @@ pub fn run() -> io::Result<Ending> {
         display,
         started: Instant::now(),
         messages: sender,
+        taken: None,
     };
     if let Some(ending) = app.feed(Happening::Started)? {
         return Ok(ending);
@@ -178,7 +186,10 @@ pub fn run() -> io::Result<Ending> {
                 Some(kind) => Happening::Event(kind, event),
                 None => continue,
             },
-            Some(Message::Input(input)) => Happening::Request(input),
+            Some(Message::Input(input, taken)) => {
+                app.taken = Some(taken);
+                Happening::Request(input)
+            }
             Some(Message::Request) => continue,
             Some(Message::Fetch) => Happening::FetchAsked,
             Some(Message::Fetched) => Happening::Fetched,
@@ -187,7 +198,9 @@ pub fn run() -> io::Result<Ending> {
                 return Ok(ending);
             }
         };
-        if let Some(ending) = app.feed(happening)? {
+        let ending = app.feed(happening)?;
+        app.taken = None;
+        if let Some(ending) = ending {
             return Ok(ending);
         }
     }

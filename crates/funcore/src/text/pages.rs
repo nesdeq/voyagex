@@ -18,10 +18,13 @@ pub struct Row {
     pub gap: i32,
 }
 
-/// The rows of each page: whole lines, no heading last on a page, no line of a longer paragraph alone at a page's top or foot.
+/// The rows of each page: whole lines, no heading last on a page, no line of a longer paragraph alone at a page's top or foot. A first page too short for the first row holds none.
 pub fn paginate(rows: &[Row], first_height: i32, height: i32) -> Vec<Range<usize>> {
     let mut pages = Vec::new();
     let mut start = 0;
+    if rows.first().is_some_and(|row| row.height > first_height) {
+        pages.push(0..0);
+    }
     while start < rows.len() {
         let room = if pages.is_empty() { first_height } else { height };
         let mut used = 0;
@@ -87,6 +90,7 @@ mod tests {
             [0..2, 2..4, 4..6],
             "the gap above a paragraph counts, but not at a page's top"
         );
+        assert_eq!(paginate(&rows, 9, 30), [0..0, 0..3, 3..6], "a first page with no room for a line holds none");
     }
 
     #[test]

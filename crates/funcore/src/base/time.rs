@@ -44,6 +44,15 @@ pub fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (year_of_era + era * 400 + i64::from(month <= 2), month, day)
 }
 
+/// The date of a feed's `Mon, 14 Dec 2026 15:18:38 +0000`, as `2026-12-14`.
+pub fn feed_date(written: &str) -> Option<String> {
+    let mut words = written.split_whitespace().skip_while(|word| word.ends_with(','));
+    let (day, month, year) = (words.next()?.parse::<u32>().ok()?, words.next()?, words.next()?.parse::<u32>().ok()?);
+    let month =
+        MONTHS.iter().position(|name| name.get(..3).is_some_and(|short| short.eq_ignore_ascii_case(month)))? + 1;
+    Some(format!("{year:04}-{month:02}-{day:02}"))
+}
+
 /// A day of a year by a POSIX `Mm.w.d` rule, with the time of day its clocks change at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Change {
@@ -118,20 +127,39 @@ impl Zone {
         if is_daylight { daylight.offset } else { self.standard }
     }
 
+    fn civil(&self, utc: i64) -> (i64, i64, i64) {
+        civil_from_days((utc + self.offset(utc)).div_euclid(DAY))
+    }
+
     /// The date the zone's clocks show at a moment, as `15 December 2026`.
     pub fn date(&self, utc: i64) -> String {
-        let (year, month, day) = civil_from_days((utc + self.offset(utc)).div_euclid(DAY));
+        let (year, month, day) = self.civil(utc);
         format!("{day} {} {year}", MONTHS[(month - 1) as usize])
+    }
+
+    /// The date the zone's clocks show at a moment, as `2026-12-15`.
+    pub fn day(&self, utc: i64) -> String {
+        let (year, month, day) = self.civil(utc);
+        format!("{year:04}-{month:02}-{day:02}")
+    }
+
+    /// The moments at which the zone's clocks show the time of day, on the days from the one of a moment on, forward or back.
+    fn moments(&self, utc: i64, hour: i64, minute: i64, step: i64) -> impl Iterator<Item = i64> {
+        let today = (utc + self.offset(utc)).div_euclid(DAY);
+        (0..).map(move |days| {
+            let shown = (today + days * step) * DAY + hour * HOUR + minute * MINUTE;
+            shown - self.offset(shown - self.offset(utc))
+        })
     }
 
     /// The first moment after this one at which the zone's clocks show the time of day.
     pub fn next(&self, utc: i64, hour: i64, minute: i64) -> i64 {
-        let today = (utc + self.offset(utc)).div_euclid(DAY);
-        let moment = |day: i64| {
-            let shown = day * DAY + hour * HOUR + minute * MINUTE;
-            shown - self.offset(shown - self.offset(utc))
-        };
-        (today..).map(moment).find(|moment| *moment > utc).unwrap_or(utc)
+        self.moments(utc, hour, minute, 1).find(|moment| *moment > utc).unwrap_or(utc)
+    }
+
+    /// The last moment up to this one at which the zone's clocks showed the time of day.
+    pub fn last(&self, utc: i64, hour: i64, minute: i64) -> i64 {
+        self.moments(utc, hour, minute, -1).find(|moment| *moment <= utc).unwrap_or(utc)
     }
 }
 
@@ -234,10 +262,18 @@ mod tests {
     }
 
     #[test]
+    fn date_of_a_feed() {
+        assert_eq!(feed_date("Mon, 14 Dec 2026 15:18:38 +0000").as_deref(), Some("2026-12-14"));
+        assert_eq!(feed_date("3 Mar 2026 08:00:00 GMT").as_deref(), Some("2026-03-03"), "without the weekday");
+        assert_eq!(feed_date("2026-12-14T15:18:38Z"), None, "another form of date");
+    }
+
+    #[test]
     fn date_in_words() {
         let zone = Zone::parse(CENTRAL_EUROPE).expect("a rule");
         assert_eq!(zone.date(utc(2026, 12, 15, 16, 41)), "15 December 2026", "the same day in both");
         assert_eq!(zone.date(utc(2026, 12, 31, 23, 30)), "1 January 2027", "half past midnight of the new year there");
+        assert_eq!(zone.day(utc(2026, 12, 31, 23, 30)), "2027-01-01", "the same date in figures");
     }
 
     #[test]
@@ -255,5 +291,13 @@ mod tests {
             utc(2026, 3, 29, 4, 30),
             "across the change to summer time"
         );
+    }
+
+    #[test]
+    fn last_time_of_day() {
+        let zone = Zone::parse(CENTRAL_EUROPE).expect("a rule");
+        assert_eq!(zone.last(utc(2026, 12, 15, 16, 41), 6, 30), utc(2026, 12, 15, 5, 30), "this morning");
+        assert_eq!(zone.last(utc(2026, 12, 15, 5, 0), 6, 30), utc(2026, 12, 14, 5, 30), "yesterday's, before today's");
+        assert_eq!(zone.last(utc(2026, 12, 15, 5, 30), 6, 30), utc(2026, 12, 15, 5, 30), "the moment itself");
     }
 }

@@ -3,7 +3,7 @@ use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Sender};
 use std::{mem, thread};
 
 use voyagex_funcore::console::{Reply, Request, Verdict};
@@ -55,6 +55,14 @@ fn serve(port: File, messages: &Sender<Message>) -> bool {
         let Ok(line) = line else { return true };
         let mut replies = BufWriter::new(&port);
         let request = Request::parse(&line);
+        if let Some(Request::Input(input)) = request {
+            let (taken, held) = mpsc::channel::<()>();
+            if messages.send(Message::Input(input, taken)).is_err() {
+                return false;
+            }
+            // The input is answered once the interface has taken it and let go of its end, with what it changed shown.
+            let _ = held.recv();
+        }
         let written = match request {
             Some(Request::End(_) | Request::Input(_) | Request::Fetch) => {
                 writeln!(replies, "{}", Reply::Verdict(Verdict::Taken))
@@ -64,13 +72,14 @@ fn serve(port: File, messages: &Sender<Message>) -> bool {
         };
         let sent = written.and_then(|()| replies.flush());
         let message = match request {
-            Some(Request::End(ending)) => Message::End(ending),
-            Some(Request::Input(input)) => Message::Input(input),
-            Some(Request::Fetch) => Message::Fetch,
-            Some(Request::Shell(_)) | None => Message::Request,
+            Some(Request::End(ending)) => Some(Message::End(ending)),
+            Some(Request::Fetch) => Some(Message::Fetch),
+            Some(Request::Shell(_)) | None => Some(Message::Request),
+            Some(Request::Input(_)) => None,
         };
         // A session that is ending answers nothing more: its answer would be taken for the next session's.
-        if messages.send(message).is_err() || matches!(request, Some(Request::End(_))) {
+        let is_gone = message.is_some_and(|message| messages.send(message).is_err());
+        if is_gone || matches!(request, Some(Request::End(_))) {
             return false;
         }
         if sent.is_err() {

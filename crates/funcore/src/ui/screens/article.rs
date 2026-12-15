@@ -7,7 +7,10 @@ use core::ops::Range;
 use crate::domain::library::{Entry, Position};
 use crate::format::markdown::{self, Block, Kind, Style};
 use crate::gfx::Rect;
+use crate::gfx::dither::dither;
 use crate::gfx::font::PIXEL;
+use crate::gfx::picture::Picture;
+use crate::gfx::scale::scale;
 use crate::text::hyphen::Patterns;
 use crate::text::pages::{self, Row};
 use crate::text::set::{self, Column, Drop, Metrics, Run};
@@ -46,6 +49,8 @@ pub struct Layout {
     lines: Vec<Line>,
     rows: Vec<Row>,
     pages: Vec<Range<usize>>,
+    /// The lead picture as the first page shows it: at the column's width, in the panel's grays.
+    lead: Option<Picture>,
     head: Vec<String>,
     byline: String,
     title: String,
@@ -54,12 +59,13 @@ pub struct Layout {
     capital: Option<(usize, String)>,
 }
 
-/// Where a painted page can be tapped.
+/// Where a painted page can be tapped, and whether it shows a picture.
 pub struct Painted {
     /// Above this the tap asks for the bar.
     pub top: i32,
     pub close: Option<Rect>,
     pub buttons: Vec<(Rect, Button)>,
+    pub has_picture: bool,
 }
 
 struct Faces<'a, 'b>(&'a Canvas<'b>);
@@ -76,8 +82,14 @@ fn frame<'a>(canvas: &Canvas, layout_title: &'a str, source: &'a str, foot: &'a 
 }
 
 impl Layout {
-    /// Sets an article's body in the canvas's look, hyphenated by the patterns where the look justifies.
-    pub fn new(canvas: &mut Canvas, entry: &Entry, body: &str, patterns: Option<&Patterns>) -> Self {
+    /// Sets an article's body in the canvas's look, hyphenated by the patterns where the look justifies, under its lead picture where it has one.
+    pub fn new(
+        canvas: &mut Canvas,
+        entry: &Entry,
+        body: &str,
+        patterns: Option<&Patterns>,
+        lead: Option<&Picture>,
+    ) -> Self {
         let look = canvas.look;
         let content = canvas.frame(&frame(canvas, &entry.title, &entry.source, "")).content;
         let em = i32::from(look.regular.em);
@@ -139,12 +151,25 @@ impl Layout {
             lines,
             rows,
             pages: Vec::new(),
+            lead: None,
             head,
             byline,
             title: entry.title.clone(),
             source: entry.source.clone(),
             capital,
         };
+        // The picture takes the column's width, or as much of it as leaves the headline its place on the page.
+        let room = content.height - layout.head_height(canvas) - look.leading;
+        layout.lead = lead.filter(|lead| lead.width() > 0 && lead.height() > 0 && room > 0).map(|lead| {
+            let (wide, high) = (lead.width() as i32, lead.height() as i32);
+            let (width, height) = match high * content.width / wide {
+                height if height > room => ((wide * room / high).max(1), room),
+                height => (content.width, height.max(1)),
+            };
+            let mut shown = scale(lead, width as usize, height as usize);
+            dither(&mut shown);
+            shown
+        });
         let first = content.height - layout.head_height(canvas);
         layout.pages = pages::paginate(&layout.rows, first, content.height);
         if layout.pages.is_empty() {
@@ -153,20 +178,22 @@ impl Layout {
         layout
     }
 
-    /// The height of the headline and the byline over the first page's text.
+    /// The height of the picture, the headline and the byline over the first page's text.
     fn head_height(&self, canvas: &Canvas) -> i32 {
         let look = canvas.look;
-        self.head.len() as i32 * canvas.line(look.headline) + canvas.line(look.label) + look.leading
+        let lead = self.lead.as_ref().map_or(0, |lead| lead.height() as i32 + look.leading);
+        lead + self.head.len() as i32 * canvas.line(look.headline) + canvas.line(look.label) + look.leading
     }
 
     pub fn pages(&self) -> usize {
         self.pages.len()
     }
 
-    /// The page that holds a position.
+    /// The page that holds a position; the first of two that begin alike, as a first page without text and the one after it do.
     pub fn page_of(&self, position: Position) -> usize {
-        let starts = self.pages.iter().map(|page| self.position_at(page.start));
-        starts.take_while(|start| *start <= position).count().saturating_sub(1)
+        let starts: Vec<Position> = self.pages.iter().map(|page| self.position_at(page.start)).collect();
+        let last = starts.iter().take_while(|start| **start <= position).count().saturating_sub(1);
+        starts.iter().position(|start| *start == starts[last]).unwrap_or(last)
     }
 
     /// Where a page begins.
@@ -192,6 +219,10 @@ impl Layout {
         let content = framed.content;
         let mut y = content.top;
         if page == 0 {
+            if let Some(lead) = &self.lead {
+                canvas.picture.draw(content.left + (content.width - lead.width() as i32) / 2, y, lead);
+                y += lead.height() as i32 + look.leading;
+            }
             for line in &self.head {
                 canvas.text(look.headline, content.left, y + canvas.ascent(look.headline), line);
                 y += canvas.line(look.headline);
@@ -236,6 +267,6 @@ impl Layout {
                 buttons.push((area, button));
             }
         }
-        Painted { top: content.top, close: framed.close, buttons }
+        Painted { top: content.top, close: framed.close, buttons, has_picture: page == 0 && self.lead.is_some() }
     }
 }

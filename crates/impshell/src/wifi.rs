@@ -44,7 +44,7 @@ fn wait_for(what: &str, wait: Duration, mut holds: impl FnMut() -> bool) -> io::
 
 /// Loads the driver, joins a known network that is in range and takes a lease; returns the address.
 pub fn join() -> io::Result<String> {
-    let networks = wpa::networks(&storage::read(wpa::SECRETS)?);
+    let networks = wpa::networks(&storage::text(wpa::SECRETS)?);
     if networks.is_empty() {
         return Err(io::Error::other("no network is known: add one with vx wifi add"));
     }

@@ -12,22 +12,27 @@ fn home(path: &str) -> PathBuf {
     Path::new(session::HOME).join(path)
 }
 
-/// The text of a file in the home; a file that is not there is empty.
-pub fn read(path: &str) -> io::Result<String> {
+/// The bytes of a file in the home; a file that is not there holds none.
+pub fn read(path: &str) -> io::Result<Vec<u8>> {
     let path = home(path);
-    match fs::read_to_string(&path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+    match fs::read(&path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
         read => read.map_err(sys::at(&path)),
     }
 }
 
+/// The text of a file in the home; a file that is not there is empty.
+pub fn text(path: &str) -> io::Result<String> {
+    read(path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// Writes a file in the home beside its place and moves it into it.
-pub fn write(path: &str, text: &str) -> io::Result<()> {
+pub fn write(path: &str, bytes: &[u8]) -> io::Result<()> {
     let (path, staged) = (home(path), home(&[path, STAGED].concat()));
     if let Some(directory) = path.parent() {
         fs::create_dir_all(directory).map_err(sys::at(directory))?;
     }
-    fs::write(&staged, text).map_err(sys::at(&staged))?;
+    fs::write(&staged, bytes).map_err(sys::at(&staged))?;
     fs::rename(&staged, &path).map_err(sys::at(&path))
 }
 

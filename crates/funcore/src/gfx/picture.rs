@@ -1,7 +1,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::gfx::Rect;
+use crate::gfx::{Rect, WHITE};
 
 /// The most a pixel of a shape is covered: a shape holds 4 bits a pixel, as the panel tells 16 grays apart.
 pub const FULL_COVER: u8 = 15;
@@ -39,6 +39,12 @@ impl Picture {
         Self { width, height, pixels: vec![gray; width * height] }
     }
 
+    /// A picture of these pixels, rows from the top; where they are not its size's count they are cut, or white fills up.
+    pub fn of(width: usize, height: usize, mut pixels: Vec<u8>) -> Self {
+        pixels.resize(width * height, WHITE);
+        Self { width, height, pixels }
+    }
+
     pub fn width(&self) -> usize {
         self.width
     }
@@ -53,6 +59,21 @@ impl Picture {
 
     pub fn pixels(&self) -> &[u8] {
         &self.pixels
+    }
+
+    pub fn pixels_mut(&mut self) -> &mut [u8] {
+        &mut self.pixels
+    }
+
+    /// Copies another picture in, its top left corner at (left, top).
+    pub fn draw(&mut self, left: i32, top: i32, other: &Self) {
+        let seen = Rect { left, top, width: other.width as i32, height: other.height as i32 }.meet(&self.area());
+        let width = seen.width as usize;
+        for y in seen.top..seen.bottom() {
+            let from = (y - top) as usize * other.width + (seen.left - left) as usize;
+            let to = y as usize * self.width + seen.left as usize;
+            self.pixels[to..to + width].copy_from_slice(&other.pixels[from..from + width]);
+        }
     }
 
     /// The rows of the part of the area that lies in the picture, each with the place of its first pixel.
@@ -100,7 +121,20 @@ impl Picture {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gfx::{BLACK, WHITE};
+    use crate::gfx::BLACK;
+
+    #[test]
+    fn picture_drawn_into_another() {
+        let mut picture = Picture::new(4, 3, WHITE);
+        picture.draw(2, 1, &Picture::of(3, 3, (1..=9).collect()));
+        let rows: Vec<&[u8]> = picture.pixels().chunks(4).collect();
+        assert_eq!(
+            rows,
+            [[255, 255, 255, 255], [255, 255, 1, 2], [255, 255, 4, 5]],
+            "its part that lies inside, from its corner"
+        );
+        assert_eq!(Picture::of(2, 2, alloc::vec![7]).pixels(), [7, 255, 255, 255], "white fills what is missing");
+    }
 
     #[test]
     fn fill_is_clipped() {

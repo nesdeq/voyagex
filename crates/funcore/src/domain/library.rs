@@ -2,14 +2,19 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use crate::base::text;
+use crate::codec::{jpeg, png};
+use crate::gfx::picture::Picture;
+use crate::gfx::scale::scale;
+
 /// The directory in the home that holds the articles, and the path of the index.
 pub const LIBRARY: &str = "library";
 pub const INDEX: &str = "state/index";
 const ARTICLE: &str = ".md";
 const BRIEF: &str = ".brief.md";
+const LEAD: &str = ".lead.png";
 const FENCE: &str = "---";
 const FIELD: char = '\t';
-const BLOCKED: &str = "blocked";
 const HAS_BRIEF: &str = "brief";
 
 /// Where in an article the reader is: a block and a byte of its text, which hold across looks and sizes.
@@ -40,7 +45,6 @@ pub struct Entry {
     pub author: String,
     pub words: u32,
     pub progress: Progress,
-    pub is_blocked: bool,
     pub has_brief: bool,
 }
 
@@ -49,12 +53,78 @@ pub fn is_article(path: &str) -> bool {
     path.ends_with(ARTICLE) && !path.ends_with(BRIEF)
 }
 
+/// The path of the picture an article's lead image is kept ready as, from the article's path.
+pub fn lead_path(article: &str) -> Option<String> {
+    Some([article.strip_suffix(ARTICLE)?, LEAD].concat())
+}
+
+/// The ending of the file an image is kept in as it was fetched; none for a kind that is not read.
+pub fn image_ending(image: &[u8]) -> Option<&'static str> {
+    match image {
+        [0xFF, 0xD8, ..] => Some(".jpg"),
+        [0x89, b'P', b'N', b'G', ..] => Some(".png"),
+        _ => None,
+    }
+}
+
+/// An image as it was fetched, made ready for a panel of a width: gray, no wider than the panel, as a PNG file.
+pub fn lead(image: &[u8], width: usize) -> Option<Vec<u8>> {
+    let (wide, high, pixels) = jpeg::decode(image, width).or_else(|_| png::decode(image)).ok()?;
+    let picture = Picture::of(wide, high, pixels);
+    let picture = if wide > width { scale(&picture, width, (high * width / wide).max(1)) } else { picture };
+    Some(png::encode(picture.width(), picture.height(), picture.pixels()))
+}
+
 /// An article file's front matter as keys and values, and its body.
 pub fn split(file: &str) -> Option<(Vec<(&str, &str)>, &str)> {
     let rest = file.strip_prefix(FENCE)?.trim_start_matches('\r').strip_prefix('\n')?;
     let (front, body) = rest.split_once("\n---")?;
     let fields = front.lines().filter_map(|line| line.split_once(':')).map(|(key, value)| (key.trim(), value.trim()));
     Some((fields.collect(), body.trim_start_matches(['\r', '\n'])))
+}
+
+/// An article on its way into its file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Article<'a> {
+    pub title: &'a str,
+    /// The source's short name.
+    pub source: &'a str,
+    pub author: &'a str,
+    /// The date as `yyyy-mm-dd`.
+    pub published: &'a str,
+    pub url: &'a str,
+    pub guid: &'a str,
+    /// The name of the lead image's file beside the article's.
+    pub image: Option<&'a str>,
+    pub body: &'a str,
+}
+
+impl Article<'_> {
+    /// The path of the article's file from the home, without its ending: the library, the source, the date and the title's slug.
+    pub fn stem(&self) -> String {
+        format!("{LIBRARY}/{}/{}-{}", self.source, self.published, text::slug(self.title))
+    }
+
+    pub fn path(&self) -> String {
+        self.stem() + ARTICLE
+    }
+
+    /// The article's file: the front matter, then the body.
+    pub fn file(&self) -> String {
+        let line = |text: &str| text.replace(['\n', '\r'], " ");
+        let mut front = format!(
+            "{FENCE}\ntitle: {}\nsource: {}\nauthor: {}\npublished: {}\nurl: {}\nguid: {}\nwords: {}\n",
+            line(self.title),
+            self.source,
+            line(self.author),
+            self.published,
+            self.url,
+            line(self.guid),
+            text::words(self.body),
+        );
+        front.extend(self.image.map(|image| format!("image: {image}\n")));
+        format!("{front}{FENCE}\n\n{}\n", self.body.trim_end())
+    }
 }
 
 impl Entry {
@@ -87,10 +157,8 @@ impl Entry {
                 Progress::Begun(Position { block, byte }, far.min(100) as u8)
             }
         };
-        let marks = fields.next()?;
-        let has = |mark: &str| marks.split(' ').any(|word| word == mark);
-        let (is_blocked, has_brief) = (has(BLOCKED), has(HAS_BRIEF));
-        Some(Self { path, published, source, title, author, words, progress, is_blocked, has_brief })
+        let has_brief = fields.next()? == HAS_BRIEF;
+        Some(Self { path, published, source, title, author, words, progress, has_brief })
     }
 
     fn line(&self) -> String {
@@ -100,10 +168,6 @@ impl Entry {
             Progress::Read => "read".into(),
             Progress::Begun(position, far) => format!("{} {} {far}", position.block, position.byte),
         };
-        let marks: Vec<&str> = [(self.is_blocked, BLOCKED), (self.has_brief, HAS_BRIEF)]
-            .into_iter()
-            .filter_map(|(is, mark)| is.then_some(mark))
-            .collect();
         let fields = [
             clean(&self.path),
             clean(&self.published),
@@ -112,7 +176,7 @@ impl Entry {
             clean(&self.author),
             self.words.to_string(),
             progress,
-            marks.join(" "),
+            if self.has_brief { HAS_BRIEF.into() } else { String::new() },
         ];
         fields.join(&FIELD.to_string())
     }
@@ -170,6 +234,29 @@ mod tests {
     }
 
     #[test]
+    fn article_into_its_file() {
+        let article = Article {
+            title: "The Long Way: Round",
+            source: "aeon",
+            author: "A. Writer",
+            published: "2026-12-14",
+            url: "https://example.org/a",
+            guid: "a1",
+            image: Some("2026-12-14-the-long-way-round.jpg"),
+            body: "First paragraph.\n\nSecond.\n\n",
+        };
+        assert_eq!(
+            article.path(),
+            "library/aeon/2026-12-14-the-long-way-round.md",
+            "the source, the date and the slug"
+        );
+        let file = article.file();
+        assert!(file.ends_with("image: 2026-12-14-the-long-way-round.jpg\n---\n\nFirst paragraph.\n\nSecond.\n"));
+        let entry = Entry::of_file(&article.path(), &file).expect("an article file");
+        assert_eq!((entry.title.as_str(), entry.words), ("The Long Way: Round", 3), "it reads back");
+    }
+
+    #[test]
     fn index_round_trip() {
         let mut entry = Entry::of_file("library/aeon/2026-12-14-the-long-way-round.md", FILE).expect("an article file");
         assert_eq!((entry.title.as_str(), entry.source.as_str(), entry.words), ("The Long Way Round", "aeon", 3420));
@@ -178,7 +265,7 @@ mod tests {
         entry.has_brief = true;
         let older =
             Entry { path: "library/quanta/2026-12-01-b.md".into(), published: "2026-12-01".into(), ..Entry::default() };
-        let read = Entry { progress: Progress::Read, is_blocked: true, ..older.clone() };
+        let read = Entry { progress: Progress::Read, ..older.clone() };
         let mut index = Index::default();
         index.add(read.clone());
         index.add(entry.clone());

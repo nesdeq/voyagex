@@ -4,6 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fs, mem};
 
 use voyagex_funcore::base::time::Zone;
+use voyagex_funcore::domain::brief;
 use voyagex_funcore::domain::settings::Settings;
 use voyagex_funcore::net::wpa::{self, Network};
 use voyagex_funcore::session;
@@ -65,6 +66,17 @@ pub fn wifi(port: &mut Port, words: &[String]) -> io::Result<bool> {
     };
     push::write(port, wpa::secrets(&networks).as_bytes(), &path)?;
     Ok(true)
+}
+
+/// Asks for the OpenAI key and keeps it.
+pub fn openai(port: &mut Port) -> io::Result<()> {
+    let key = secret("OpenAI API key: ")?;
+    if key.is_empty() {
+        return Err(io::Error::other("no key was given"));
+    }
+    push::write(port, format!("{key}\n").as_bytes(), &home(brief::KEY))?;
+    println!("kept: a key of {} characters", key.len());
+    Ok(())
 }
 
 /// Sets the Kindle's clocks to the computer's and keeps the computer's zone in the Kindle's settings.

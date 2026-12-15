@@ -1,6 +1,8 @@
+pub mod dither;
 pub mod face;
 pub mod font;
 pub mod picture;
+pub mod scale;
 
 use core::fmt;
 use core::ops::Range;

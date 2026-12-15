@@ -153,33 +153,6 @@ fn unchunk(mut sent: &[u8]) -> Result<Vec<u8>, Flaw> {
     }
 }
 
-/// The cookies a session holds, each a name and its value.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Cookies(Vec<(String, String)>);
-
-impl Cookies {
-    /// Reads a `Cookie` header's value.
-    pub fn parse(header: &str) -> Self {
-        let pair = |pair: &str| pair.trim().split_once('=').map(|(name, value)| (name.into(), value.into()));
-        Self(header.split(';').filter_map(pair).collect())
-    }
-
-    /// Takes in the cookies an answer sets, each in place of the one of its name.
-    pub fn take(&mut self, response: &Response) {
-        let set = response.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case("Set-Cookie"));
-        for (name, value) in set.filter_map(|(_, value)| value.split(';').next()?.trim().split_once('=')) {
-            self.0.retain(|(held, _)| held != name);
-            self.0.push((name.into(), value.into()));
-        }
-    }
-
-    /// The `Cookie` header's value, where there is any cookie.
-    pub fn header(&self) -> Option<String> {
-        let pairs: Vec<String> = self.0.iter().map(|(name, value)| format!("{name}={value}")).collect();
-        (!pairs.is_empty()).then(|| pairs.join("; "))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,22 +226,11 @@ mod tests {
     }
 
     #[test]
-    fn redirects_and_cookies() {
+    fn redirects() {
         let from = Url::parse("https://example.org/a").expect("an address");
-        let moved = Response::parse(
-            b"HTTP/1.1 302 Found\r\nLocation: /b\r\nSet-Cookie: id=7; Path=/\r\nSet-Cookie: lang=en\r\n\r\n",
-        )
-        .expect("a response");
+        let moved = Response::parse(b"HTTP/1.1 302 Found\r\nLocation: /b\r\n\r\n").expect("a response");
         assert_eq!(moved.redirect(&from).map(|url| url.to_string()).as_deref(), Some("https://example.org/b"));
         let found = Response::parse(b"HTTP/1.1 200 OK\r\nLocation: /b\r\n\r\n").expect("a response");
         assert_eq!(found.redirect(&from), None, "only a redirect's status sends on");
-        let mut cookies = Cookies::parse("id=1; theme=dark");
-        cookies.take(&moved);
-        assert_eq!(
-            cookies.header().as_deref(),
-            Some("theme=dark; id=7; lang=en"),
-            "a set cookie takes the place of its name's"
-        );
-        assert_eq!(Cookies::default().header(), None, "no cookies, no header");
     }
 }

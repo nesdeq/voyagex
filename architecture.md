@@ -36,7 +36,7 @@ Rules for every change:
 | Frontlight | `/sys/class/backlight/max77696-bl/brightness` | 0 to 4095, 512 after boot |
 | Battery | `/sys/class/power_supply/max77696-battery/uevent` | capacity in percent, mV, mA, temperature |
 | Cable | `/sys/devices/system/wario_charger/wario_charger0/connected` | 1 while a USB cable is plugged in, 0 without |
-| Suspend | `/sys/power/state` | `mem` suspends to RAM; the alarm or the power key wakes, and the waking press arrives as an event dated before the write returns. The picture stays on the panel. Off the cable every suspend is taken. On a computer's USB port the write fails with `EBUSY` once the power chip has raised an interrupt in this boot (an alarm, the power key), each try dropping the console for a second |
+| Suspend | `/sys/power/state` | `mem` suspends to RAM; the alarm or the power key wakes, and the waking press arrives as an event dated before the write returns. The picture stays on the panel. Off the cable every suspend is taken. On a computer's USB port the write mostly fails with `EBUSY` once the power chip has raised an interrupt in this boot (the power key, an alarm), each try dropping the console for a second; after one alarm's wake the next suspend was taken |
 | Alarm | `/sys/class/rtc/rtc0/wakealarm` | a second of UTC; the kernel refuses a new alarm while one stands, so `0` is written first |
 | Clocks | `/dev/rtc0`, `/dev/rtc1` (MAX77696), `/dev/rtc2` (SNVS) | `rtc0` runs with the system clock |
 | CPU frequency | `/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor` | `performance` from Amazon's `system` job; voyagex writes `ondemand` at start |
@@ -100,8 +100,8 @@ The USB port is a CDC ACM serial port (`g_serial`, `/dev/ttyGS0` on the Kindle, 
 |---|---|
 | `sh COMMAND` | each line the command prints as `\|LINE`, then `ok` for status 0, `failed STATUS` otherwise |
 | `restart`, `reboot`, `poweroff`, `stock` | `ok`, then the session ends with that ending |
-| `tap X Y`, `swipe X1 Y1 X2 Y2`, `key next\|previous\|power` | `ok`, and the interface takes the input as from the panel or a key |
-| `fetch` | `ok`, and a fetch starts on a thread of its own, unless one runs |
+| `tap X Y`, `swipe X1 Y1 X2 Y2`, `key next\|previous\|power` | `ok`, once the interface has taken the input as from the panel or a key and the panel shows what it changed; before the suspend, where the input puts the Kindle to sleep |
+| `fetch` | `ok`, and an edition's fetch starts on a thread of its own, unless one runs |
 | anything else | `unknown command` |
 
 A thread of the binary answers the port and runs shell commands itself, so a busy main loop does not stop the console. It opens the port anew when the host leaves; the console comes back after a replug and after a suspend. After a request to end the session it answers nothing more, so that no answer of an ending session is taken for the next one's. A request sent while no session runs is lost, so `vx` probes with `sh echo TOKEN` until a session answers.
@@ -112,19 +112,21 @@ The console is a root shell for whoever holds the cable.
 
 ```
 crates/funcore    decisions and formats; tested on the host
+crates/funcore/assets/pictures  the pictures the decoders' tests read, written by scripts/testpictures.py
 crates/impshell   the voyagex binary: sys (ioctl, programs), display, input, power, storage, wifi, net (sockets, TLS), worker (a fetch's thread), console, app (the main loop), main
-crates/flasher    vx: port (serial console), push (file transfer), fonts (the strikes' baker), setup (networks, the clock), main (commands)
+crates/flasher    vx: port (serial console), push (file transfer), fonts (the strikes' baker), setup (networks, the clock, the API key), main (commands)
 device/           voyagex.conf (the upstart job), start.sh, dhcp.sh (run by the DHCP client), install.sh, uninstall.sh
 tools/rustc-remap the compiler wrapper that keeps this computer's paths out of what is built
 scripts/gates.sh  the gates
 scripts/fetchfonts.sh  downloads the fonts and their licenses into fonts/src
 scripts/fetchhyphen.sh downloads the hyphenation patterns and their license into hyphen/
+scripts/testpictures.py  writes the decoders' test pictures and the fixture lead image; run with uv
 fonts/            the fetched fonts (src) and the strikes baked from them (strikes); not in the repository
 hyphen/           the fetched hyphenation patterns; not in the repository
-fixtures/library  articles of filler text in the library's form, for the host renderer and for trying the reader
+fixtures/library  articles of filler text in the library's form, one with a drawn lead image, for the host renderer and for trying the reader
 ```
 
-On the Kindle's userstore, in `voyagex/`: `voyagex` (the binary), `start.sh`, `dhcp.sh`, `voyagex.conf` (the job as installed), `boot` (the flag), `tries` (the count), `log` and `log.1` (this boot's sessions and the boot's before), `fonts/` (the strikes), `hyphen/` (the patterns), `library/` (the articles), `state/settings` and `state/index`, `secrets/networks` (the Wi-Fi networks' names and passphrases, in the clear). On its root filesystem: `/etc/upstart/voyagex.conf`, nothing else.
+On the Kindle's userstore, in `voyagex/`: `voyagex` (the binary), `start.sh`, `dhcp.sh`, `voyagex.conf` (the job as installed), `boot` (the flag), `tries` (the count), `log` and `log.1` (this boot's sessions and the boot's before), `fonts/` (the strikes), `hyphen/` (the patterns), `library/` (the articles and their lead images), `state/` (`settings`, `index`, `feeds`, `edition`), `secrets/` (`networks`: the Wi-Fi networks' names and passphrases; `openai`: the API key; both in the clear). On its root filesystem: `/etc/upstart/voyagex.conf`, nothing else.
 
 ## Build
 
@@ -134,7 +136,7 @@ Any macOS or Linux with rustup builds everything; `rust-toolchain.toml` pins Rus
 cargo build --release -p voyagex-impshell --target armv7-unknown-linux-musleabihf
 ```
 
-The result is one static ELF of about 2.0 MB, three quarters of it TLS, at `target/armv7-unknown-linux-musleabihf/release/voyagex`.
+The result is one static ELF of about 2.1 MB, three quarters of it TLS, at `target/armv7-unknown-linux-musleabihf/release/voyagex`.
 
 The strikes are built once and after a change to a look's faces or sizes: `scripts/fetchfonts.sh`, then `cargo vx fonts`. The patterns are fetched once: `scripts/fetchhyphen.sh`.
 
@@ -151,9 +153,10 @@ The strikes are built once and after a change to a look's faces or sizes: `scrip
 | `vx shot FILE.png` | reads the framebuffer and writes what the screen shows as a PNG; about 2 s |
 | `vx sh COMMAND...` | runs a command line in the Kindle's shell and exits with its status |
 | `vx push FILE PATH` | writes a file to a path on the Kindle |
-| `vx tap X Y`, `vx swipe X1 Y1 X2 Y2`, `vx key next\|previous\|power` | feeds the interface an input; `key power` puts the Kindle to sleep, and the console is gone until it wakes |
-| `vx fetch` | starts a fetch; `vx log` shows how it goes |
+| `vx tap X Y`, `vx swipe X1 Y1 X2 Y2`, `vx key next\|previous\|power` | feeds the interface an input and returns once the panel shows what it changed, so that a `vx shot` after it sees it; `key power` puts the Kindle to sleep, and the console is gone until it wakes |
+| `vx fetch` | starts an edition's fetch; `vx log` shows how it goes |
 | `vx wifi add SSID`, `vx wifi list`, `vx wifi forget SSID` | edits the networks the Kindle may join; `add` asks for the passphrase without showing it, or reads it from a pipe |
+| `vx key openai` | asks for the OpenAI API key without showing it, or reads it from a pipe, and keeps it in `secrets/openai` |
 | `vx clock` | sets the Kindle's clocks to the computer's, keeps the computer's zone rule in `state/settings`, restarts the session |
 | `vx log` | prints the log of this boot's sessions |
 | `vx wait` | waits until a console is plugged in and answers |

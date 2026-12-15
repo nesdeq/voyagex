@@ -101,26 +101,11 @@ fn row(canvas: &mut Canvas, area: &Rect, entry: &Entry, is_current: bool, side: 
     facts.extend((!entry.author.is_empty()).then(|| entry.author.clone()));
     facts.push(format!("{} words", entry.words));
     facts.extend(entry.has_brief.then(|| "brief".into()));
-    let mut x = left;
-    if entry.is_blocked {
-        lock(canvas, x, baseline, side);
-        x += side + PAD / 2;
-        facts.push("blocked".into());
-    }
     let facts = canvas.label(&facts.join(&format!(" {DOT} ")));
-    canvas.text(label, x, baseline, &facts);
+    canvas.text(label, left, baseline, &facts);
     if look.chrome == Chrome::Ruled {
         canvas.fill(&Rect { top: area.bottom() - LINE, height: LINE, ..*area }, look.ink);
     }
-}
-
-/// A padlock: a body with a shackle over it.
-fn lock(canvas: &mut Canvas, left: i32, baseline: i32, side: i32) {
-    let ink = canvas.look.ink;
-    let body = Rect { left, top: baseline - side * 3 / 5, width: side, height: side * 3 / 5 };
-    canvas.fill(&body, ink);
-    let shackle = Rect { left: left + side / 5, top: baseline - side, width: side * 3 / 5, height: side / 2 };
-    canvas.picture.frame(&shackle, LINE, ink);
 }
 
 #[cfg(test)]

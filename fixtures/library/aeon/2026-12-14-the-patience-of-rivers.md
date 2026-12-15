@@ -6,6 +6,7 @@ published: 2026-12-14
 url: https://example.org/the-patience-of-rivers
 guid: fixture-rivers
 words: 930
+image: 2026-12-14-the-patience-of-rivers.jpg
 ---
 
 A river is the slowest argument a landscape can make. It begins as a seep under moss, a dampness that would not fill a cup, and it ends by moving mountains to the sea one grain at a time. Nobody who stands on its bank for an afternoon sees it win anything. The bank looks the same at five as it did at noon, the heron has not moved, and the water that passes is, as far as the eye can tell, the same water. *That is the trick of it.* The river does its work at a pace that falls below the threshold of attention, and so we take its results for the way things have always been.
