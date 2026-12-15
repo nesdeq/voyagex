@@ -1,5 +1,3 @@
-use crate::input::evdev::Event;
-
 /// The directory on the Kindle's userstore that holds the binary, its start script, its flags and its log.
 pub const HOME: &str = "/mnt/base-us/voyagex";
 /// The binary's name in `HOME`.
@@ -12,6 +10,8 @@ pub const TRIES: &str = "tries";
 pub const LOG: &str = "log";
 /// The name in `HOME` of the directory of the strikes.
 pub const FONTS: &str = "fonts";
+/// The path in `HOME` of the settings.
+pub const SETTINGS: &str = "state/settings";
 
 /// How a session ends in order; its status tells `device/start.sh` what comes next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,11 +38,6 @@ impl Ending {
     }
 }
 
-/// The ending an input event asks for.
-pub fn ending_of(event: &Event) -> Option<Ending> {
-    event.is_power_press().then_some(Ending::Poweroff)
-}
-
 /// Whether somebody has reached the session: its first input or console request shows that it can be left or replaced.
 #[derive(Default)]
 pub struct Proof {
@@ -64,13 +59,6 @@ mod tests {
     fn statuses_stable() {
         let statuses: Vec<u8> = Ending::ALL.iter().map(|ending| ending.status()).collect();
         assert_eq!(statuses, [3, 4, 5, 6], "start.sh acts on these numbers");
-    }
-
-    #[test]
-    fn power_press_powers_off() {
-        let press = Event { seconds: 0, micros: 0, kind: 1, code: 116, value: 1 };
-        assert_eq!(ending_of(&press), Some(Ending::Poweroff), "the power key switches the Kindle off");
-        assert_eq!(ending_of(&Event { code: 109, ..press }), None, "a page key ends nothing");
     }
 
     #[test]

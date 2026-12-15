@@ -141,7 +141,7 @@ Keyboard                 over Wi-Fi's Join
 
 **Keyboard.** QWERTY in four rows with shift, a second layer of digits and signs, backspace and enter, drawn in the theme's manner. It is the only place where anything is typed, and only a Wi-Fi passphrase is.
 
-**Sleep.** A short press of the power key, `Sleep` in Settings or 600 s without input (the idle time of Amazon's own power daemon) put the Kindle to sleep: the screen shows the theme's art, the light goes out, the alarm is set for the next edition, the Kindle suspends. The power key wakes it to the screen it left. The art is a full-screen picture each theme paints itself, with no content of the library in it.
+**Sleep.** A short press of the power key, `Sleep` in Settings or, off the cable, 600 s without input (the idle time of Amazon's own power daemon) put the Kindle to sleep: the screen shows the theme's art, the light goes out, the alarm is set for the next edition, the Kindle suspends. The power key wakes it to the screen it left. The art is a full-screen picture each theme paints itself, with no content of the library in it. On the cable the Kindle does not sleep by itself, so that it charges with the console in reach. Where the kernel refuses the suspend, as it does on a computer's USB port, the Kindle dozes: the sleep screen stays and the light is out, the power key or the edition's time wakes it, and every 600 s it tries to suspend again.
 
 ## Input
 
@@ -156,8 +156,9 @@ Keyboard                 over Wi-Fi's Join
 
 - A touch is the first contact of the panel's protocol B; further fingers are ignored.
 - A touch that ends within 9 mm (106 px at 300 px per inch) of where it began is a tap; one that travels further is a swipe along the axis it travelled most. Nothing that is tapped is smaller than 9 mm.
-- A touch that begins within 16 px of the left or right edge is dropped: a squeeze of a page key shows up there (measured at 0 to 13 px).
-- The press of the power key that woke the Kindle is no request to sleep: it is the one whose event time is not later than the moment the write to `/sys/power/state` returned.
+- A tap that ends within 16 px of the left or right edge is dropped: a squeeze of a page key shows up as a touch that begins up to 35 px from the edge and ends within 5 px of it (measured).
+- The power key acts when it is let go.
+- The press of the power key that woke the Kindle is no request to sleep: it is the one whose event time is not later than the moment the write to `/sys/power/state` returned (*checked* on two wakes).
 
 ## Themes
 
@@ -211,7 +212,7 @@ Wi-Fi is up only during a fetch and a brief's request. Networks are added from t
 
 - The CPU governor is `ondemand`, the mode Amazon's own configuration names; voyagex writes it at start.
 - The Kindle suspends when it sleeps; nothing runs between a sleep and a wake but the alarm for the next edition.
-- Below 4 % or 3460 mV, the limits of Amazon's boot, voyagex shows a low-battery picture and powers off.
+- Below 4 % or 3460 mV, the limits of Amazon's boot, and off the cable, voyagex shows a low-battery picture and powers off. It looks at the battery at start, at each wake and after each input.
 - The clocks hold UTC. Local time follows a POSIX TZ rule in `state/settings` (`CET-1CEST,M3.5.0,M10.5.0/3` for Central Europe), which `vx clock` reads from the computer's zone file and stores while it sets the Kindle's clocks.
 
 ## Console and vx
@@ -278,5 +279,4 @@ Each step ends in something the device shows or does.
 - **TLS on the Kindle.** The stack runs on the host; its handshake on the 3.0.35 kernel and its speed on one Cortex-A9 core are not measured.
 - **`wpa_supplicant` and `udhcpc` without Amazon's daemons.** The module loads and `wlan0` comes up; an association is not tried yet.
 - **Waveforms.** Whether the panel's waveform file holds `REAGL`, and after how many partial page turns the trace calls for a full update.
-- **The wake press.** That the waking press's event time is never later than the return of the suspend write.
 - **The time to lay out a 10000-word article.** The strikes are measured: all 67 take 24.5 MB, and 1.9 s to read from a cold cache.

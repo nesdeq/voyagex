@@ -35,10 +35,11 @@ Rules for every change:
 | Power key | `/dev/input/event0`, `max77696-onkey` | `KEY_POWER` (116); wakes the Kindle from suspend, and the waking press arrives as an event |
 | Frontlight | `/sys/class/backlight/max77696-bl/brightness` | 0 to 4095, 512 after boot |
 | Battery | `/sys/class/power_supply/max77696-battery/uevent` | capacity in percent, mV, mA, temperature |
-| Charger | `/sys/class/power_supply/max77696-charger/uevent` | online or not |
-| Suspend | `/sys/power/state` | `mem` suspends to RAM; an alarm of `/dev/rtc0` or the power key wakes. The picture stays on the panel |
-| Clocks | `/dev/rtc0`, `/dev/rtc1` (MAX77696), `/dev/rtc2` (SNVS) | |
-| CPU frequency | `/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor` | `performance` from Amazon's `system` job until something writes another |
+| Cable | `/sys/devices/system/wario_charger/wario_charger0/connected` | 1 while a USB cable is plugged in, 0 without |
+| Suspend | `/sys/power/state` | `mem` suspends to RAM; the alarm or the power key wakes, and the waking press arrives as an event dated before the write returns. The picture stays on the panel. Off the cable every suspend is taken. On a computer's USB port the write fails with `EBUSY` once the power chip has raised an interrupt in this boot (an alarm, the power key), each try dropping the console for a second |
+| Alarm | `/sys/class/rtc/rtc0/wakealarm` | a second of UTC; the kernel refuses a new alarm while one stands, so `0` is written first |
+| Clocks | `/dev/rtc0`, `/dev/rtc1` (MAX77696), `/dev/rtc2` (SNVS) | `rtc0` runs with the system clock |
+| CPU frequency | `/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor` | `performance` from Amazon's `system` job; voyagex writes `ondemand` at start |
 | Watchdog | none in userspace | 60 s hardware watchdog that the kernel itself pings every 15 s: it catches a hung kernel, not a hung session |
 | USB | modules `g_file_storage`, `g_serial`, `g_ether` on `arcotg_udc` | one gadget at a time |
 | Wi-Fi | modules `ath6kl_sdio`, `cfg80211` (AR6003, nl80211) | Amazon loads them with `recovery_enable=1 suspend_mode=1 board_data_file=/opt/ar6k/target/AR6003/hw2.1.1/bin/AR6003_wfo_calfile.bin`; `wlan0` appears about 1 s after the load |
@@ -99,9 +100,10 @@ The USB port is a CDC ACM serial port (`g_serial`, `/dev/ttyGS0` on the Kindle, 
 |---|---|
 | `sh COMMAND` | each line the command prints as `\|LINE`, then `ok` for status 0, `failed STATUS` otherwise |
 | `restart`, `reboot`, `poweroff`, `stock` | `ok`, then the session ends with that ending |
+| `tap X Y`, `swipe X1 Y1 X2 Y2`, `key next\|previous\|power` | `ok`, and the interface takes the input as from the panel or a key |
 | anything else | `unknown command` |
 
-A thread of the binary answers the port and runs shell commands itself, so a busy main loop does not stop the console. It opens the port anew when the host leaves; the console comes back after a replug and after a suspend. A request sent while no session runs is lost, so `vx` probes with `sh echo TOKEN` until a session answers.
+A thread of the binary answers the port and runs shell commands itself, so a busy main loop does not stop the console. It opens the port anew when the host leaves; the console comes back after a replug and after a suspend. After a request to end the session it answers nothing more, so that no answer of an ending session is taken for the next one's. A request sent while no session runs is lost, so `vx` probes with `sh echo TOKEN` until a session answers.
 
 The console is a root shell for whoever holds the cable.
 
@@ -109,7 +111,7 @@ The console is a root shell for whoever holds the cable.
 
 ```
 crates/funcore    decisions and formats; tested on the host
-crates/impshell   the voyagex binary: sys (ioctl), display, input, console, main
+crates/impshell   the voyagex binary: sys (ioctl), display, input, power, console, app (the main loop), main
 crates/flasher    vx: port (serial console), push (file transfer), fonts (the strikes' baker), main (commands)
 device/           voyagex.conf (the upstart job), start.sh, install.sh, uninstall.sh
 tools/rustc-remap the compiler wrapper that keeps this computer's paths out of what is built
@@ -118,7 +120,7 @@ scripts/fetchfonts.sh  downloads the fonts and their licenses into fonts/src
 fonts/            the fetched fonts (src) and the strikes baked from them (strikes); not in the repository
 ```
 
-On the Kindle's userstore, in `voyagex/`: `voyagex` (the binary), `start.sh`, `voyagex.conf` (the job as installed), `boot` (the flag), `tries` (the count), `log` and `log.1` (this boot's sessions and the boot's before), `fonts/` (the strikes). On its root filesystem: `/etc/upstart/voyagex.conf`, nothing else.
+On the Kindle's userstore, in `voyagex/`: `voyagex` (the binary), `start.sh`, `voyagex.conf` (the job as installed), `boot` (the flag), `tries` (the count), `log` and `log.1` (this boot's sessions and the boot's before), `fonts/` (the strikes), `state/settings` (key and value lines). On its root filesystem: `/etc/upstart/voyagex.conf`, nothing else.
 
 ## Build
 
@@ -143,6 +145,7 @@ The strikes are built once and after a change to a face: `scripts/fetchfonts.sh`
 | `vx shot FILE.png` | reads the framebuffer and writes what the screen shows as a PNG; about 2 s |
 | `vx sh COMMAND...` | runs a command line in the Kindle's shell and exits with its status |
 | `vx push FILE PATH` | writes a file to a path on the Kindle |
+| `vx tap X Y`, `vx swipe X1 Y1 X2 Y2`, `vx key next\|previous\|power` | feeds the interface an input; `key power` puts the Kindle to sleep, and the console is gone until it wakes |
 | `vx log` | prints the log of this boot's sessions |
 | `vx wait` | waits until a console is plugged in and answers |
 | `vx restart`, `reboot`, `poweroff`, `stock` | ends the session that way; a reboot answers on the console again after about 25 s |
@@ -181,6 +184,7 @@ cargo build --release -p voyagex-impshell --target armv7-unknown-linux-musleabih
 - The `poweroff` and `stock` endings: they run Amazon's `poweroff` and `reboot` as the verified `reboot` ending does.
 - A restart forced by holding the power button during a hung session. `reboot -f` from the console, which also skips the shutdown, was followed by a normal boot.
 - Wi-Fi beyond the interface coming up: a scan right after `ifconfig wlan0 up` failed because the chip's firmware was not ready yet.
+- Why a suspend is refused on a computer's USB port: the kernel returns `EBUSY` where a wake-capable interrupt is pending as it enters the suspend, and which one is pending was not found. A charger without a computer behind it was not tried.
 - The light sensor and the cover sensor, and haptics other than the page keys' own click.
 - Sessions longer than a few minutes: the growth of `syslog-ng`'s files in the tmpfs, power draw under the `performance` governor.
 - `vx` on Linux.

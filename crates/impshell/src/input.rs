@@ -21,8 +21,8 @@ pub fn enable_page_keys() -> io::Result<()> {
     sys::ioctl(&keypad, KEYPAD_IOCTL_EVENT_ENABLE, &mut 1u32).map_err(sys::at(path))
 }
 
-/// Opens every event device, starts a thread that sends on its records, and returns the devices' names.
-pub fn start(messages: &Sender<Message>) -> io::Result<Vec<String>> {
+/// Opens every event device, starts a thread that sends on its records, and returns each device's node and name.
+pub fn start(messages: &Sender<Message>) -> io::Result<Vec<(PathBuf, String)>> {
     let directory = Path::new(DEVICES);
     let mut nodes: Vec<PathBuf> = fs::read_dir(directory)
         .map_err(sys::at(directory))?
@@ -30,11 +30,12 @@ pub fn start(messages: &Sender<Message>) -> io::Result<Vec<String>> {
         .filter(|path| path.file_name().is_some_and(|name| name.as_encoded_bytes().starts_with(NODE_PREFIX.as_bytes())))
         .collect();
     nodes.sort();
-    let mut names = Vec::new();
-    for (device, node) in nodes.iter().enumerate() {
-        let mut file = File::open(node).map_err(sys::at(node))?;
+    let mut devices = Vec::new();
+    for (device, node) in nodes.into_iter().enumerate() {
+        let mut file = File::open(&node).map_err(sys::at(&node))?;
         let name = Path::new(CLASS).join(node.file_name().unwrap_or_default()).join("device/name");
-        names.push(format!("{} {}", node.display(), fs::read_to_string(&name).map_err(sys::at(&name))?.trim_end()));
+        let name = fs::read_to_string(&name).map_err(sys::at(&name))?.trim_end().to_owned();
+        devices.push((node, name));
         let messages = messages.clone();
         thread::Builder::new().name(format!("input{device}")).spawn(move || {
             let mut record = [0; Event::SIZE];
@@ -43,5 +44,5 @@ pub fn start(messages: &Sender<Message>) -> io::Result<Vec<String>> {
             {}
         })?;
     }
-    Ok(names)
+    Ok(devices)
 }

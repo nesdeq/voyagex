@@ -3,8 +3,10 @@
 
 extern crate alloc;
 
+pub mod base;
 pub mod codec;
 pub mod console;
+pub mod domain;
 pub mod gfx;
 pub mod input;
 pub mod session;

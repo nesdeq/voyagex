@@ -20,6 +20,9 @@ usage: vx COMMAND
   shot FILE.png     write what the Kindle's screen shows as a PNG file
   sh COMMAND...     run a command line in the Kindle's shell
   push FILE PATH    write a file to a path on the Kindle
+  tap X Y           tap the screen at a pixel
+  swipe X1 Y1 X2 Y2 swipe from one pixel to another
+  key NAME          press a key: next, previous or power
   log               print the log of this boot's sessions
   wait              wait until a console is plugged in and answers, as after a reboot
   restart           run the binary on the Kindle anew
@@ -88,11 +91,17 @@ fn run(arguments: &[String]) -> io::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         [command, drive] if command == "install" => install(Path::new(drive)).map(|()| ExitCode::SUCCESS),
-        [command] => match Request::parse(command) {
-            Some(Request::End(ending)) => end(&mut Port::open()?, ending),
-            _ => usage(),
-        },
-        _ => usage(),
+        words => {
+            let line = words.join(" ");
+            match Request::parse(&line) {
+                Some(Request::End(ending)) => end(&mut Port::open()?, ending),
+                Some(request @ Request::Input(_)) => {
+                    let answer = Port::open()?.ask(&request)?;
+                    Ok(if answer.verdict == Verdict::Taken { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+                }
+                _ => usage(),
+            }
+        }
     }
 }
 

@@ -19,8 +19,7 @@ const SHELL_PRELUDE: &str = "exec 2>&1\n";
 pub fn start(messages: Sender<Message>) -> io::Result<()> {
     let mut port = open()?;
     thread::Builder::new().name("console".into()).spawn(move || {
-        loop {
-            serve(port, &messages);
+        while serve(port, &messages) {
             port = match open() {
                 Ok(port) => port,
                 Err(error) => return eprintln!("{error}"),
@@ -50,26 +49,32 @@ fn open() -> io::Result<File> {
     }
 }
 
-/// Answers the port's lines until its host leaves, which hangs the port up.
-fn serve(port: File, messages: &Sender<Message>) {
+/// Answers the port's lines until its host leaves, which hangs the port up, and tells whether the console goes on.
+fn serve(port: File, messages: &Sender<Message>) -> bool {
     for line in BufReader::new(&port).lines() {
-        let Ok(line) = line else { return };
+        let Ok(line) = line else { return true };
         let mut replies = BufWriter::new(&port);
         let request = Request::parse(&line);
         let written = match request {
-            Some(Request::End(_)) => writeln!(replies, "{}", Reply::Verdict(Verdict::Taken)),
+            Some(Request::End(_) | Request::Input(_)) => writeln!(replies, "{}", Reply::Verdict(Verdict::Taken)),
             Some(Request::Shell(command)) => run(command, &mut replies),
             None => writeln!(replies, "{}", Reply::Verdict(Verdict::Refused)),
         };
         let sent = written.and_then(|()| replies.flush());
         let message = match request {
             Some(Request::End(ending)) => Message::End(ending),
+            Some(Request::Input(input)) => Message::Input(input),
             Some(Request::Shell(_)) | None => Message::Request,
         };
-        if messages.send(message).is_err() || sent.is_err() {
-            return;
+        // A session that is ending answers nothing more: its answer would be taken for the next session's.
+        if messages.send(message).is_err() || matches!(request, Some(Request::End(_))) {
+            return false;
+        }
+        if sent.is_err() {
+            return true;
         }
     }
+    true
 }
 
 /// Runs the command line in the shell and writes what it printed, then how it ended.

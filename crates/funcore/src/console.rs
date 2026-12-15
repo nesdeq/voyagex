@@ -1,5 +1,6 @@
 use core::fmt;
 
+use crate::input::Input;
 use crate::session::Ending;
 
 const SHELL: &str = "sh ";
@@ -15,13 +16,16 @@ pub enum Request<'a> {
     End(Ending),
     /// Run a command line in the device's shell and send back what it prints.
     Shell(&'a str),
+    /// Feed the interface an input, as the panel or a key would.
+    Input(Input),
 }
 
 impl<'a> Request<'a> {
     pub fn parse(line: &'a str) -> Option<Self> {
         let line = line.trim();
         let ending = Ending::ALL.into_iter().find(|ending| verb(*ending) == line);
-        ending.map(Self::End).or_else(|| line.strip_prefix(SHELL).map(Self::Shell))
+        let shell = || line.strip_prefix(SHELL).map(Self::Shell);
+        ending.map(Self::End).or_else(shell).or_else(|| Input::parse(line).map(Self::Input))
     }
 }
 
@@ -30,6 +34,7 @@ impl fmt::Display for Request<'_> {
         match self {
             Self::End(ending) => f.write_str(verb(*ending)),
             Self::Shell(command) => write!(f, "{SHELL}{command}"),
+            Self::Input(input) => input.fmt(f),
         }
     }
 }
@@ -102,6 +107,7 @@ impl fmt::Display for Reply<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::input::keys::Key;
 
     #[test]
     fn request_round_trip() {
@@ -111,6 +117,7 @@ mod tests {
             (Request::End(Ending::Poweroff), "poweroff"),
             (Request::End(Ending::Stock), "stock"),
             (Request::Shell("cat /proc/version"), "sh cat /proc/version"),
+            (Request::Input(Input::Key(Key::Power)), "key power"),
         ];
         for (request, line) in requests {
             assert_eq!(request.to_string(), line, "the line start.sh's rescue reads too");

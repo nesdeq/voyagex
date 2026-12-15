@@ -1,9 +1,5 @@
 use core::fmt;
 
-const EV_KEY: u16 = 0x01;
-const KEY_POWER: u16 = 116;
-const PRESSED: i32 = 1;
-
 /// One record of an input device, as a 32-bit kernel writes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Event {
@@ -26,10 +22,6 @@ impl Event {
             code: u16::from_le_bytes([c0, c1]),
             value: i32::from_le_bytes([v0, v1, v2, v3]),
         }
-    }
-
-    pub(crate) fn is_power_press(&self) -> bool {
-        self.kind == EV_KEY && self.code == KEY_POWER && self.value == PRESSED
     }
 }
 
@@ -55,14 +47,5 @@ mod tests {
             "each field is read little-endian at its offset"
         );
         assert_eq!(event.to_string(), "10000.123456 type 1 code 116 value 1", "the log line names every field");
-    }
-
-    #[test]
-    fn power_press_alone_recognised() {
-        let press = Event::read(&POWER_PRESS);
-        assert!(press.is_power_press(), "the power key going down is a press");
-        assert!(!Event { value: 0, ..press }.is_power_press(), "its release is none");
-        assert!(!Event { code: 104, ..press }.is_power_press(), "another key is none");
-        assert!(!Event { kind: 3, ..press }.is_power_press(), "an axis with the key's code is none");
     }
 }
