@@ -8,9 +8,12 @@ use std::process::ExitCode;
 use std::sync::mpsc;
 use std::{fs, io};
 
-use voyagex_funcore::card;
-use voyagex_funcore::evdev::Event;
+use voyagex_funcore::gfx::WHITE;
+use voyagex_funcore::gfx::face::{self, Fonts};
+use voyagex_funcore::gfx::picture::Picture;
+use voyagex_funcore::input::evdev::Event;
 use voyagex_funcore::session::{self, Ending, Proof};
+use voyagex_funcore::ui::specimen;
 
 use crate::display::Display;
 
@@ -36,7 +39,23 @@ fn main() -> ExitCode {
     }
 }
 
-/// Shows the card and returns once an input or the console ends the session.
+/// Reads every strike in the fonts directory.
+fn load_fonts() -> Fonts {
+    let directory = Path::new(session::HOME).join(session::FONTS);
+    let mut fonts = Fonts::default();
+    let entries = fs::read_dir(&directory).map_err(sys::at(&directory));
+    for entry in entries.inspect_err(|error| eprintln!("{error}")).into_iter().flatten().flatten() {
+        if let Some((face, em)) = face::parse_file_name(&entry.file_name().to_string_lossy()) {
+            match fs::read(entry.path()) {
+                Ok(file) => fonts.add(face, em, file),
+                Err(error) => eprintln!("{}", sys::at(&entry.path())(error)),
+            }
+        }
+    }
+    fonts
+}
+
+/// Shows the specimen and returns once an input or the console ends the session.
 fn run() -> io::Result<Ending> {
     let (sender, messages) = mpsc::channel();
     match console::start(sender.clone()) {
@@ -48,11 +67,11 @@ fn run() -> io::Result<Ending> {
     let mut display = Display::open()?;
     let geometry = display.geometry();
     println!("{geometry}");
-    if let Some(pixels) = display.pixels() {
-        let refresh = card::paint(&geometry, pixels);
-        display.refresh(&refresh)?;
-        println!("refresh done");
-    }
+    let fonts = load_fonts();
+    let mut picture = Picture::new(geometry.width as usize, geometry.height as usize, WHITE);
+    let refresh = specimen::paint(&mut picture, &fonts);
+    display.show(&picture, &refresh)?;
+    println!("refresh done");
     match input::enable_page_keys() {
         Ok(()) => println!("page keys enabled"),
         Err(error) => eprintln!("{error}"),

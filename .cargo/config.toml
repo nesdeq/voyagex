@@ -8,5 +8,5 @@ linker = "rust-lld"
 rustflags = ["-C", "link-self-contained=yes"]
 
 [alias]
-# `cargo vx COMMAND` runs the host tool from anywhere in the workspace.
-vx = "run --quiet -p voyagex-flasher --"
+# `cargo vx COMMAND` runs the host tool from anywhere in the workspace, optimized: unoptimized, baking the strikes takes hours.
+vx = "run --release --quiet -p voyagex-flasher --"

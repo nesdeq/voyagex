@@ -1,3 +1,4 @@
+mod fonts;
 mod port;
 mod push;
 
@@ -5,14 +6,18 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::{env, fs, io};
 
+use voyagex_funcore::codec::{base64, inflate, png};
 use voyagex_funcore::console::{Request, Verdict};
+use voyagex_funcore::gfx;
 use voyagex_funcore::session::{self, Ending};
 
 use crate::port::Port;
 
 const USAGE: &str = "\
 usage: vx COMMAND
-  flash             build voyagex, push it and its start script over the console, restart the session
+  flash             build voyagex, push it and its start script, make the Kindle's strikes the baked ones, restart the session
+  fonts             bake the strikes from the fonts scripts/fetchfonts.sh fetched
+  shot FILE.png     write what the Kindle's screen shows as a PNG file
   sh COMMAND...     run a command line in the Kindle's shell
   push FILE PATH    write a file to a path on the Kindle
   log               print the log of this boot's sessions
@@ -52,8 +57,15 @@ fn run(arguments: &[String]) -> io::Result<ExitCode> {
             let mut port = Port::open()?;
             push::push(&mut port, &binary, &home(session::BINARY))?;
             push::push(&mut port, &root.join(DEVICE_FILES).join(session::START), &home(session::START))?;
+            let strikes = root.join(fonts::STRIKES);
+            if strikes.is_dir() {
+                let (pushed, removed) = push::sync(&mut port, &strikes, &home(session::FONTS))?;
+                println!("strikes: {pushed} pushed, {removed} removed");
+            }
             end(&mut port, Ending::Restart)
         }
+        [command] if command == "fonts" => fonts::bake(&workspace()?).map(|()| ExitCode::SUCCESS),
+        [command, file] if command == "shot" => shot(Path::new(file)).map(|()| ExitCode::SUCCESS),
         [command, words @ ..] if command == "sh" && !words.is_empty() => {
             let answer = Port::open()?.ask(&Request::Shell(&words.join(" ")))?;
             answer.printed.iter().for_each(|line| println!("{line}"));
@@ -96,6 +108,22 @@ fn end(port: &mut Port, ending: Ending) -> io::Result<ExitCode> {
         port.wait_ready()?;
     }
     Ok(if answer.verdict == Verdict::Taken { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}
+
+/// Reads the Kindle's framebuffer and writes what it shows as a PNG file.
+fn shot(file: &Path) -> io::Result<()> {
+    const FRAMEBUFFER: &str = "/sys/class/graphics/fb0";
+    let mut port = Port::open()?;
+    let facts = port.shell(&format!("cat {FRAMEBUFFER}/stride {FRAMEBUFFER}/modes"))?;
+    let unread = || io::Error::other(format!("the framebuffer tells {facts:?}"));
+    let [stride, mode, ..] = facts.as_slice() else { return Err(unread()) };
+    let stride: usize = stride.parse().map_err(|_| unread())?;
+    let (width, height) = gfx::parse_mode(mode).ok_or_else(unread)?;
+    let packed = port.shell(&format!("dd if=/dev/fb0 bs={stride} count={height} 2>/dev/null | gzip -1 | base64"))?;
+    let unpacked = base64::decode(&packed.concat()).and_then(|packed| inflate::gunzip(&packed).ok());
+    let rows = unpacked.ok_or_else(|| io::Error::other("the framebuffer did not arrive whole"))?;
+    let pixels: Vec<u8> = rows.chunks(stride).flat_map(|row| &row[..width.min(row.len())]).copied().collect();
+    fs::write(file, png::encode(width, height, &pixels))
 }
 
 /// The workspace the current directory lies in.

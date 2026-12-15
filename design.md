@@ -171,12 +171,12 @@ A theme is a `Look`: for each element one style value (faces and sizes, rules, m
 | Night | as Book | as Book | white on black |
 | Classic Mac | a bitmap face of the 1980s desktop, ragged right, at whole multiples of its pixels | a bitmap system face; title bars with stripes, a menu bar, 1-bit patterns | windows with close boxes for Back, rounded buttons |
 
-The faces are open-licensed fonts fetched by `scripts/fetchfonts.sh` from their projects' repositories, each with its license file; a face without an open license is not used. The art and every icon are drawn by the theme's own code and copy no existing artwork.
+The faces are open-licensed fonts fetched by `scripts/fetchfonts.sh` from their projects' repositories, each with its license file; a face without an open license is not used. All are under the SIL Open Font License 1.1: Literata (Book, Night); Newsreader, Playfair Display and UnifrakturCook (Newspaper); IBM Plex Mono (Terminal); Ark Pixel at 10 and 12 px and Jersey 10 (Classic Mac). The art and every icon are drawn by the theme's own code and copy no existing artwork.
 
 ## Typography
 
 - **Faces.** `vx fonts` rasterizes each face at each size a look uses into a strike: per glyph its advance, its offset and a 4-bit coverage bitmap (the panel shows 16 grays), plus the kerning pairs. The strikes are files in `fonts/`; funcore reads the format and never an outline. The rasterizer is a dependency of the host tool alone.
-- **Sizes.** Text sets at 9, 10, 11, 12 or 14 pt, 10 by default; at 300 px per inch a point is 300/72 px.
+- **Sizes.** Text sets at 9, 10, 11, 12 or 14 pt, 10 by default; at 300 px per inch a point is 300/72 px. A face drawn on squares is baked only where a square is 2, 3, 4 or 5 whole pixels (a pixel of a 72 px per inch screen is 4.17 of the panel's).
 - **Lines.** Justified themes break paragraphs by total fit (Knuth and Plass) with Liang's hyphenation from the TeX patterns for American English in `hyphen/`; ragged themes break first-fit without hyphens.
 - **Pages.** An article is laid out for the look and size when it opens, into pages of whole lines: no heading as a page's last line, no single line of a paragraph alone at a page's top or foot where the paragraph has more than three.
 - **Characters.** Latin with the typographic punctuation, dashes, quotes and accents the six sources print. A character no strike holds shows as a box.
@@ -233,7 +233,7 @@ The console gains the requests the app answers itself; each is a `Request` varia
 | `vx clock` | sets the Kindle's clocks and time zone rule to the computer's |
 | `vx fonts` | bakes the strikes from the fetched fonts |
 | `vx export DIR` | copies the library to the computer |
-| `vx flash` | as now, and pushes the files of `fonts/` and `hyphen/` that differ |
+| `vx flash` | as now, and makes the Kindle's `fonts/` and `hyphen/` hold the computer's files and no others |
 
 `vx shot` with the input requests lets a change to the interface be driven and looked at from the computer.
 
@@ -244,8 +244,8 @@ funcore's modules stand in layers, each importing only lower ones:
 | Layer | Modules |
 |---|---|
 | `base` | `lines` (key and value files), `text` (UTF-8 helpers, slugs), `time` (dates, the TZ rule) |
-| `codec` | `inflate`, `jpeg`, `png`, `base64` |
-| `gfx` | `picture` (the gray picture and its damage), `font` (strikes), `dither`, `scale` |
+| `codec` | `bytes`, `checksum` (CRC-32, Adler-32, `cksum`), `inflate`, `jpeg`, `png`, `base64` |
+| `gfx` | `picture` (the gray picture and its damage), `font` (strikes), `face` (the faces, their sizes and loaded strikes), `dither`, `scale` |
 | `text` | `hyphen` (Liang), `breaks` (total fit, first fit), `pages` |
 | `format` | `json`, `html`, `rss`, `markdown` |
 | `net` | `http`, `sntp`, `wpa` (configuration and control messages), `dhcp` (the lease `dhcp.sh` reports) |
@@ -279,4 +279,4 @@ Each step ends in something the device shows or does.
 - **`wpa_supplicant` and `udhcpc` without Amazon's daemons.** The module loads and `wlan0` comes up; an association is not tried yet.
 - **Waveforms.** Whether the panel's waveform file holds `REAGL`, and after how many partial page turns the trace calls for a full update.
 - **The wake press.** That the waking press's event time is never later than the return of the suspend write.
-- **Strike sizes in memory** and the time to lay out a 10000-word article.
+- **The time to lay out a 10000-word article.** The strikes are measured: all 67 take 24.5 MB, and 1.9 s to read from a cold cache.

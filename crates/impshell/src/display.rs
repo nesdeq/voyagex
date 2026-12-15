@@ -4,6 +4,7 @@ use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::{io, ptr, slice};
 
+use voyagex_funcore::gfx::picture::Picture;
 use voyagex_funcore::gfx::{Geometry, Refresh, Waveform};
 
 use crate::sys;
@@ -15,7 +16,9 @@ const FBIOGET_FSCREENINFO: u32 = 0x4602;
 const MXCFB_SEND_UPDATE: u32 = sys::write_request::<Update>(b'F', 0x2E);
 const MXCFB_WAIT_FOR_UPDATE_COMPLETE: u32 = sys::write_read_request::<Marker>(b'F', 0x2F);
 
+const WAVEFORM_MODE_DU: u32 = 0x1;
 const WAVEFORM_MODE_GC16: u32 = 0x2;
+const WAVEFORM_MODE_GL16: u32 = 0x5;
 const TEMP_USE_AUTO: i32 = 0x1001;
 
 /// `struct fb_var_screeninfo`, its fields past `grayscale` unread.
@@ -133,20 +136,30 @@ impl Display {
         self.geometry
     }
 
-    /// The visible pixels, where the framebuffer's format is one the core paints.
-    pub fn pixels(&mut self) -> Option<&mut [u8]> {
-        let visible = self.geometry.visible(self.mapped)?;
+    /// Copies the picture's part the refresh names into the framebuffer, has the panel show it, and returns once it does.
+    pub fn show(&mut self, picture: &Picture, refresh: &Refresh) -> io::Result<()> {
+        let Some(visible) = self.geometry.visible(self.mapped) else { return Ok(()) };
         // SAFETY: the range lies within the mapping, which lives as long as `self` and is borrowed with it.
-        Some(unsafe { slice::from_raw_parts_mut(self.memory.add(visible.start), visible.len()) })
-    }
-
-    /// Has the panel show the whole picture and returns once it does.
-    pub fn refresh(&mut self, refresh: &Refresh) -> io::Result<()> {
+        let pixels = unsafe { slice::from_raw_parts_mut(self.memory.add(visible.start), visible.len()) };
+        let stride = self.geometry.stride as usize;
+        let (mut left, mut top, mut right, mut bottom) = (usize::MAX, usize::MAX, 0, 0);
+        for (x, y, row) in picture.rows(&refresh.area) {
+            let Some(target) = pixels.get_mut(y * stride + x..y * stride + x + row.len()) else { break };
+            target.copy_from_slice(row);
+            (left, top, right, bottom) = (left.min(x), top.min(y), right.max(x + row.len()), y + 1);
+        }
+        if right == 0 {
+            return Ok(());
+        }
         self.marker += 1;
+        let region =
+            Rect { top: top as u32, left: left as u32, width: (right - left) as u32, height: (bottom - top) as u32 };
         let mut update = Update {
-            region: Rect { top: 0, left: 0, width: self.geometry.width, height: self.geometry.height },
+            region,
             waveform_mode: match refresh.waveform {
                 Waveform::Gc16 => WAVEFORM_MODE_GC16,
+                Waveform::Gl16 => WAVEFORM_MODE_GL16,
+                Waveform::Du => WAVEFORM_MODE_DU,
             },
             update_mode: u32::from(refresh.is_full),
             update_marker: self.marker,

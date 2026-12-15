@@ -11,3 +11,5 @@ path = "src/main.rs"
 [dependencies]
 voyagex-funcore.workspace = true
 libc.workspace = true
+rustybuzz = "0.20.1"
+ab_glyph_rasterizer = "0.1.10"

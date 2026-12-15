@@ -1,4 +1,4 @@
-use crate::evdev::Event;
+use crate::input::evdev::Event;
 
 /// The directory on the Kindle's userstore that holds the binary, its start script, its flags and its log.
 pub const HOME: &str = "/mnt/base-us/voyagex";
@@ -10,6 +10,8 @@ pub const START: &str = "start.sh";
 pub const TRIES: &str = "tries";
 /// The log's name in `HOME`.
 pub const LOG: &str = "log";
+/// The name in `HOME` of the directory of the strikes.
+pub const FONTS: &str = "fonts";
 
 /// How a session ends in order; its status tells `device/start.sh` what comes next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

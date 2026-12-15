@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::thread;
 
-use voyagex_funcore::evdev::Event;
+use voyagex_funcore::input::evdev::Event;
 
 use crate::{Message, sys};
 

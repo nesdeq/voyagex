@@ -110,13 +110,15 @@ The console is a root shell for whoever holds the cable.
 ```
 crates/funcore    decisions and formats; tested on the host
 crates/impshell   the voyagex binary: sys (ioctl), display, input, console, main
-crates/flasher    vx: port (serial console), push (file transfer), main (commands)
+crates/flasher    vx: port (serial console), push (file transfer), fonts (the strikes' baker), main (commands)
 device/           voyagex.conf (the upstart job), start.sh, install.sh, uninstall.sh
 tools/rustc-remap the compiler wrapper that keeps this computer's paths out of what is built
 scripts/gates.sh  the gates
+scripts/fetchfonts.sh  downloads the fonts and their licenses into fonts/src
+fonts/            the fetched fonts (src) and the strikes baked from them (strikes); not in the repository
 ```
 
-On the Kindle's userstore, in `voyagex/`: `voyagex` (the binary), `start.sh`, `voyagex.conf` (the job as installed), `boot` (the flag), `tries` (the count), `log` and `log.1` (this boot's sessions and the boot's before). On its root filesystem: `/etc/upstart/voyagex.conf`, nothing else.
+On the Kindle's userstore, in `voyagex/`: `voyagex` (the binary), `start.sh`, `voyagex.conf` (the job as installed), `boot` (the flag), `tries` (the count), `log` and `log.1` (this boot's sessions and the boot's before), `fonts/` (the strikes). On its root filesystem: `/etc/upstart/voyagex.conf`, nothing else.
 
 ## Build
 
@@ -126,15 +128,19 @@ Any macOS or Linux with rustup builds everything; `rust-toolchain.toml` pins Rus
 cargo build --release -p voyagex-impshell --target armv7-unknown-linux-musleabihf
 ```
 
-The result is one static ELF of about 470 KB at `target/armv7-unknown-linux-musleabihf/release/voyagex`.
+The result is one static ELF of about 485 KB at `target/armv7-unknown-linux-musleabihf/release/voyagex`.
+
+The strikes are built once and after a change to a face: `scripts/fetchfonts.sh`, then `cargo vx fonts`.
 
 ## Flash and control
 
-`cargo vx COMMAND` runs the host tool (an alias in `.cargo/config.toml`).
+`cargo vx COMMAND` runs the host tool, built optimized (an alias in `.cargo/config.toml`).
 
 | Command | Does |
 |---|---|
-| `vx flash` | builds, pushes the binary and `start.sh` over the console, restarts the session; about 2 s with the build up to date |
+| `vx flash` | builds, pushes the binary and `start.sh` over the console, makes the Kindle's `fonts/` hold the baked strikes and no others, restarts the session; about 2 s with the build and the strikes up to date |
+| `vx fonts` | bakes every face at its sizes from `fonts/src` into `fonts/strikes`; about 15 s |
+| `vx shot FILE.png` | reads the framebuffer and writes what the screen shows as a PNG; about 2 s |
 | `vx sh COMMAND...` | runs a command line in the Kindle's shell and exits with its status |
 | `vx push FILE PATH` | writes a file to a path on the Kindle |
 | `vx log` | prints the log of this boot's sessions |

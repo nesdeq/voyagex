@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Downloads the open-licensed fonts the strikes are baked from, each with its license, into fonts/src.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+# The commit of github.com/google/fonts the files are taken at, so that every computer bakes the same outlines.
+base=https://raw.githubusercontent.com/google/fonts/99c71a05dd6b9e1224bd42d3ecef52ad91f72f65/ofl
+mkdir -p fonts/src
+
+fetch() {
+    curl --fail --silent --show-error --location --output "fonts/src/$2" "$base/$1"
+}
+
+fetch 'literata/Literata%5Bopsz%2Cwght%5D.ttf' literata.ttf
+fetch 'literata/Literata-Italic%5Bopsz%2Cwght%5D.ttf' literata-italic.ttf
+fetch literata/OFL.txt literata.OFL.txt
+fetch 'newsreader/Newsreader%5Bopsz%2Cwght%5D.ttf' newsreader.ttf
+fetch 'newsreader/Newsreader-Italic%5Bopsz%2Cwght%5D.ttf' newsreader-italic.ttf
+fetch newsreader/OFL.txt newsreader.OFL.txt
+fetch 'playfairdisplay/PlayfairDisplay%5Bwght%5D.ttf' playfair.ttf
+fetch playfairdisplay/OFL.txt playfair.OFL.txt
+fetch unifrakturcook/UnifrakturCook-Bold.ttf fraktur.ttf
+fetch unifrakturcook/OFL.txt fraktur.OFL.txt
+fetch ibmplexmono/IBMPlexMono-Regular.ttf plexmono.ttf
+fetch ibmplexmono/IBMPlexMono-Italic.ttf plexmono-italic.ttf
+fetch ibmplexmono/IBMPlexMono-Bold.ttf plexmono-bold.ttf
+fetch ibmplexmono/OFL.txt plexmono.OFL.txt
+fetch jersey10/Jersey10-Regular.ttf jersey10.ttf
+fetch jersey10/OFL.txt jersey10.OFL.txt
+
+# Ark Pixel comes in the archives of a release of github.com/TakWolf/ark-pixel-font.
+release=2026.11.10
+archive=$(mktemp)
+trap 'rm -f "$archive"' EXIT
+for size in 10 12; do
+    name=ark-pixel-font-${size}px-proportional-ttf-v$release.zip
+    curl --fail --silent --show-error --location --output "$archive" \
+        "https://github.com/TakWolf/ark-pixel-font/releases/download/$release/$name"
+    unzip -p "$archive" "ark-pixel-${size}px-proportional-latin.ttf" > "fonts/src/arkpixel$size.ttf"
+    unzip -p "$archive" OFL.txt > fonts/src/arkpixel.OFL.txt
+done

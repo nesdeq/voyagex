@@ -1,0 +1,9 @@
+pub mod base64;
+pub mod bytes;
+pub mod checksum;
+pub mod inflate;
+pub mod png;
+
+/// A stream that is not what its format says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Flaw;
