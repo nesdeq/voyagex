@@ -1,0 +1,16 @@
+[workspace]
+resolver = "3"
+members = ["crates/funcore", "crates/impshell", "crates/flasher"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+
+[workspace.dependencies]
+voyagex-funcore = { path = "crates/funcore" }
+libc = "0.2"
+
+[profile.release]
+panic = "abort"
+strip = true

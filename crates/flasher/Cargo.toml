@@ -1,0 +1,13 @@
+[package]
+name = "voyagex-flasher"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "vx"
+path = "src/main.rs"
+
+[dependencies]
+voyagex-funcore.workspace = true
+libc.workspace = true

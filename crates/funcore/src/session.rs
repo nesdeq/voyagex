@@ -1,0 +1,80 @@
+use crate::evdev::Event;
+
+/// The directory on the Kindle's userstore that holds the binary, its start script, its flags and its log.
+pub const HOME: &str = "/mnt/base-us/voyagex";
+/// The binary's name in `HOME`.
+pub const BINARY: &str = "voyagex";
+/// The start script's name in `HOME`.
+pub const START: &str = "start.sh";
+/// The name in `HOME` of the count `device/start.sh` keeps of the boots in a row nobody reached a session in.
+pub const TRIES: &str = "tries";
+/// The log's name in `HOME`.
+pub const LOG: &str = "log";
+
+/// How a session ends in order; its status tells `device/start.sh` what comes next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ending {
+    /// The binary on the userstore runs anew, as after a push.
+    Restart,
+    Reboot,
+    Poweroff,
+    /// The Kindle restarts into Amazon's interface and stays with it.
+    Stock,
+}
+
+impl Ending {
+    pub const ALL: [Self; 4] = [Self::Restart, Self::Reboot, Self::Poweroff, Self::Stock];
+
+    /// A status of its own for each ending, above those the shell (1, 2) and a failed Rust main (1) give by themselves.
+    pub fn status(self) -> u8 {
+        match self {
+            Self::Restart => 3,
+            Self::Reboot => 4,
+            Self::Poweroff => 5,
+            Self::Stock => 6,
+        }
+    }
+}
+
+/// The ending an input event asks for.
+pub fn ending_of(event: &Event) -> Option<Ending> {
+    event.is_power_press().then_some(Ending::Poweroff)
+}
+
+/// Whether somebody has reached the session: its first input or console request shows that it can be left or replaced.
+#[derive(Default)]
+pub struct Proof {
+    is_given: bool,
+}
+
+impl Proof {
+    /// Notes an input or a request, and tells whether it is the session's first.
+    pub fn give(&mut self) -> bool {
+        !core::mem::replace(&mut self.is_given, true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn statuses_stable() {
+        let statuses: Vec<u8> = Ending::ALL.iter().map(|ending| ending.status()).collect();
+        assert_eq!(statuses, [3, 4, 5, 6], "start.sh acts on these numbers");
+    }
+
+    #[test]
+    fn power_press_powers_off() {
+        let press = Event { seconds: 0, micros: 0, kind: 1, code: 116, value: 1 };
+        assert_eq!(ending_of(&press), Some(Ending::Poweroff), "the power key switches the Kindle off");
+        assert_eq!(ending_of(&Event { code: 109, ..press }), None, "a page key ends nothing");
+    }
+
+    #[test]
+    fn proof_given_once() {
+        let mut proof = Proof::default();
+        assert!(proof.give(), "the first input proves the session");
+        assert!(!proof.give(), "a later one proves nothing new");
+    }
+}

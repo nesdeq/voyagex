@@ -1,0 +1,167 @@
+use std::ffi::c_ulong;
+use std::fs::{File, OpenOptions};
+use std::os::fd::AsRawFd;
+use std::path::Path;
+use std::{io, ptr, slice};
+
+use voyagex_funcore::gfx::{Geometry, Refresh, Waveform};
+
+use crate::sys;
+
+const DEVICE: &str = "/dev/fb0";
+
+const FBIOGET_VSCREENINFO: u32 = 0x4600;
+const FBIOGET_FSCREENINFO: u32 = 0x4602;
+const MXCFB_SEND_UPDATE: u32 = sys::write_request::<Update>(b'F', 0x2E);
+const MXCFB_WAIT_FOR_UPDATE_COMPLETE: u32 = sys::write_read_request::<Marker>(b'F', 0x2F);
+
+const WAVEFORM_MODE_GC16: u32 = 0x2;
+const TEMP_USE_AUTO: i32 = 0x1001;
+
+/// `struct fb_var_screeninfo`, its fields past `grayscale` unread.
+#[repr(C)]
+#[derive(Default)]
+struct VarScreenInfo {
+    xres: u32,
+    yres: u32,
+    _xres_virtual: u32,
+    _yres_virtual: u32,
+    xoffset: u32,
+    yoffset: u32,
+    bits_per_pixel: u32,
+    grayscale: u32,
+    _rest: [u32; 32],
+}
+
+/// `struct fb_fix_screeninfo`.
+#[repr(C)]
+#[derive(Default)]
+struct FixScreenInfo {
+    _id: [u8; 16],
+    _smem_start: c_ulong,
+    smem_len: u32,
+    _kind: [u32; 3],
+    _steps: [u16; 3],
+    line_length: u32,
+    _mmio_start: c_ulong,
+    _mmio: [u32; 2],
+    _reserved: [u16; 3],
+}
+
+/// `struct mxcfb_rect`.
+#[repr(C)]
+#[derive(Default)]
+struct Rect {
+    top: u32,
+    left: u32,
+    width: u32,
+    height: u32,
+}
+
+/// `struct mxcfb_update_data` of Amazon's 3.0.35, with its two histogram waveforms and the alternate buffer.
+#[repr(C)]
+#[derive(Default)]
+struct Update {
+    region: Rect,
+    waveform_mode: u32,
+    update_mode: u32,
+    update_marker: u32,
+    hist_bw_waveform_mode: u32,
+    hist_gray_waveform_mode: u32,
+    temp: i32,
+    flags: u32,
+    alt_buffer: [u32; 7],
+}
+
+/// `struct mxcfb_update_marker_data`.
+#[repr(C)]
+#[derive(Default)]
+struct Marker {
+    update_marker: u32,
+    collision_test: u32,
+}
+
+const _: () = assert!(size_of::<VarScreenInfo>() == 160);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(size_of::<FixScreenInfo>() == 68);
+const _: () = assert!(size_of::<Update>() == 72);
+
+pub struct Display {
+    file: File,
+    memory: *mut u8,
+    mapped: usize,
+    geometry: Geometry,
+    marker: u32,
+}
+
+impl Display {
+    pub fn open() -> io::Result<Self> {
+        let path = Path::new(DEVICE);
+        let file = OpenOptions::new().read(true).write(true).open(path).map_err(sys::at(path))?;
+        let mut var = VarScreenInfo::default();
+        sys::ioctl(&file, FBIOGET_VSCREENINFO, &mut var).map_err(sys::at(path))?;
+        let mut fix = FixScreenInfo::default();
+        sys::ioctl(&file, FBIOGET_FSCREENINFO, &mut fix).map_err(sys::at(path))?;
+        let mapped = fix.smem_len as usize;
+        // SAFETY: a new shared mapping of the framebuffer's own length, at an address the kernel picks.
+        let memory = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                mapped,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if memory == libc::MAP_FAILED {
+            return Err(sys::at(path)(io::Error::last_os_error()));
+        }
+        let geometry = Geometry {
+            width: var.xres,
+            height: var.yres,
+            stride: fix.line_length,
+            left: var.xoffset,
+            top: var.yoffset,
+            bits: var.bits_per_pixel,
+            gray: var.grayscale,
+        };
+        Ok(Self { file, memory: memory.cast(), mapped, geometry, marker: 0 })
+    }
+
+    pub fn geometry(&self) -> Geometry {
+        self.geometry
+    }
+
+    /// The visible pixels, where the framebuffer's format is one the core paints.
+    pub fn pixels(&mut self) -> Option<&mut [u8]> {
+        let visible = self.geometry.visible(self.mapped)?;
+        // SAFETY: the range lies within the mapping, which lives as long as `self` and is borrowed with it.
+        Some(unsafe { slice::from_raw_parts_mut(self.memory.add(visible.start), visible.len()) })
+    }
+
+    /// Has the panel show the whole picture and returns once it does.
+    pub fn refresh(&mut self, refresh: &Refresh) -> io::Result<()> {
+        self.marker += 1;
+        let mut update = Update {
+            region: Rect { top: 0, left: 0, width: self.geometry.width, height: self.geometry.height },
+            waveform_mode: match refresh.waveform {
+                Waveform::Gc16 => WAVEFORM_MODE_GC16,
+            },
+            update_mode: u32::from(refresh.is_full),
+            update_marker: self.marker,
+            temp: TEMP_USE_AUTO,
+            ..Update::default()
+        };
+        sys::ioctl(&self.file, MXCFB_SEND_UPDATE, &mut update)?;
+        let mut marker = Marker { update_marker: self.marker, ..Marker::default() };
+        sys::ioctl(&self.file, MXCFB_WAIT_FOR_UPDATE_COMPLETE, &mut marker)
+    }
+}
+
+impl Drop for Display {
+    fn drop(&mut self) {
+        // SAFETY: the mapping `open` made, unmapped once.
+        unsafe { libc::munmap(self.memory.cast(), self.mapped) };
+    }
+}

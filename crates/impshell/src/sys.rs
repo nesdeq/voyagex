@@ -1,0 +1,34 @@
+use std::fs::File;
+use std::io;
+use std::os::fd::AsRawFd;
+use std::path::Path;
+
+const WRITE: u32 = 1;
+const READ: u32 = 2;
+
+const fn request<T>(direction: u32, kind: u8, number: u8) -> u32 {
+    direction << 30 | (size_of::<T>() as u32) << 16 | (kind as u32) << 8 | number as u32
+}
+
+/// The number of an `_IOW` request that hands the kernel a `T`.
+pub const fn write_request<T>(kind: u8, number: u8) -> u32 {
+    request::<T>(WRITE, kind, number)
+}
+
+/// The number of an `_IOWR` request that hands the kernel a `T` and takes it back.
+pub const fn write_read_request<T>(kind: u8, number: u8) -> u32 {
+    request::<T>(WRITE | READ, kind, number)
+}
+
+pub fn ioctl<T>(file: &File, request: u32, argument: &mut T) -> io::Result<()> {
+    // SAFETY: every request passed here names a kernel structure laid out as its `T`.
+    match unsafe { libc::ioctl(file.as_raw_fd(), request as _, std::ptr::from_mut(argument)) } {
+        -1 => Err(io::Error::last_os_error()),
+        _ => Ok(()),
+    }
+}
+
+/// Names the path an effect failed on.
+pub fn at(path: &Path) -> impl FnOnce(io::Error) -> io::Error {
+    move |error| io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+}

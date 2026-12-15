@@ -1,0 +1,12 @@
+[build]
+# Every build records sources by paths that name nothing of the computer it ran on.
+rustc-wrapper = "tools/rustc-remap"
+
+[target.armv7-unknown-linux-musleabihf]
+# The toolchain's own linker and its copy of musl link the static binary, so no C toolchain is needed.
+linker = "rust-lld"
+rustflags = ["-C", "link-self-contained=yes"]
+
+[alias]
+# `cargo vx COMMAND` runs the host tool from anywhere in the workspace.
+vx = "run --quiet -p voyagex-flasher --"

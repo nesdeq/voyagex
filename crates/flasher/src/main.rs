@@ -1,0 +1,145 @@
+mod port;
+mod push;
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::{env, fs, io};
+
+use voyagex_funcore::console::{Request, Verdict};
+use voyagex_funcore::session::{self, Ending};
+
+use crate::port::Port;
+
+const USAGE: &str = "\
+usage: vx COMMAND
+  flash             build voyagex, push it and its start script over the console, restart the session
+  sh COMMAND...     run a command line in the Kindle's shell
+  push FILE PATH    write a file to a path on the Kindle
+  log               print the log of this boot's sessions
+  wait              wait until a console is plugged in and answers, as after a reboot
+  restart           run the binary on the Kindle anew
+  reboot            restart the Kindle
+  poweroff          switch the Kindle off
+  stock             restart the Kindle into Amazon's interface, which then stays
+  install DRIVE     copy voyagex and its boot hook's installer to the Kindle's USB drive, mounted at DRIVE";
+
+const DEVICE_TARGET: &str = "armv7-unknown-linux-musleabihf";
+const DEVICE_FILES: &str = "device";
+const JOB: &str = "voyagex.conf";
+const INSTALLER: &str = "install.sh";
+/// The script Amazon's `;log runme` runs, at the drive's root.
+const RUNME: &str = "RUNME.sh";
+/// The file in voyagex's directory whose presence has the Kindle boot voyagex.
+const FLAG: &str = "boot";
+
+fn main() -> ExitCode {
+    let arguments: Vec<String> = env::args().skip(1).collect();
+    match run(&arguments) {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("vx: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(arguments: &[String]) -> io::Result<ExitCode> {
+    let home = |name: &str| format!("{}/{name}", session::HOME);
+    match arguments {
+        [command] if command == "flash" => {
+            let root = workspace()?;
+            let binary = build(&root)?;
+            let mut port = Port::open()?;
+            push::push(&mut port, &binary, &home(session::BINARY))?;
+            push::push(&mut port, &root.join(DEVICE_FILES).join(session::START), &home(session::START))?;
+            end(&mut port, Ending::Restart)
+        }
+        [command, words @ ..] if command == "sh" && !words.is_empty() => {
+            let answer = Port::open()?.ask(&Request::Shell(&words.join(" ")))?;
+            answer.printed.iter().for_each(|line| println!("{line}"));
+            Ok(match answer.verdict {
+                Verdict::Taken => ExitCode::SUCCESS,
+                Verdict::Failed(Some(status)) => ExitCode::from(u8::try_from(status).unwrap_or(u8::MAX)),
+                Verdict::Failed(None) | Verdict::Refused => ExitCode::FAILURE,
+            })
+        }
+        [command, local, remote] if command == "push" => {
+            push::push(&mut Port::open()?, Path::new(local), remote).map(|()| ExitCode::SUCCESS)
+        }
+        [command] if command == "log" => {
+            let printed = Port::open()?.shell(&format!("cat {}", home(session::LOG)))?;
+            printed.iter().for_each(|line| println!("{line}"));
+            Ok(ExitCode::SUCCESS)
+        }
+        [command] if command == "wait" => {
+            Port::wait();
+            Ok(ExitCode::SUCCESS)
+        }
+        [command, drive] if command == "install" => install(Path::new(drive)).map(|()| ExitCode::SUCCESS),
+        [command] => match Request::parse(command) {
+            Some(Request::End(ending)) => end(&mut Port::open()?, ending),
+            _ => usage(),
+        },
+        _ => usage(),
+    }
+}
+
+fn usage() -> io::Result<ExitCode> {
+    eprintln!("{USAGE}");
+    Ok(ExitCode::FAILURE)
+}
+
+/// Asks the console to end the session, and after a restart waits for the new one.
+fn end(port: &mut Port, ending: Ending) -> io::Result<ExitCode> {
+    let answer = port.ask(&Request::End(ending))?;
+    if answer.verdict == Verdict::Taken && ending == Ending::Restart {
+        port.wait_ready()?;
+    }
+    Ok(if answer.verdict == Verdict::Taken { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}
+
+/// The workspace the current directory lies in.
+fn workspace() -> io::Result<PathBuf> {
+    let current = env::current_dir()?;
+    let root = current.ancestors().find(|directory| directory.join(DEVICE_FILES).join(session::START).is_file());
+    root.map(Path::to_path_buf).ok_or_else(|| io::Error::other("run vx inside the voyagex workspace"))
+}
+
+/// Builds the device's binary and returns its path.
+fn build(root: &Path) -> io::Result<PathBuf> {
+    let arguments = ["build", "--release", "-p", "voyagex-impshell", "--target", DEVICE_TARGET];
+    match Command::new("cargo").args(arguments).current_dir(root).status()?.success() {
+        true => Ok(root.join("target").join(DEVICE_TARGET).join("release").join(session::BINARY)),
+        false => Err(io::Error::other("the build failed")),
+    }
+}
+
+/// Copies what the Kindle boots voyagex from to its USB drive, with the installer of the boot hook and the flag.
+fn install(drive: &Path) -> io::Result<()> {
+    let root = workspace()?;
+    let binary = build(&root)?;
+    let device = root.join(DEVICE_FILES);
+    let home = drive.join(Path::new(session::HOME).file_name().unwrap_or_default());
+    fs::create_dir_all(&home)?;
+    let copies = [
+        (binary, home.join(session::BINARY)),
+        (device.join(session::START), home.join(session::START)),
+        (device.join(JOB), home.join(JOB)),
+        (device.join(INSTALLER), drive.join(RUNME)),
+    ];
+    for (from, to) in copies {
+        fs::write(&to, fs::read(from)?)?;
+        forget_sidecar(&to);
+    }
+    let flag = home.join(FLAG);
+    fs::write(&flag, [])?;
+    forget_sidecar(&flag);
+    Ok(())
+}
+
+/// Removes the `._` file macOS writes beside a file on a FAT drive to hold its attributes.
+fn forget_sidecar(file: &Path) {
+    if let (Some(directory), Some(name)) = (file.parent(), file.file_name()) {
+        let _ = fs::remove_file(directory.join(format!("._{}", name.to_string_lossy())));
+    }
+}
