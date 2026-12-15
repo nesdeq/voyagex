@@ -2,14 +2,27 @@
 pub const IDLE_SECONDS: u64 = 600;
 /// The time of day, hours and minutes on the zone's clocks, the edition is fetched at.
 pub const EDITION: (i64, i64) = (6, 30);
-/// The frontlight's level after a boot, of 4095.
+/// The frontlight's level after a boot, and its brightest.
 pub const BOOT_LIGHT: u16 = 512;
+pub const MOST_LIGHT: u16 = 4095;
 /// The CPU governor Amazon's own configuration names.
 pub const GOVERNOR: &str = "ondemand";
 
 /// The limits of Amazon's boot, below which the Kindle does not run.
 const LEAST_PERCENT: u32 = 4;
 const LEAST_MILLIVOLTS: u32 = 3460;
+
+/// The light's level for a place on a slider of a width: the square of the way along it, so that even steps of the finger look like even steps of light.
+pub fn light_at(place: i32, width: i32) -> u16 {
+    let (place, width) = (i64::from(place.clamp(0, width)), i64::from(width.max(1)));
+    (i64::from(MOST_LIGHT) * place * place / (width * width)) as u16
+}
+
+/// The place on a slider of a width that stands for a level of light.
+pub fn place_of(level: u16, width: i32) -> i32 {
+    let squared = u64::from(level.min(MOST_LIGHT)) * (width.max(0) as u64).pow(2) / u64::from(MOST_LIGHT);
+    squared.isqrt() as i32
+}
 
 /// What the battery and the charger report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +63,19 @@ mod tests {
         let supply = Supply::parse(BATTERY, "1\n").expect("the files as the Kindle writes them");
         assert_eq!(supply, Supply { percent: 99, millivolts: 4318, is_cabled: true }, "each value from its line");
         assert_eq!(Supply::parse("POWER_SUPPLY_CAPACITY=99\n", "0\n"), None, "a file without the voltage is not read");
+    }
+
+    #[test]
+    fn slider_sets_the_light_by_its_square() {
+        assert_eq!((light_at(0, 800), light_at(800, 800)), (0, MOST_LIGHT), "dark at its start, brightest at its end");
+        assert_eq!(light_at(400, 800), 1023, "half the way is a quarter of the light");
+        assert_eq!(
+            (light_at(-5, 800), light_at(900, 800)),
+            (0, MOST_LIGHT),
+            "a place off the slider is its nearest end"
+        );
+        assert_eq!(place_of(1023, 800), 399, "the level's place reads back to the pixel below");
+        assert_eq!((place_of(0, 800), place_of(MOST_LIGHT, 800)), (0, 800));
     }
 
     #[test]

@@ -22,6 +22,17 @@ impl Source {
         }
     }
 
+    /// The publication's name as a reader is shown it.
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Quanta => "Quanta Magazine",
+            Self::Nautilus => "Nautilus",
+            Self::Noema => "Noema",
+            Self::Aeon => "Aeon",
+            Self::NPlusOne => "n+1",
+        }
+    }
+
     /// The feed whose items the source's articles are.
     pub fn feed(self) -> &'static str {
         match self {

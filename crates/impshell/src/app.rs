@@ -4,11 +4,9 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fs, io};
 
-use voyagex_funcore::domain::brief::{self, Request};
-use voyagex_funcore::domain::edition::{self, Fetch};
-use voyagex_funcore::domain::library;
 use voyagex_funcore::domain::power::GOVERNOR;
 use voyagex_funcore::domain::settings::Theme;
+use voyagex_funcore::domain::{edition, library};
 use voyagex_funcore::gfx::WHITE;
 use voyagex_funcore::gfx::face::{self, Fonts};
 use voyagex_funcore::gfx::picture::Picture;
@@ -100,22 +98,21 @@ impl App {
                     report(storage::write(&path, text.as_bytes()));
                     Vec::new()
                 }
-                Step::Fetch => {
-                    let fetch = Fetch::new(&text(edition::FEEDS), &text(session::SETTINGS), self.picture.width());
-                    let done = Box::new(|_| Message::Fetched);
-                    match report(worker::start(self.messages.clone(), fetch, done)) {
+                Step::Work(job) => {
+                    let texts: Vec<String> = job.files().into_iter().map(text).collect();
+                    let work = job.work(&texts, self.picture.width());
+                    match report(worker::start(self.messages.clone(), job.clone(), work)) {
                         Some(()) => Vec::new(),
-                        None => self.tell(Happening::Fetched),
+                        None => self.tell(Happening::Worked { job: &job, outcome: Err(NO_THREAD) }),
                     }
                 }
-                Step::Brief(path) => {
-                    let request = Request::new(&text(brief::KEY), &text(session::SETTINGS), &text(&path), &path);
-                    let article = path.clone();
-                    let done = Box::new(move |word| Message::Briefed(article, word));
-                    match report(worker::start(self.messages.clone(), request, done)) {
-                        Some(()) => Vec::new(),
-                        None => self.tell(Happening::Briefed { path: &path, word: NO_THREAD }),
-                    }
+                Step::ReadStorage => {
+                    let (free, total) = report(storage::space()).unwrap_or_default();
+                    self.tell(Happening::Storage { free, total })
+                }
+                Step::LoadFonts(theme) => {
+                    self.fonts = load_fonts(theme);
+                    self.tell(Happening::FontsLoaded)
                 }
                 Step::End(ending) => return Ok(Some(ending)),
             };
@@ -191,7 +188,7 @@ pub fn run() -> io::Result<Ending> {
                 return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "every sender ended"));
             }
         };
-        let is_from_outside = !matches!(message, None | Some(Message::Fetched | Message::Briefed(..)));
+        let is_from_outside = !matches!(message, None | Some(Message::Worked(..)));
         if is_from_outside && proof.give() {
             match fs::remove_file(&tries) {
                 Ok(()) => println!("session reached"),
@@ -200,7 +197,7 @@ pub fn run() -> io::Result<Ending> {
                 Err(error) => eprintln!("{}", sys::at(&tries)(error)),
             }
         }
-        let (article, word);
+        let (job, outcome);
         let happening = match message {
             None => Happening::Tick,
             Some(Message::Event(device, event)) => match kinds[device] {
@@ -213,10 +210,9 @@ pub fn run() -> io::Result<Ending> {
             }
             Some(Message::Request) => continue,
             Some(Message::Fetch) => Happening::FetchAsked,
-            Some(Message::Fetched) => Happening::Fetched,
-            Some(Message::Briefed(of, said)) => {
-                (article, word) = (of, said);
-                Happening::Briefed { path: &article, word: &word }
+            Some(Message::Worked(done, how)) => {
+                (job, outcome) = (done, how);
+                Happening::Worked { job: &job, outcome: outcome.as_deref().map_err(String::as_str) }
             }
             Some(Message::End(ending)) => {
                 app.feed(Happening::Leaving)?;

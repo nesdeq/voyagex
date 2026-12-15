@@ -15,6 +15,7 @@ use std::sync::mpsc::Sender;
 use voyagex_funcore::input::Input;
 use voyagex_funcore::input::evdev::Event;
 use voyagex_funcore::session::Ending;
+use voyagex_funcore::ui::job::Job;
 
 /// What a thread hands the main loop.
 enum Message {
@@ -26,10 +27,8 @@ enum Message {
     Request,
     /// The console was asked for a fetch.
     Fetch,
-    /// The worker's fetch is over.
-    Fetched,
-    /// The worker's request for the brief of the article at this path is over, with this word.
-    Briefed(String, String),
+    /// The worker's job is over, with what it brought or why it failed.
+    Worked(Job, Result<String, String>),
     /// The console was asked to end the session.
     End(Ending),
 }

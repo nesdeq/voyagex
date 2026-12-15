@@ -3,9 +3,11 @@ use alloc::string::String;
 
 use crate::base::lines;
 use crate::base::time::Zone;
+use crate::domain::power::{BOOT_LIGHT, MOST_LIGHT};
 
 const THEME: &str = "theme";
 const SIZE: &str = "size";
+const LIGHT: &str = "light";
 const ZONE: &str = "zone";
 const MODEL: &str = "model";
 const EFFORT: &str = "effort";
@@ -44,6 +46,17 @@ impl Theme {
             Self::Mac => "mac",
         }
     }
+
+    /// The theme's name as a reader is shown it.
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Book => "Book",
+            Self::Newspaper => "Newspaper",
+            Self::Terminal => "Terminal",
+            Self::Night => "Night",
+            Self::Mac => "Classic Mac",
+        }
+    }
 }
 
 /// The language a brief is written in.
@@ -72,6 +85,8 @@ pub struct Settings {
     pub theme: Theme,
     /// The text size's place among the sizes, smallest first.
     pub size: usize,
+    /// The frontlight's level, of 4095.
+    pub light: u16,
     /// The POSIX TZ rule of the owner's clocks; empty is UTC.
     pub zone_rule: String,
     /// The model that writes the briefs, how hard it thinks, and in which language it writes.
@@ -85,6 +100,7 @@ impl Default for Settings {
         Self {
             theme: Theme::default(),
             size: DEFAULT_SIZE,
+            light: BOOT_LIGHT,
             zone_rule: String::new(),
             model: DEFAULT_MODEL.into(),
             effort: DEFAULT_EFFORT,
@@ -103,6 +119,10 @@ impl Settings {
                 .and_then(|name| Theme::ALL.into_iter().find(|theme| theme.name() == name))
                 .unwrap_or(first.theme),
             size: value(SIZE).and_then(|size| size.parse().ok()).filter(|size| *size < SIZES).unwrap_or(first.size),
+            light: value(LIGHT)
+                .and_then(|level| level.parse().ok())
+                .filter(|level| *level <= MOST_LIGHT)
+                .unwrap_or(first.light),
             zone_rule: value(ZONE).map(String::from).unwrap_or(first.zone_rule),
             model: value(MODEL).filter(|model| !model.is_empty()).map(String::from).unwrap_or(first.model),
             effort: value(EFFORT)
@@ -118,9 +138,10 @@ impl Settings {
     pub fn write(&self) -> String {
         let zone = if self.zone_rule.is_empty() { String::new() } else { format!("{ZONE} {}\n", self.zone_rule) };
         format!(
-            "{THEME} {}\n{SIZE} {}\n{zone}{MODEL} {}\n{EFFORT} {}\n{LANGUAGE} {}\n",
+            "{THEME} {}\n{SIZE} {}\n{LIGHT} {}\n{zone}{MODEL} {}\n{EFFORT} {}\n{LANGUAGE} {}\n",
             self.theme.name(),
             self.size,
+            self.light,
             self.model,
             self.effort,
             self.language.name()
@@ -143,6 +164,7 @@ mod tests {
         let settings = Settings {
             theme: Theme::Terminal,
             size: 3,
+            light: 2047,
             zone_rule: RULE.into(),
             model: "gpt-6.3-astra".into(),
             effort: "max",
@@ -151,7 +173,9 @@ mod tests {
         let text = settings.write();
         assert_eq!(
             text,
-            format!("theme terminal\nsize 3\nzone {RULE}\nmodel gpt-6.3-astra\neffort max\nlanguage German\n"),
+            format!(
+                "theme terminal\nsize 3\nlight 2047\nzone {RULE}\nmodel gpt-6.3-astra\neffort max\nlanguage German\n"
+            ),
             "a line a setting"
         );
         assert_eq!(Settings::parse(&text), settings, "the file reads back as what wrote it");
@@ -168,13 +192,21 @@ mod tests {
             (DEFAULT_MODEL, "high", Language::English),
             "briefs by the default model, thinking hard, in English"
         );
-        assert_eq!(Settings::parse("theme sepia\nsize 9\n"), first, "a theme and a size that do not exist");
+        assert_eq!(
+            Settings::parse("theme sepia\nsize 9\nlight 5000\n"),
+            first,
+            "a theme, a size and a light that do not exist"
+        );
+        assert_eq!(first.light, 512, "the light as a boot leaves it");
         assert_eq!(
             Settings::parse("effort none\nlanguage Latin\n"),
             first,
             "an effort and a language that are not taken"
         );
         assert_eq!(Settings::parse("zone Europe/Berlin\n").zone(), Zone::UTC, "a name is no rule");
-        assert_eq!(first.write(), "theme book\nsize 1\nmodel gpt-6.1-terra\neffort high\nlanguage English\n");
+        assert_eq!(
+            first.write(),
+            "theme book\nsize 1\nlight 512\nmodel gpt-6.1-terra\neffort high\nlanguage English\n"
+        );
     }
 }

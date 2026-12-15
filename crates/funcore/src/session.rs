@@ -1,3 +1,5 @@
+/// The version of voyagex.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The directory on the Kindle's userstore that holds the binary, its start script, its flags and its log.
 pub const HOME: &str = "/mnt/base-us/voyagex";
 /// The binary's name in `HOME`.

@@ -1,7 +1,9 @@
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::net::http::{Response, Url};
+use crate::net::wpa::Network;
 
 /// What a piece of work on the network has the shell do next.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -10,6 +12,10 @@ pub enum Step {
     Log(String),
     /// Bring Wi-Fi up and join a known network; the outcome is `Joined`.
     Join,
+    /// Bring Wi-Fi up and join this network and no other; the outcome is `Joined`.
+    Try(Network),
+    /// Bring Wi-Fi up and look for the networks in reach; the outcome is `Scanned`.
+    Scan,
     /// Set the clocks by the time servers; the outcome is `ClockSet`.
     Clock,
     /// Get an address with these headers; the outcome is `Got`.
@@ -20,8 +26,8 @@ pub enum Step {
     Write { path: String, bytes: Vec<u8> },
     /// Take Wi-Fi down; the outcome is `Left`.
     Leave,
-    /// The work is over; this is its word to the interface.
-    Done(String),
+    /// The work is over: with what it brought the interface, or with why it failed.
+    Done(Result<String, String>),
 }
 
 /// How the step before went.
@@ -30,6 +36,8 @@ pub enum Outcome<'a> {
     /// Nothing was done yet.
     Begun,
     Joined(bool),
+    /// The supplicant's list of the networks it saw, or none where Wi-Fi did not come up.
+    Scanned(Option<&'a str>),
     /// Whether the clocks were set, and what they show: seconds of UTC.
     ClockSet {
         is_set: bool,
@@ -49,6 +57,12 @@ pub enum Outcome<'a> {
 pub trait Work {
     /// Takes how the last step went and gives the steps that follow, the last of them the one whose outcome comes next.
     fn step(&mut self, outcome: Outcome) -> Vec<Step>;
+}
+
+impl<W: Work + ?Sized> Work for Box<W> {
+    fn step(&mut self, outcome: Outcome) -> Vec<Step> {
+        (**self).step(outcome)
+    }
 }
 
 const AGAIN: &str = "request not sent: sending it once more";

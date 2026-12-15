@@ -63,34 +63,14 @@ pub fn config(networks: &[Network]) -> String {
     text
 }
 
-/// What `wpa_supplicant` tells of on its control socket.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Event {
-    /// The link to a network stands.
-    Connected,
-    Disconnected,
-    /// A scan has ended and its results can be asked for.
-    Scanned,
-    /// A network refused the passphrase.
-    WrongKey,
-    Other,
+/// Whether a message of the supplicant, like `<3>CTRL-EVENT-CONNECTED - Connection to ... completed`, says that a network took the Kindle in.
+pub fn is_joined(message: &str) -> bool {
+    message.split_once('>').is_some_and(|(_, event)| event.starts_with("CTRL-EVENT-CONNECTED"))
 }
 
-/// The event of a message like `<3>CTRL-EVENT-CONNECTED - Connection to ... completed`.
-pub fn event(message: &str) -> Event {
-    let text = message.split_once('>').map_or(message, |(_, text)| text);
-    let begins = |name: &str| text.starts_with(name);
-    if begins("CTRL-EVENT-CONNECTED") {
-        Event::Connected
-    } else if begins("CTRL-EVENT-SSID-TEMP-DISABLED") && text.contains("WRONG_KEY") {
-        Event::WrongKey
-    } else if begins("CTRL-EVENT-DISCONNECTED") {
-        Event::Disconnected
-    } else if begins("CTRL-EVENT-SCAN-RESULTS") {
-        Event::Scanned
-    } else {
-        Event::Other
-    }
+/// Whether a message answers a request: an event begins with its level between `<` and `>`.
+pub fn is_reply(message: &str) -> bool {
+    !message.starts_with('<')
 }
 
 /// A network a scan has seen.
@@ -162,17 +142,12 @@ mod tests {
     }
 
     #[test]
-    fn events_of_the_control_socket() {
-        assert_eq!(
-            event("<3>CTRL-EVENT-CONNECTED - Connection to 00:11:22:33:44:55 completed [id=0 id_str=]"),
-            Event::Connected
-        );
-        assert_eq!(event("<3>CTRL-EVENT-DISCONNECTED bssid=00:11:22:33:44:55 reason=3"), Event::Disconnected);
-        assert_eq!(event("<3>CTRL-EVENT-SCAN-RESULTS "), Event::Scanned);
-        let refused =
-            "<3>CTRL-EVENT-SSID-TEMP-DISABLED id=0 ssid=\"Home\" auth_failures=1 duration=10 reason=WRONG_KEY";
-        assert_eq!(event(refused), Event::WrongKey);
-        assert_eq!(event("<3>CTRL-EVENT-BSS-ADDED 0 00:11:22:33:44:55"), Event::Other);
+    fn messages_of_the_control_socket() {
+        let connected = "<3>CTRL-EVENT-CONNECTED - Connection to 00:11:22:33:44:55 completed [id=0 id_str=]";
+        assert!(is_joined(connected));
+        assert!(!is_joined("<3>CTRL-EVENT-DISCONNECTED bssid=00:11:22:33:44:55 reason=3"));
+        assert!(!is_reply(connected), "an event answers nothing");
+        assert!(is_reply("bssid / frequency / signal level / flags / ssid\n"), "a scan's results answer their request");
     }
 
     #[test]

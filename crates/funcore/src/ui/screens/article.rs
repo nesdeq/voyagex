@@ -68,6 +68,7 @@ pub struct Layout {
 }
 
 /// Where a painted page can be tapped, and whether it shows a picture.
+#[derive(Default)]
 pub struct Painted {
     /// Above this the tap asks for the bar.
     pub top: i32,

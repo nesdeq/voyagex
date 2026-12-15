@@ -11,6 +11,8 @@ use voyagex_funcore::gfx::face::{Fonts, file_name};
 use voyagex_funcore::gfx::picture::Picture;
 use voyagex_funcore::input::Input;
 use voyagex_funcore::session::{EXCEPTIONS, FONTS, HYPHEN, PATTERNS};
+use voyagex_funcore::ui::elements::Canvas;
+use voyagex_funcore::ui::keyboard::Keyboard;
 use voyagex_funcore::ui::themes;
 use voyagex_funcore::ui::view::{Happening, Now, Setup, Stamp, Step, View};
 
@@ -24,7 +26,7 @@ const IMAGE: &str = ".jpg";
 /// 2026-12-15 16:41:01 UTC.
 const MOMENT: i64 = 1_797_352_861;
 /// The inputs that walk through the screens, each with the name of the picture that is kept after it.
-const WALK: [(&str, &str); 16] = [
+const WALK: [(&str, &str); 23] = [
     ("tap 500 440", "article-1"),
     ("key next", "article-2"),
     ("tap 500 40", "bar"),
@@ -41,7 +43,16 @@ const WALK: [(&str, &str); 16] = [
     ("key next", "brief-2"),
     ("tap 900 700", "brief-3"),
     ("key previous", "brief-2-again"),
+    ("swipe 500 20 500 600", "panel"),
+    ("tap 800 60", "panel-light"),
+    ("swipe 500 400 500 100", "panel-closed"),
+    ("swipe 500 1200 500 300", "long-again"),
+    ("swipe 500 1200 500 300", "front-last"),
+    ("tap 500 40", "settings"),
+    ("tap 500 300", "settings-page"),
 ];
+/// The bytes free on a userstore and those it holds, as on the Kindle.
+const STORAGE: (u64, u64) = (2_890_000_000, 3_260_000_000);
 
 struct Shell {
     view: View,
@@ -79,6 +90,14 @@ impl Shell {
                     )
                 }
                 Step::Suspend => self.view.feed(Happening::Refused, &now, &mut self.picture, &self.fonts),
+                Step::ReadStorage => {
+                    let (free, total) = STORAGE;
+                    self.view.feed(Happening::Storage { free, total }, &now, &mut self.picture, &self.fonts)
+                }
+                Step::LoadFonts(theme) => {
+                    self.fonts = strikes(theme);
+                    self.view.feed(Happening::FontsLoaded, &now, &mut self.picture, &self.fonts)
+                }
                 Step::Log(line) => {
                     println!("  {line}");
                     Vec::new()
@@ -103,6 +122,17 @@ fn files_under(directory: &Path, found: &mut Vec<PathBuf>) {
     }
 }
 
+/// The strikes a theme sets something in, from the workspace.
+fn strikes(theme: Theme) -> Fonts {
+    let mut fonts = Fonts::default();
+    for kind in themes::strikes(theme) {
+        let path = Path::new(STRIKES).join(file_name(kind.face, kind.em));
+        let file = fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        fonts.add(kind.face, kind.em, file);
+    }
+    fonts
+}
+
 fn main() {
     let out = PathBuf::from(env::args().nth(1).expect("the directory the pictures go to"));
     fs::create_dir_all(&out).expect("the directory");
@@ -124,19 +154,10 @@ fn main() {
         let edition = format!("fetched {MOMENT}\n");
         let setup =
             Setup { settings: &settings, index: "", edition: &edition, patterns: &patterns, exceptions: &exceptions };
-        let mut fonts = Fonts::default();
-        for kind in themes::strikes(theme) {
-            let path = Path::new(STRIKES).join(file_name(kind.face, kind.em));
-            fonts.add(
-                kind.face,
-                kind.em,
-                fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display())),
-            );
-        }
         let mut shell = Shell {
             view: View::new(&setup, WIDTH as i32),
             picture: Picture::new(WIDTH, HEIGHT, WHITE),
-            fonts,
+            fonts: strikes(theme),
             files: files.clone(),
         };
         shell.feed(Happening::Started);
@@ -145,5 +166,12 @@ fn main() {
             shell.feed(Happening::Request(Input::parse(line).expect("an input's line")));
             shell.keep(&out.join(format!("{}-{name}.png", theme.name())));
         }
+        // The keyboard stands behind a scan, which the host has none of.
+        let look = themes::look(theme, 1);
+        let mut canvas = Canvas { picture: &mut shell.picture, fonts: &shell.fonts, look: &look };
+        let mut keyboard = Keyboard::default();
+        keyboard.typed = "opensesame".into();
+        keyboard.paint(&mut canvas, "Wi-Fi", "Passphrase of Home", "join");
+        shell.keep(&out.join(format!("{}-keyboard.png", theme.name())));
     }
 }

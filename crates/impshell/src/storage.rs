@@ -1,5 +1,6 @@
+use std::ffi::CString;
 use std::path::{Path, PathBuf};
-use std::{fs, io};
+use std::{fs, io, mem};
 
 use voyagex_funcore::session;
 
@@ -34,6 +35,24 @@ pub fn write(path: &str, bytes: &[u8]) -> io::Result<()> {
     }
     fs::write(&staged, bytes).map_err(sys::at(&staged))?;
     fs::rename(&staged, &path).map_err(sys::at(&path))
+}
+
+/// The bytes the home's filesystem has free, and how many it holds.
+pub fn space() -> io::Result<(u64, u64)> {
+    let home = CString::new(session::HOME)?;
+    // SAFETY: all zeroes is a `statvfs`, and the call fills the one handed to it for a path that ends in a zero.
+    let (status, stat) = unsafe {
+        let mut stat: libc::statvfs = mem::zeroed();
+        (libc::statvfs(home.as_ptr(), &mut stat), stat)
+    };
+    /// The bytes of blocks of a size, both in the widths the platform counts them in.
+    fn bytes(blocks: impl Into<u64>, size: impl Into<u64>) -> u64 {
+        blocks.into() * size.into()
+    }
+    match status {
+        0 => Ok((bytes(stat.f_bavail, stat.f_frsize), bytes(stat.f_blocks, stat.f_frsize))),
+        _ => Err(sys::at(Path::new(session::HOME))(io::Error::last_os_error())),
+    }
 }
 
 /// The files under a directory of the home, each by its path from the home; a directory that is not there holds none.

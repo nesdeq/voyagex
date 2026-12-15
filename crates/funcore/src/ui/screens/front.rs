@@ -9,6 +9,8 @@ use crate::ui::elements::{Canvas, Frame, TARGET};
 use crate::ui::look::Chrome;
 
 const NAME: &str = "Voyagex";
+/// What the top band says a tap on it opens.
+const SETTINGS: &str = "Settings";
 const PAD: i32 = 16;
 const LINE: i32 = 2;
 const DOT: char = '\u{B7}';
@@ -19,6 +21,8 @@ const TITLE_LINES: usize = 2;
 pub struct Front {
     pub rows: Vec<(Rect, usize)>,
     pub pages: usize,
+    /// Above this a tap opens the settings.
+    pub top: i32,
 }
 
 /// An entry's title as the list shows it, in its lines.
@@ -50,7 +54,8 @@ fn pages(heights: &[i32], room: i32) -> Vec<Range<usize>> {
 pub fn paint(canvas: &mut Canvas, index: &Index, page: usize, date: &str, current: Option<usize>) -> Front {
     let look = canvas.look;
     let name = if look.chrome == Chrome::Windows { "Edition" } else { NAME };
-    let blank = Frame { title: name, note: date, foot: [""; 3], is_closable: false };
+    let note = format!("{date} {DOT} {SETTINGS}");
+    let blank = Frame { title: name, note: &note, foot: [""; 3], is_closable: false };
     let room = canvas.frame(&blank).content;
     let side = canvas.ascent(look.label) * 2 / 3;
     let width = room.width - side - PAD;
@@ -71,7 +76,7 @@ pub fn paint(canvas: &mut Canvas, index: &Index, page: usize, date: &str, curren
         rows.push((area, at));
         top += heights[at];
     }
-    Front { rows, pages: pages.len() }
+    Front { rows, pages: pages.len(), top: content.top }
 }
 
 /// An article's line of the list: its mark, where and when it appeared, its title, who wrote it and how long it is.

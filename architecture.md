@@ -42,7 +42,7 @@ Rules for every change:
 | CPU frequency | `/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor` | `performance` from Amazon's `system` job; voyagex writes `ondemand` at start |
 | Watchdog | none in userspace | 60 s hardware watchdog that the kernel itself pings every 15 s: it catches a hung kernel, not a hung session |
 | USB | modules `g_file_storage`, `g_serial`, `g_ether` on `arcotg_udc` | one gadget at a time |
-| Wi-Fi | modules `ath6kl_sdio`, `cfg80211` (AR6003, nl80211) | Amazon loads them with `recovery_enable=1 suspend_mode=1 board_data_file=/opt/ar6k/target/AR6003/hw2.1.1/bin/AR6003_wfo_calfile.bin`; `wlan0` appears about 1 s after the load and is ready once `/sys/class/net/wlan0/address` is no longer all zeroes. `wpa_supplicant -D nl80211` and busybox `udhcpc` join a network without any of Amazon's daemons. The load powers the chip and has the kernel find it as an SDIO card on `mmc1`; the unload cuts the power and returns once one of its looks, 100 ms apart and ten at most, finds the slot unpowered, while the kernel still probes the emptied slot at four clock rates (0.33 s in the boot log). voyagex waits 1 s after an unload, the time Amazon's board code gives the slot ([Unverified](#unverified)) |
+| Wi-Fi | modules `ath6kl_sdio`, `cfg80211` (AR6003, nl80211) | Amazon loads them with `recovery_enable=1 suspend_mode=1 board_data_file=/opt/ar6k/target/AR6003/hw2.1.1/bin/AR6003_wfo_calfile.bin`; `wlan0` appears about 1 s after the load and is ready once `/sys/class/net/wlan0/address` is no longer all zeroes. `wpa_supplicant -D nl80211` (`v2.0-devel-3.4.0.158`, whose binary holds no `CTRL-EVENT-SCAN-RESULTS`) and busybox `udhcpc` join a network without any of Amazon's daemons. The load powers the chip and has the kernel find it as an SDIO card on `mmc1`; the unload cuts the power and returns once one of its looks, 100 ms apart and ten at most, finds the slot unpowered, while the kernel still probes the emptied slot at four clock rates (0.33 s in the boot log). voyagex waits 1 s after an unload, the time Amazon's board code gives the slot ([Unverified](#unverified)) |
 | Haptics, light sensor, cover sensor | `/dev/haptic`, `/dev/als`, `/dev/hall` | present |
 
 Storage, eMMC `mmcblk0`:
@@ -113,7 +113,7 @@ The console is a root shell for whoever holds the cable.
 ```
 crates/funcore    decisions and formats; tested on the host
 crates/funcore/assets/pictures  the pictures the decoders' tests read, written by scripts/testpictures.py
-crates/impshell   the voyagex binary: sys (ioctl, programs), display, input, power, storage, wifi, net (sockets, TLS), worker (the thread of a fetch or of a brief's request), console, app (the main loop), main
+crates/impshell   the voyagex binary: sys (ioctl, programs), display, input, power, storage, wifi, net (sockets, TLS), worker (the thread of a job on the network), console, app (the main loop), main
 crates/flasher    vx: port (serial console), push (file transfer), fonts (the strikes' baker), setup (networks, the clock, the API key), main (commands)
 device/           voyagex.conf (the upstart job), start.sh, dhcp.sh (run by the DHCP client), install.sh, uninstall.sh
 tools/rustc-remap the compiler wrapper that keeps this computer's paths out of what is built
@@ -157,6 +157,7 @@ The strikes are built once and after a change to a look's faces or sizes: `scrip
 | `vx fetch` | starts an edition's fetch; `vx log` shows how it goes |
 | `vx wifi add SSID`, `vx wifi list`, `vx wifi forget SSID` | edits the networks the Kindle may join; `add` asks for the passphrase without showing it, or reads it from a pipe |
 | `vx key openai` | asks for the OpenAI API key without showing it, or reads it from a pipe, and keeps it in `secrets/openai` |
+| `vx export DIR` | copies the library to a directory of the computer, less the files that are there with the same size and checksum, and checks each that arrives |
 | `vx clock` | sets the Kindle's clocks to the computer's, keeps the computer's zone rule in `state/settings`, restarts the session |
 | `vx log` | prints the log of this boot's sessions |
 | `vx wait` | waits until a console is plugged in and answers |
@@ -177,7 +178,7 @@ A push sends the file as base64 in `sh` requests to a `.new` file beside its pla
 | the binary crashes or does not start | the rescue, at once | `vx flash` |
 | the binary hangs, its console dead | nothing, until the Kindle is restarted by force three times; then the rescue | `vx flash` |
 | a command run over the console hangs | the console is dead and the interface goes on | hold the power key for 12 s; the Kindle boots into voyagex |
-| the Wi-Fi driver's load or unload hangs | the fetch or brief never ends: no other runs, and the Kindle stays awake under its sleep screen | hold the power key for 12 s |
+| the Wi-Fi driver's load or unload hangs | the job on the network never ends: no other runs, and the Kindle stays awake under its sleep screen | hold the power key for 12 s |
 | `start.sh` is broken or missing | the task ends, Amazon's interface boots | `vx install` on the USB drive, restart |
 | the kernel hangs | the hardware watchdog resets the Kindle | |
 
@@ -198,7 +199,7 @@ cargo build --release -p voyagex-impshell --target armv7-unknown-linux-musleabih
 - The `poweroff` and `stock` endings: they run Amazon's `poweroff` and `reboot` as the verified `reboot` ending does.
 - A restart forced by holding the power key while the interface itself hangs. With a hung console command and the interface alive, it was followed by a normal boot into voyagex with the library, the index and the settings intact.
 - What hangs when the Wi-Fi driver is loaded a third of a second after its unload. A shell script on the console did that and its third load never returned; the kernel's log of it is lost. The sources say why it can: `wifi_card_enable` switches the chip's power on while `mmc_rescan` may still be probing the slot the unload emptied. Amazon's own job bounds each load and unload to 120 s and reboots after that; voyagex waits 1 s after an unload and bounds neither.
-- Why the first request after joining a network now and then ends in the TLS handshake (2 of 6 first requests, none of about 470 later ones). Such a request is sent once more.
+- Why the first request after joining a network now and then ends in the TLS handshake (3 of 9 first requests, none of about 470 later ones). Such a request is sent once more; the one time that has happened so far, it was answered.
 - Why a suspend is refused on a computer's USB port: the kernel returns `EBUSY` where a wake-capable interrupt is pending as it enters the suspend, and which one is pending was not found. A charger without a computer behind it was not tried.
 - How a page turn looks on the panel: the `REAGL` updates are taken by the driver, and nobody has yet judged by eye the traces they leave or whether a full refresh every 6 turns is the right count.
 - The light sensor and the cover sensor, and haptics other than the page keys' own click.

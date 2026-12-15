@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Component, Path};
 use std::{fs, io};
 
 use voyagex_funcore::codec::base64;
@@ -28,12 +28,41 @@ pub fn write(port: &mut Port, bytes: &[u8], remote: &str) -> io::Result<()> {
     port.shell(&format!("mv -f {staged} {remote} && sync")).map(drop)
 }
 
+/// The bytes of a file on the Kindle; a file that is not there has none.
+fn pull(port: &mut Port, remote: &str) -> io::Result<Vec<u8>> {
+    let printed = port.shell(&format!("[ ! -f {remote} ] || base64 {remote}"))?;
+    base64::decode(&printed.concat()).ok_or_else(|| io::Error::other(format!("{remote}: did not arrive whole")))
+}
+
 /// The text of a file on the Kindle; a file that is not there is empty.
 pub fn read(port: &mut Port, remote: &str) -> io::Result<String> {
-    let printed = port.shell(&format!("[ ! -f {remote} ] || base64 {remote}"))?;
-    let bytes =
-        base64::decode(&printed.concat()).ok_or_else(|| io::Error::other(format!("{remote}: did not arrive whole")))?;
-    String::from_utf8(bytes).map_err(|_| io::Error::other(format!("{remote}: is no text")))
+    String::from_utf8(pull(port, remote)?).map_err(|_| io::Error::other(format!("{remote}: is no text")))
+}
+
+/// Copies the files under the Kindle's directory into the local one, less those that are there already, and returns how many it copied and how many were there.
+pub fn export(port: &mut Port, remote: &str, local: &Path) -> io::Result<(usize, usize)> {
+    let listed = port.shell(&format!("cd {remote} && find . -type f | while read -r f; do cksum \"$f\"; done"))?;
+    let (mut copied, mut kept) = (0, 0);
+    for line in &listed {
+        // A line of `cksum` holds the sum, the size and the name.
+        let unread = || io::Error::other(format!("{remote}: lists {line:?}"));
+        let (name_at, _) = line.match_indices(' ').nth(1).ok_or_else(unread)?;
+        let (sum, name) = (&line[..name_at], line[name_at + 1..].trim_start_matches("./"));
+        let is_below = Path::new(name).components().all(|part| matches!(part, Component::Normal(_)));
+        let file = if is_below { local.join(name) } else { return Err(unread()) };
+        if fs::read(&file).is_ok_and(|bytes| sum_line(&bytes) == sum) {
+            kept += 1;
+            continue;
+        }
+        let bytes = pull(port, &format!("{remote}/{name}"))?;
+        if sum_line(&bytes) != sum {
+            return Err(io::Error::other(format!("{name}: arrived as {}", sum_line(&bytes))));
+        }
+        fs::create_dir_all(file.parent().unwrap_or(local))?;
+        fs::write(&file, bytes)?;
+        copied += 1;
+    }
+    Ok((copied, kept))
 }
 
 /// Makes the Kindle's directory hold the local directory's files and no others, and returns how many it pushed and removed.

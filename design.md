@@ -76,13 +76,13 @@ Paragraphs as Markdown: `##` headings, `>` quotes, `*emphasis*`, `**strong**`, l
 
 Nothing is ever deleted. The secrets are plain files; whoever holds the cable reads them through the console.
 
-**Export.** `vx export DIR` copies the whole library to the computer, every article with its image and brief, skipping files that are there with the same size and checksum.
+**Export.** `vx export DIR` copies the whole library to the computer, every article with its image and brief, skipping files that are there with the same size and checksum. *Measured:* 644 files of 364 MB take 5 min 20 s, a second run with nothing to copy 35 s.
 
 ## Briefs
 
 A brief is made when the reader taps `Brief` on an article, and kept. It needs the OpenAI key and Wi-Fi; the request brings Wi-Fi up and takes it down again. The network does one thing at a time: while a fetch runs, the brief's page says so and asks for nothing.
 
-*Checked against the API documentation:* `POST https://api.openai.com/v1/responses` with `Authorization: Bearer KEY`; body fields `model`, `instructions`, `input`, `reasoning: {effort}`, `max_output_tokens`, `store`, and `text: {format: {type: "json_schema", name, strict: true, schema}}` for an answer held to a schema, whose objects name every field in `required` and set `additionalProperties: false`. The answer's text is the `output_text` part of the `message` item in `output`, wherever it stands in that array; `status` is `incomplete` with `incomplete_details.reason` `max_output_tokens` where the limit cut it; `usage` holds `input_tokens`, `output_tokens` and `output_tokens_details.reasoning_tokens`. `GET /v1/models` lists `data[].id`.
+*Checked against the API documentation:* `POST https://api.openai.com/v1/responses` with `Authorization: Bearer KEY`; body fields `model`, `instructions`, `input`, `reasoning: {effort}`, `max_output_tokens`, `store`, and `text: {format: {type: "json_schema", name, strict: true, schema}}` for an answer held to a schema, whose objects name every field in `required` and set `additionalProperties: false`. The answer's text is the `output_text` part of the `message` item in `output`, wherever it stands in that array; `status` is `incomplete` with `incomplete_details.reason` `max_output_tokens` where the limit cut it; `usage` holds `input_tokens`, `output_tokens` and `output_tokens_details.reasoning_tokens`. `GET /v1/models` lists `data[].id`. *Seen on the Kindle:* a refused request answers with its status and `error`, an object with a `message` or the message itself; a restricted key needs the scope `api.model.read` for the list and writes briefs without it.
 
 The request:
 
@@ -111,7 +111,7 @@ The prompt asks for an analyst's brief for a reader who may not read the piece: 
 
 *Measured on the Kindle:* the brief of a piece of 400 words is on the panel about 26 s after the tap, Wi-Fi up and down included; the brief of one of 915 words took 1425 tokens in and 689 out, 158 of them thinking, and fills five pages.
 
-**Models.** Settings lists the ids of `GET /v1/models` that read `gpt-MAJOR[.MINOR]-NAME` with `MAJOR` 6 or more, newest version first. Effort is one of `low`, `medium`, `high`, `xhigh`, `max`, the values the default model's page lists besides `none`; a model that refuses one answers with an error, which the brief's page shows. The brief's language is `English` or `German`, English by default.
+**Models.** A tap on `Model` in Settings asks for the list and shows the ids that read `gpt-MAJOR[.MINOR]-NAME` with `MAJOR` 6 or more, newest version first; where the list does not come, the page says why and the model stays. Effort is one of `low`, `medium`, `high`, `xhigh`, `max`, the values the default model's page lists besides `none`; a model that refuses one answers with an error, which the brief's page shows. The brief's language is `English` or `German`, English by default.
 
 ## Screens
 
@@ -134,15 +134,19 @@ Quick panel              over any screen
 Keyboard                 over Wi-Fi's Join
 ```
 
-**Front page.** One list of every article, newest first, in pages. A line holds the source and date, the title, the author and the word count, and its marks: unread, begun (with how far), read, has a brief. A tap opens the article at its position. The top band holds the name of the paper in the theme's manner, the date and a way into Settings; the bottom band the page of the list and the count of unread pieces.
+**Front page.** One list of every article, newest first, in pages. A line holds the source and date, the title, the author and the word count, and its marks: unread, begun (with how far), read, has a brief. A tap opens the article at its position. The top band holds the name of the paper in the theme's manner, the date and the word `Settings`, and a tap on the band opens them; the bottom band holds the page of the list and the count of unread pieces.
 
 **Article.** The first page carries the lead image at the column's width, the headline, the author, the source and the date; the text follows in pages. The bottom band shows the page of the article and the source. A tap in the top band shows the article's bar for as long as it is needed: `Back`, `Brief`, `Text size`. A turn past the last page goes back to the front page.
 
 **Brief.** The brief in pages of its own, in this order: thesis, points, evidence, contested, why it matters, quotes. Its bar holds `Back`, and a turn past its last page goes back to the article. Where none is kept, the page says what a tap on `Write the brief` will send where, and writes it; while the request runs, the page says so.
 
-**Quick panel.** A swipe down from the top edge opens it over any screen: the frontlight slider, the battery with whether it charges, the clock, Wi-Fi's state, and the fetch if one runs. The slider's position f from 0 to 1 sets the brightness to 4095·f², so that even steps of the finger look like even steps of light. The level is kept.
+**Settings.** Pages of rows, each row with what stands for it now or, for a choice, a mark on the one taken. A tap on the top band or a swipe up goes one page back, from the first to the front page. A choice is kept and shown at once; a theme's strikes are read from the userstore when it is chosen. What a page has the network do (a scan, the joining of a network, the list of models, a fetch) it says over its rows while that runs, and why it failed where it did; one piece of work runs at a time. `Forget` is on the page of a known network. Power's `Kindle` leads to a page that says what it does before it does it.
 
-**Keyboard.** QWERTY in four rows with shift, a second layer of digits and signs, backspace and enter, drawn in the theme's manner. It is the only place where anything is typed, and only a Wi-Fi passphrase is.
+**Join another.** A scan, then the networks by strength. An open one is joined at once, one with a passphrase asks for it on the keyboard. The Kindle joins that network and no other, and knows it from then on if the network gave it an address; a refusal shows after 30 s.
+
+**Quick panel.** A swipe down that begins within 9 mm of the top edge opens it over any screen: the frontlight slider, the clock, the battery with whether a cable is plugged in, and Wi-Fi's state with what it does. The slider's position f from 0 to 1 sets the brightness to 4095·f², so that even steps of the finger look like even steps of light. The level is kept. A swipe up or a tap below the panel closes it.
+
+**Keyboard.** QWERTY in four rows with shift for one letter, a second layer of digits and signs with a third of rarer signs behind it, delete, space and `join`, drawn in the theme's manner. It is the only place where anything is typed, and only a Wi-Fi passphrase is.
 
 **Sleep.** A short press of the power key, `Sleep` in Settings or, off the cable, 600 s without input (the idle time of Amazon's own power daemon) put the Kindle to sleep: the screen shows the theme's art, the light goes out, the alarm is set for the next edition, the Kindle suspends. The power key wakes it to the screen it left. The art is a full-screen picture each theme paints itself, with no content of the library in it. On the cable the Kindle does not sleep by itself, so that it charges with the console in reach. Where the kernel refuses the suspend, as it does on a computer's USB port, the Kindle dozes: the sleep screen stays and the light is out, the power key or the edition's time wakes it, and every 600 s it tries to suspend again.
 
@@ -150,10 +154,10 @@ Keyboard                 over Wi-Fi's Join
 
 | Input | On the front page | In an article or brief | Elsewhere |
 |---|---|---|---|
-| tap | opens the line's article | right two thirds: next page; left third: previous page; top band: the bar | activates what it hits |
+| tap | opens the line's article; top band: Settings | right two thirds: next page; left third: previous page; top band: the bar | activates what it hits; top band: back |
 | swipe left, swipe right | next, previous page of the list | next, previous page; past the last page: back to where the text was opened from | |
 | swipe down from the top edge | the quick panel | the quick panel | the quick panel |
-| swipe up | | back to the front page | closes the panel or the keyboard |
+| swipe up | | back to the front page; from a brief, to its article | closes the panel or the keyboard, goes a page of the settings back |
 | page keys | next, previous page of the list | next, previous page | |
 | power key, short | sleep | sleep | sleep |
 
@@ -193,13 +197,15 @@ funcore paints into a picture of 1072x1448 gray bytes and returns what changed a
 |---|---|---|
 | a page of text | `REAGL`, which KOReader uses for page turns on this Kindle; `GL16` in Night | the page's area |
 | a page with a picture, a new screen, the sleep art, the wake | `GC16` | full |
-| a press shown on a button or key, the slider | `DU` | its area |
+| the quick panel as it comes and goes | `GC16` | full, its area |
+| a page of the settings, what is typed | as a page of text | the page's area; the line typed into, with the keys where their layer changes |
+| the slider | `DU` | its area |
 
 A page turn is a partial update, which leaves a trace of the page before; the sixth in a row is a full `GC16`, which clears it. Six is KOReader's default, to be judged by looking at the panel ([To verify first](#to-verify-first)).
 
 ## Wi-Fi
 
-voyagex drives Amazon's own tools, which are on the root filesystem: the driver module with the arguments Amazon's job gives it, `wpa_supplicant` (driver `nl80211`, as Amazon's job starts it) with a configuration written from `secrets/networks`, and `udhcpc` with `device/dhcp.sh`, which sets the address, the route and `/var/run/resolv.conf` (where `/etc/resolv.conf` points). The driver is ready once `wlan0` shows a hardware address of its own, the test of Amazon's scripts; voyagex waits 20 s for that, as they do. impshell talks to `wpa_supplicant` over its control socket: it attaches, asks for scans, and waits up to 30 s for the event that says the link stands. funcore owns the configuration's text and the control messages. *Checked:* the Kindle joins a WPA2 network and takes a lease this way.
+voyagex drives Amazon's own tools, which are on the root filesystem: the driver module with the arguments Amazon's job gives it, `wpa_supplicant` (driver `nl80211`, as Amazon's job starts it) with a configuration written from `secrets/networks`, and `udhcpc` with `device/dhcp.sh`, which sets the address, the route and `/var/run/resolv.conf` (where `/etc/resolv.conf` points). The driver is ready once `wlan0` shows a hardware address of its own, the test of Amazon's scripts; voyagex waits 20 s for that, as they do. impshell talks to `wpa_supplicant` over its control socket: it attaches and waits up to 30 s for the event that says the link stands. For a scan it starts the supplicant without a network, asks for `SCAN` and then every 100 ms for `SCAN_RESULTS` until they list one, up to 30 s, for this supplicant has no event for a scan's end (its binary holds none); a scan takes about 6 s. funcore owns the configuration's text and the control messages. *Checked:* the Kindle joins a WPA2 network and takes a lease this way.
 
 Leaving kills `wpa_supplicant`, takes `wlan0` down, unloads the module and then waits 1 s before anything else may use the network: the unload returns while the kernel still probes the emptied slot, and the driver must not be loaded into that ([architecture.md](architecture.md), Device).
 
@@ -255,13 +261,13 @@ funcore's modules stand in layers, each importing only lower ones:
 | `format` | `json`, `html`, `rss`, `markdown` |
 | `net` | `http`, `sntp`, `wpa` (configuration and control messages), `dhcp` (the lease `dhcp.sh` reports) |
 | `input` | `evdev`, `touch` (protocol B to taps and swipes), `keys` |
-| `domain` | `sources`, `reader` (the extractors), `library` (article files, the index), `work` (the steps and outcomes of work on the network), `edition` (a fetch), `brief` (the prompt, the schema, the checks, a request), `settings`, `power` |
-| `ui` | `look` and `themes/`, `elements/`, `screens/`, `keyboard`, `view` (composition) |
+| `domain` | `sources`, `reader` (the extractors), `library` (article files, the index), `work` (the steps and outcomes of work on the network), `edition` (a fetch), `brief` (the prompt, the schema, the checks, a request, the models), `networks` (a scan, the joining of a network), `settings`, `power` |
+| `ui` | `look` and `themes/`, `elements`, `screens/`, `keyboard`, `job` (the work the interface has run), `settings` (the pages' rows and what they ask for), `view` (composition) |
 | `console`, `session` | as now |
 
-A fetch, a brief's request and the interface are state machines in funcore that return their next step as an enum (`work::Step`: join, sync the clock, get this URL, post this body, write this file, leave); impshell does the step and hands back its outcome. A fetch and a brief's request are both `work::Work`, and the worker runs either inside `work::Twice`, which sends an unsent request once more.
+The interface and each piece of work on the network are state machines in funcore that return their next step as an enum (`work::Step`: join, scan, sync the clock, get this URL, post this body, write this file, leave); impshell does the step and hands back its outcome. The interface asks for a `job::Job` (a fetch, a brief, a scan, a join, the models), which names the files its work begins with and makes that `work::Work`; the worker runs it inside `work::Twice`, which sends an unsent request once more.
 
-impshell: `sys`; `display`, `input`, `power` (suspend, alarm, battery, frontlight, governor), `storage`; `wifi`, `net` (sockets, TLS); `console`; `app` (the main loop and its threads); `main`. Threads: the main loop with the interface; one per input device; the console; one worker that runs a fetch or a brief's request, so that the interface never waits on the network.
+impshell: `sys`; `display`, `input`, `power` (suspend, alarm, battery, frontlight, governor), `storage`; `wifi`, `net` (sockets, TLS); `console`; `app` (the main loop and its threads); `main`. Threads: the main loop with the interface; one per input device; the console; one worker that runs a job, so that the interface never waits on the network.
 
 Tests: every funcore module below `ui` has host tests of its formats, decisions and state machines; each extractor has a fixture page reduced to the source's structure, with no article's text in it; the picture decoders read files written by `scripts/testpictures.py`, each beside the gray another decoder or the script's own arithmetic gives it. The interface is checked by rendering screens to PNG on the host (`cargo run -p voyagex-funcore --example shot`) and on the device with `vx shot`.
 

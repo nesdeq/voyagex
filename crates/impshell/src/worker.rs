@@ -6,19 +6,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use voyagex_funcore::domain::work::{Outcome, Step, Twice, Work};
 use voyagex_funcore::net::http::Response;
+use voyagex_funcore::net::wpa;
+use voyagex_funcore::ui::job::Job;
 
 use crate::net::{self, Client, Lost};
 use crate::{Message, storage, sys, wifi};
 
-/// Starts the thread that does a piece of work on the network and hands the main loop the message its word makes.
-pub fn start(
-    messages: Sender<Message>,
-    work: impl Work + Send + 'static,
-    done: Box<dyn FnOnce(String) -> Message + Send>,
-) -> io::Result<()> {
+/// Starts the thread that does a job's work on the network and tells the main loop of its end.
+pub fn start(messages: Sender<Message>, job: Job, work: Box<dyn Work + Send>) -> io::Result<()> {
     thread::Builder::new().name("worker".into()).spawn(move || {
-        let word = run(&mut Twice::new(work));
-        let _ = messages.send(done(word));
+        let outcome = run(&mut Twice::new(work));
+        let _ = messages.send(Message::Worked(job, outcome));
     })?;
     Ok(())
 }
@@ -43,8 +41,15 @@ fn sent(answer: &Option<Result<Response, Lost>>) -> Outcome<'_> {
     }
 }
 
-/// Does the work's steps one after the other, each with the outcome of the one before, and returns its word.
-fn run(work: &mut dyn Work) -> String {
+/// Logs the address a network gave, or why none did, and gives the work its outcome.
+fn joined(address: io::Result<String>) -> Outcome<'static> {
+    let address = sys::report(address);
+    address.iter().for_each(|address| println!("joined as {address}"));
+    Outcome::Joined(address.is_some())
+}
+
+/// Does the work's steps one after the other, each with the outcome of the one before, and returns what it ends with.
+fn run(work: &mut dyn Work) -> Result<String, String> {
     let client = sys::report(Client::new());
     let mut steps = VecDeque::from(work.step(Outcome::Begun));
     while let Some(step) = steps.pop_front() {
@@ -54,10 +59,11 @@ fn run(work: &mut dyn Work) -> String {
                 Vec::new()
             }
             Step::Join => {
-                let address = sys::report(wifi::join());
-                address.iter().for_each(|address| println!("joined as {address}"));
-                work.step(Outcome::Joined(address.is_some()))
+                let networks = storage::text(wpa::SECRETS).map(|secrets| wpa::networks(&secrets));
+                work.step(joined(networks.and_then(|networks| wifi::join(&networks))))
             }
+            Step::Try(network) => work.step(joined(wifi::join(&[network]))),
+            Step::Scan => work.step(Outcome::Scanned(sys::report(wifi::scan()).as_deref())),
             Step::Clock => {
                 let is_set = sys::report(net::set_clock()).is_some();
                 work.step(Outcome::ClockSet { is_set, now: now() })
@@ -80,9 +86,9 @@ fn run(work: &mut dyn Work) -> String {
                 wifi::leave();
                 work.step(Outcome::Left { now: now() })
             }
-            Step::Done(word) => return word,
+            Step::Done(outcome) => return outcome,
         };
         steps.extend(next);
     }
-    String::new()
+    Ok(String::new())
 }

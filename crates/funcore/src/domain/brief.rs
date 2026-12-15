@@ -15,6 +15,9 @@ pub const KEY: &str = "secrets/openai";
 /// Where a brief is asked for, and the kind of what is sent there.
 pub const ENDPOINT: &str = "https://api.openai.com/v1/responses";
 pub const JSON: &str = "application/json";
+/// Where the models are listed, and the least major version of those that write briefs.
+const MODELS: &str = "https://api.openai.com/v1/models";
+const LEAST_MAJOR: u32 = 6;
 /// The tokens a request may spend on thinking and its answer: what OpenAI's reasoning guide advises to reserve.
 const MOST_TOKENS: f64 = 25_000.0;
 /// The seconds OpenAI may take to begin its answer: the time after which its own clients give a request up.
@@ -69,6 +72,38 @@ fn schema() -> Value {
     ])
 }
 
+/// The header that carries the owner's key.
+fn authorization(key: &str) -> Vec<(String, String)> {
+    Vec::from([("Authorization".to_string(), format!("Bearer {}", key.trim()))])
+}
+
+/// What is said of an answer whose status is not 200: the status, with the API's message where it gives one, as its error or within it.
+fn refusal(status: u16, answer: &str) -> String {
+    let answer = json::parse(answer);
+    let error = answer.as_ref().and_then(|answer| answer.get("error"));
+    let message = error.and_then(|error| error.get("message").unwrap_or(error).as_text());
+    match message {
+        Some(message) => format!("OpenAI answered {status}: {message}"),
+        None => format!("OpenAI answered {status}."),
+    }
+}
+
+/// The ids of a model list that read `gpt-MAJOR[.MINOR]-NAME` from the least major version on, the newest version first.
+pub fn models(answer: &str) -> Vec<String> {
+    let version = |id: &str| {
+        let (number, name) = id.strip_prefix("gpt-")?.split_once('-')?;
+        let (major, minor) = number.split_once('.').unwrap_or((number, "0"));
+        let version = (major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?);
+        (version.0 >= LEAST_MAJOR && !name.is_empty()).then_some(version)
+    };
+    let answer = json::parse(answer);
+    let listed = answer.as_ref().and_then(|answer| answer.get("data")).map_or(&[][..], Value::items);
+    let ids = listed.iter().filter_map(|model| model.get("id")?.as_text());
+    let mut found: Vec<((u32, u32), &str)> = ids.filter_map(|id| Some((version(id)?, id))).collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
+    found.into_iter().map(|(_, id)| id.into()).collect()
+}
+
 /// The headers and the body of the request for a brief of an article's file, with the owner's key.
 pub fn request(key: &str, settings: &Settings, article: &str) -> (Vec<(String, String)>, Vec<u8>) {
     let (fields, text) = library::split(article).unwrap_or_default();
@@ -95,25 +130,18 @@ pub fn request(key: &str, settings: &Settings, article: &str) -> (Vec<(String, S
         ("max_output_tokens", Value::Number(MOST_TOKENS)),
         ("store", Value::Bool(false)),
     ]);
-    let headers = Vec::from([("Authorization".to_string(), format!("Bearer {}", key.trim()))]);
-    (headers, body.write().into_bytes())
+    (authorization(key), body.write().into_bytes())
 }
 
 /// The brief as Markdown from what the API answered a request for one of an article's file, or why there is none.
 pub fn brief(status: u16, answer: &str, settings: &Settings, article: &str) -> Result<String, String> {
-    let answer = json::parse(answer);
-    let told = |path: &[&str]| {
-        let found = path.iter().try_fold(answer.as_ref()?, |value, name| value.get(name));
-        found.and_then(Value::as_text).map(String::from)
-    };
     if status != OK {
-        return Err(match told(&["error", "message"]) {
-            Some(message) => format!("OpenAI answered {status}: {message}"),
-            None => format!("OpenAI answered {status}."),
-        });
+        return Err(refusal(status, answer));
     }
+    let answer = json::parse(answer);
     let answer = answer.as_ref().ok_or(UNREAD)?;
-    if let Some(reason) = told(&["incomplete_details", "reason"]) {
+    let cut = answer.get("incomplete_details").and_then(|details| details.get("reason")?.as_text());
+    if let Some(reason) = cut {
         return Err(format!("The answer was cut short: {reason}."));
     }
     let parts = answer.get("output").map_or(&[][..], Value::items).iter().flat_map(|item| {
@@ -198,7 +226,7 @@ impl Request {
 impl Work for Request {
     fn step(&mut self, outcome: Outcome) -> Vec<Step> {
         match (outcome, Url::parse(ENDPOINT)) {
-            (Outcome::Begun, _) if self.key.is_empty() => vec![Step::Done(NO_KEY.into())],
+            (Outcome::Begun, _) if self.key.is_empty() => vec![Step::Done(Err(NO_KEY.into()))],
             (Outcome::Begun, _) => vec![Step::Log("brief begins".into()), Step::Join],
             (Outcome::Joined(true), Some(url)) => {
                 let (headers, body) = request(&self.key, &self.settings, &self.article);
@@ -225,12 +253,55 @@ impl Work for Request {
                 }
             }
             (Outcome::Unsent, _) => self.step(Outcome::Got(None)),
-            (Outcome::ClockSet { .. }, _) => vec![Step::Leave],
+            (Outcome::ClockSet { .. } | Outcome::Scanned(_), _) => vec![Step::Leave],
             (Outcome::Left { .. }, _) => {
-                let word = self.cause.take().unwrap_or_default();
-                let told = if word.is_empty() { "written" } else { word.as_str() };
-                vec![Step::Log(format!("brief ends: {told}")), Step::Done(word)]
+                let made = self.cause.take().map_or(Ok(String::new()), Err);
+                let told = made.as_ref().map_or_else(String::as_str, |_| "written");
+                vec![Step::Log(format!("brief ends: {told}")), Step::Done(made)]
             }
+        }
+    }
+}
+
+/// The models being asked for: a state machine that asks for one effect at a time.
+pub struct Models {
+    key: String,
+    /// The ids that write briefs, a line each, or why there are none.
+    found: Result<String, String>,
+}
+
+impl Models {
+    /// The request for the models, from the key's file.
+    pub fn new(key: &str) -> Self {
+        Self { key: key.trim().into(), found: Err(NO_ANSWER.into()) }
+    }
+}
+
+impl Work for Models {
+    fn step(&mut self, outcome: Outcome) -> Vec<Step> {
+        match (outcome, Url::parse(MODELS)) {
+            (Outcome::Begun, _) if self.key.is_empty() => vec![Step::Done(Err(NO_KEY.into()))],
+            (Outcome::Begun, _) => vec![Step::Log("models asked for".into()), Step::Join],
+            (Outcome::Joined(true), Some(url)) => vec![Step::Get { url, headers: authorization(&self.key) }],
+            (Outcome::Joined(false), _) => {
+                self.found = Err(NO_NETWORK.into());
+                vec![Step::Leave]
+            }
+            (Outcome::Got(Some(response)), _) => {
+                let answer = String::from_utf8_lossy(&response.body);
+                self.found = match response.status {
+                    OK => Ok(models(&answer).join("\n")),
+                    status => Err(refusal(status, &answer)),
+                };
+                vec![Step::Leave]
+            }
+            (Outcome::Left { .. }, _) => {
+                let found = core::mem::replace(&mut self.found, Err(NO_ANSWER.into()));
+                let told =
+                    found.as_ref().map_or_else(|cause| cause.clone(), |ids| format!("{} models", ids.lines().count()));
+                vec![Step::Log(format!("models: {told}")), Step::Done(found)]
+            }
+            _ => vec![Step::Leave],
         }
     }
 }
@@ -330,6 +401,11 @@ mod tests {
             Err("OpenAI answered 401: Incorrect API key provided.".into()),
             "the status with the API's message"
         );
+        assert_eq!(
+            brief(403, "{\"error\": \"Missing scopes: api.model.read.\"}", &settings, ARTICLE),
+            Err("OpenAI answered 403: Missing scopes: api.model.read.".into()),
+            "which a restricted key gets as the error itself"
+        );
         assert_eq!(brief(503, "<html>", &settings, ARTICLE), Err("OpenAI answered 503.".into()), "or without one");
         let cut =
             "{\"status\": \"incomplete\", \"incomplete_details\": {\"reason\": \"max_output_tokens\"}, \"output\": []}";
@@ -360,22 +436,59 @@ mod tests {
         let [Step::Write { path, bytes }, Step::Leave] = steps.as_slice() else { panic!("a brief's file: {steps:?}") };
         assert_eq!(path, "library/aeon/2026-12-14-the-long-way-round.brief.md", "the brief goes beside its article");
         assert!(String::from_utf8_lossy(bytes).starts_with("## Thesis\n\nRivers win slowly.\n\n"));
-        let ended = [Step::Log("brief ends: written".into()), Step::Done(String::new())];
+        let ended = [Step::Log("brief ends: written".into()), Step::Done(Ok(String::new()))];
         assert_eq!(request.step(Outcome::Left { now: 0 }), ended, "a brief that is written ends without a word");
     }
 
     #[test]
     fn request_ends_with_why_it_failed() {
         let mut request = Request::new("", "", ARTICLE, PATH);
-        assert_eq!(request.step(Outcome::Begun), [Step::Done(NO_KEY.into())], "without a key nothing is asked");
+        assert_eq!(request.step(Outcome::Begun), [Step::Done(Err(NO_KEY.into()))], "without a key nothing is asked");
         let mut request = Request::new("sk-test", "", ARTICLE, PATH);
         request.step(Outcome::Begun);
         assert_eq!(request.step(Outcome::Joined(false)), [Step::Leave], "without a network nothing is sent");
-        let ended = [Step::Log(format!("brief ends: {NO_NETWORK}")), Step::Done(NO_NETWORK.into())];
+        let ended = [Step::Log(format!("brief ends: {NO_NETWORK}")), Step::Done(Err(NO_NETWORK.into()))];
         assert_eq!(request.step(Outcome::Left { now: 0 }), ended);
         let mut request = Request::new("sk-test", "", ARTICLE, PATH);
         request.step(Outcome::Joined(true));
         assert_eq!(request.step(Outcome::Got(None)), [Step::Leave], "an answer that never came");
-        assert_eq!(request.step(Outcome::Left { now: 0 }).last(), Some(&Step::Done(NO_ANSWER.into())));
+        assert_eq!(request.step(Outcome::Left { now: 0 }).last(), Some(&Step::Done(Err(NO_ANSWER.into()))));
+    }
+
+    #[test]
+    fn models_that_write_briefs() {
+        let listed = "{\"object\": \"list\", \"data\": [{\"id\": \"gpt-6.1-terra\"}, {\"id\": \"gpt-5.5-pro\"}, {\"id\": \"gpt-6.3-astra\"}, {\"id\": \"gpt-7-luna\"}, {\"id\": \"gpt-6.1-sol\"}, {\"id\": \"text-embedding-9\"}, {\"id\": \"gpt-6.1\"}]}";
+        assert_eq!(
+            models(listed),
+            ["gpt-7-luna", "gpt-6.3-astra", "gpt-6.1-sol", "gpt-6.1-terra"],
+            "from version 6 on, the newest first, a version's models by name; no other kind of id"
+        );
+        assert_eq!(models("not JSON"), [] as [&str; 0]);
+
+        let mut asked = Models::new("sk-test\n");
+        assert_eq!(asked.step(Outcome::Begun).last(), Some(&Step::Join));
+        let steps = asked.step(Outcome::Joined(true));
+        let [Step::Get { url, headers }] = steps.as_slice() else { panic!("a request: {steps:?}") };
+        assert_eq!((url.to_string().as_str(), headers[0].1.as_str()), (MODELS, "Bearer sk-test"));
+        let answered = Response { status: 200, headers: Vec::new(), body: listed.as_bytes().to_vec() };
+        assert_eq!(asked.step(Outcome::Got(Some(&answered))), [Step::Leave]);
+        let found = Ok("gpt-7-luna\ngpt-6.3-astra\ngpt-6.1-sol\ngpt-6.1-terra".into());
+        assert_eq!(asked.step(Outcome::Left { now: 0 }).last(), Some(&Step::Done(found)), "a line an id");
+
+        assert_eq!(
+            Models::new("").step(Outcome::Begun),
+            [Step::Done(Err(NO_KEY.into()))],
+            "without a key nothing is asked"
+        );
+        let mut refused = Models::new("sk-test");
+        refused.step(Outcome::Joined(true));
+        let no = Response { status: 401, headers: Vec::new(), body: b"{\"error\": {\"message\": \"No.\"}}".to_vec() };
+        refused.step(Outcome::Got(Some(&no)));
+        let ended = Step::Done(Err("OpenAI answered 401: No.".into()));
+        assert_eq!(refused.step(Outcome::Left { now: 0 }).last(), Some(&ended), "the API's refusal is told");
+        let mut lost = Models::new("sk-test");
+        lost.step(Outcome::Joined(true));
+        assert_eq!(lost.step(Outcome::Got(None)), [Step::Leave]);
+        assert_eq!(lost.step(Outcome::Left { now: 0 }).last(), Some(&Step::Done(Err(NO_ANSWER.into()))));
     }
 }

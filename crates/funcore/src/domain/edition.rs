@@ -192,6 +192,7 @@ impl Work for Fetch {
                 steps
             }
             Outcome::Unsent => self.step(Outcome::Got(None)),
+            Outcome::Scanned(_) => vec![Step::Leave],
             Outcome::Left { now } => {
                 let mut steps = vec![Step::Write { path: FEEDS.into(), bytes: self.feeds.write().into_bytes() }];
                 if self.has_joined {
@@ -199,7 +200,7 @@ impl Work for Fetch {
                     steps.push(Step::Write { path: LAST.into(), bytes: edition.write().into_bytes() });
                 }
                 steps.push(Step::Log(format!("fetch ends: {} kept, {} failed", self.kept, self.failed)));
-                steps.push(Step::Done(String::new()));
+                steps.push(Step::Done(Ok(String::new())));
                 steps
             }
         }
@@ -443,7 +444,7 @@ mod tests {
         );
         assert_eq!((writes(&steps), written(&steps[0])), (vec![FEEDS, LAST], kept), "what the next fetch starts from");
         assert_eq!(written(&steps[1]), format!("fetched {}\nkept 2\nfailed 0\n", NOW + 9), "and what this one did");
-        assert_eq!(steps[2..], [Step::Log("fetch ends: 2 kept, 0 failed".into()), Step::Done(String::new())]);
+        assert_eq!(steps[2..], [Step::Log("fetch ends: 2 kept, 0 failed".into()), Step::Done(Ok(String::new()))]);
     }
 
     #[test]

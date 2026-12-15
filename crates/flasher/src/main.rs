@@ -9,6 +9,7 @@ use std::{env, fs, io};
 
 use voyagex_funcore::codec::{base64, inflate, png};
 use voyagex_funcore::console::{Request, Verdict};
+use voyagex_funcore::domain::library::LIBRARY;
 use voyagex_funcore::gfx;
 use voyagex_funcore::session::{self, Ending};
 
@@ -30,6 +31,7 @@ usage: vx COMMAND
   wifi forget SSID  forget a network
   clock             set the Kindle's clocks and zone to this computer's
   key openai        ask for the OpenAI API key and keep it
+  export DIR        copy the library to a directory, less the files that are there already
   log               print the log of this boot's sessions
   wait              wait until a console is plugged in and answers, as after a reboot
   restart           run the binary on the Kindle anew
@@ -91,6 +93,11 @@ fn run(arguments: &[String]) -> io::Result<ExitCode> {
         }
         [command, local, remote] if command == "push" => {
             push::push(&mut Port::open()?, Path::new(local), remote).map(|()| ExitCode::SUCCESS)
+        }
+        [command, directory] if command == "export" => {
+            let (copied, kept) = push::export(&mut Port::open()?, &home(LIBRARY), Path::new(directory))?;
+            println!("{copied} files copied, {kept} there already");
+            Ok(ExitCode::SUCCESS)
         }
         [command] if command == "log" => {
             let printed = Port::open()?.shell(&format!("cat {}", home(session::LOG)))?;

@@ -143,6 +143,12 @@ impl Zone {
         format!("{year:04}-{month:02}-{day:02}")
     }
 
+    /// The time of day the zone's clocks show at a moment, as `17:41`.
+    pub fn time(&self, utc: i64) -> String {
+        let seconds = (utc + self.offset(utc)).rem_euclid(DAY);
+        format!("{:02}:{:02}", seconds / HOUR, seconds % HOUR / MINUTE)
+    }
+
     /// The moments at which the zone's clocks show the time of day, on the days from the one of a moment on, forward or back.
     fn moments(&self, utc: i64, hour: i64, minute: i64, step: i64) -> impl Iterator<Item = i64> {
         let today = (utc + self.offset(utc)).div_euclid(DAY);
@@ -274,6 +280,8 @@ mod tests {
         assert_eq!(zone.date(utc(2026, 12, 15, 16, 41)), "15 December 2026", "the same day in both");
         assert_eq!(zone.date(utc(2026, 12, 31, 23, 30)), "1 January 2027", "half past midnight of the new year there");
         assert_eq!(zone.day(utc(2026, 12, 31, 23, 30)), "2027-01-01", "the same date in figures");
+        assert_eq!(zone.time(utc(2026, 12, 31, 23, 30)), "00:30", "and its time of day");
+        assert_eq!(zone.time(utc(2026, 7, 1, 16, 5)), "18:05", "two hours ahead in summer");
     }
 
     #[test]

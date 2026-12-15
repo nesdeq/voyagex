@@ -4,10 +4,10 @@ use std::time::{Duration, Instant};
 use std::{fs, io, process, thread};
 
 use voyagex_funcore::net::dhcp;
-use voyagex_funcore::net::wpa::{self, Event};
+use voyagex_funcore::net::wpa::{self, Network};
 use voyagex_funcore::session;
 
-use crate::{storage, sys};
+use crate::sys;
 
 const INTERFACE: &str = "wlan0";
 const ADDRESS: &str = "/sys/class/net/wlan0/address";
@@ -44,25 +44,68 @@ fn wait_for(what: &str, wait: Duration, mut holds: impl FnMut() -> bool) -> io::
     Ok(())
 }
 
-/// Loads the driver, joins a known network that is in range and takes a lease; returns the address.
-pub fn join() -> io::Result<String> {
-    let networks = wpa::networks(&storage::text(wpa::SECRETS)?);
-    if networks.is_empty() {
-        return Err(io::Error::other("no network is known: add one with vx wifi add"));
-    }
-    sys::run("modprobe", &[&[MODULE], &MODULE_ARGUMENTS[..]].concat())?;
-    let is_ready = || fs::read_to_string(ADDRESS).is_ok_and(|address| wpa::is_ready(&address));
-    wait_for("the Wi-Fi driver", DRIVER_WAIT, is_ready)?;
-    fs::write(CONFIG, wpa::config(&networks)).map_err(sys::at(Path::new(CONFIG)))?;
-    sys::run(SUPPLICANT, &["-B", "-i", INTERFACE, "-D", DRIVER, "-c", CONFIG])?;
+/// The supplicant's control socket, under a name of its own that the supplicant answers to.
+struct Control {
+    socket: UnixDatagram,
+    name: String,
+}
 
-    let remote = Path::new(wpa::CONTROL).join(INTERFACE);
-    let local = format!("/var/run/voyagex-wpa-{}", process::id());
-    let _ = fs::remove_file(&local);
-    let control = UnixDatagram::bind(&local).map_err(sys::at(Path::new(&local)))?;
-    let joined = link(&control, &remote);
-    let _ = fs::remove_file(&local);
-    joined?;
+impl Control {
+    /// Loads the driver, starts the supplicant with these networks and has it tell of its events.
+    fn open(networks: &[Network]) -> io::Result<Self> {
+        sys::run("modprobe", &[&[MODULE], &MODULE_ARGUMENTS[..]].concat())?;
+        let is_ready = || fs::read_to_string(ADDRESS).is_ok_and(|address| wpa::is_ready(&address));
+        wait_for("the Wi-Fi driver", DRIVER_WAIT, is_ready)?;
+        fs::write(CONFIG, wpa::config(networks)).map_err(sys::at(Path::new(CONFIG)))?;
+        sys::run(SUPPLICANT, &["-B", "-i", INTERFACE, "-D", DRIVER, "-c", CONFIG])?;
+
+        let name = format!("/var/run/voyagex-wpa-{}", process::id());
+        let _ = fs::remove_file(&name);
+        let socket = UnixDatagram::bind(&name).map_err(sys::at(Path::new(&name)))?;
+        let control = Self { socket, name };
+        let remote = Path::new(wpa::CONTROL).join(INTERFACE);
+        wait_for("the supplicant's socket", LINK_WAIT, || control.socket.connect(&remote).is_ok())?;
+        control.ask(wpa::ATTACH)?;
+        Ok(control)
+    }
+
+    /// Takes the supplicant's messages until one is as wanted and returns it, and fails with what did not come once the wait is over.
+    fn message(&self, what: &str, is_wanted: impl Fn(&str) -> bool) -> io::Result<String> {
+        let deadline = Instant::now() + LINK_WAIT;
+        let mut bytes = [0; 4096];
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, what));
+            }
+            self.socket.set_read_timeout(Some(left))?;
+            let Ok(length) = self.socket.recv(&mut bytes) else { continue };
+            let message = String::from_utf8_lossy(&bytes[..length]);
+            if is_wanted(&message) {
+                return Ok(message.into_owned());
+            }
+        }
+    }
+
+    /// Sends a request and returns the reply to it.
+    fn ask(&self, request: &str) -> io::Result<String> {
+        self.socket.send(request.as_bytes())?;
+        self.message("the supplicant did not reply", wpa::is_reply)
+    }
+}
+
+impl Drop for Control {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.name);
+    }
+}
+
+/// Joins one of the networks that is in range and takes a lease; returns the address.
+pub fn join(networks: &[Network]) -> io::Result<String> {
+    if networks.is_empty() {
+        return Err(io::Error::other("no network is known"));
+    }
+    Control::open(networks)?.message("no network took the Kindle in", wpa::is_joined)?;
 
     let script = Path::new(session::HOME).join(session::DHCP);
     fs::copy(&script, DHCP_SCRIPT).map_err(sys::at(&script))?;
@@ -70,24 +113,17 @@ pub fn join() -> io::Result<String> {
     dhcp::address(&printed).map(String::from).ok_or_else(|| io::Error::other("the network gave no address"))
 }
 
-/// Waits on the supplicant's control socket until the link to a network stands.
-fn link(control: &UnixDatagram, remote: &Path) -> io::Result<()> {
-    wait_for("the supplicant's socket", LINK_WAIT, || control.connect(remote).is_ok())?;
-    control.send(wpa::ATTACH.as_bytes())?;
+/// Looks for the networks in range and returns the supplicant's list of them, which is empty where none shows within the wait: the Kindle's supplicant tells nothing of a scan's end.
+pub fn scan() -> io::Result<String> {
+    let control = Control::open(&[])?;
     let deadline = Instant::now() + LINK_WAIT;
-    let mut message = [0; 4096];
+    control.ask(wpa::SCAN)?;
     loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "no known network took the Kindle in"));
+        let list = control.ask(wpa::SCAN_RESULTS)?;
+        if !wpa::seen(&list).is_empty() || Instant::now() >= deadline {
+            return Ok(list);
         }
-        control.set_read_timeout(Some(left))?;
-        let Ok(length) = control.recv(&mut message) else { continue };
-        match wpa::event(&String::from_utf8_lossy(&message[..length])) {
-            Event::Connected => return Ok(()),
-            Event::WrongKey => return Err(io::Error::other("the network refused the passphrase")),
-            Event::Disconnected | Event::Scanned | Event::Other => {}
-        }
+        thread::sleep(POLL);
     }
 }
 
