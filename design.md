@@ -1,0 +1,282 @@
+# Design
+
+voyagex makes the Kindle Voyage a reader for longform from six publications. Once a day it fetches what is new over Wi-Fi, like a paper being delivered. Articles are read in pages; a brief of an article is written by an OpenAI model when asked for. Five themes dress one screen tree. Touch comes first, the page keys turn pages.
+
+This document is the implementation spec. The platform under it (boot, console, flashing, device interfaces) is in [architecture.md](architecture.md), and every rule there holds here. Facts marked *checked* were read or run on 2026-12-15; what a first run on the device has to settle is collected under [To verify first](#to-verify-first).
+
+## Sources
+
+| Source | Feeds | Takes |
+|---|---|---|
+| The New York Times | `https://rss.nytimes.com/services/xml/rss/nyt/Magazine.xml`, `.../Science.xml`, `.../Technology.xml` | every item of the three feeds |
+| Quanta Magazine | `https://www.quantamagazine.org/feed/` | every item |
+| Nautilus | `https://nautil.us/feed/` | every item |
+| Noema | `https://www.noemamag.com/feed/` | every item |
+| Aeon | `https://aeon.co/feed.rss` | every item |
+| n+1 | `https://www.nplusonemag.com/feed/` | every item |
+
+*Checked:* all eight feeds answer 200 with RSS 2.0 items (`title`, `link`, `guid`, `pubDate`, `creator`, `description`). The article pages of Quanta, Nautilus, Noema, Aeon and n+1 answer 200 with the text in the HTML (1000 to 3400 words in `<p>` elements) and an `og:image` (JPEG; PNG at n+1). NYT article pages answer 403 with a captcha page to a client without a session.
+
+**NYT session.** `vx nyt` takes a request copied from the owner's logged-in browser (the developer tools' "Copy as cURL" of an article page) and stores its `Cookie` header and `User-Agent`. Requests for NYT article pages carry both; the feeds need neither. An NYT article whose page does not answer 200 with an article body is kept with what the feed gives (title, author, date, description) and marked blocked; the front page shows it with a lock, and it is tried again at each edition. Settings shows since when the session is refused.
+
+A source is one value of `sources::Source`: its name, its feeds, and its extractor (where the article's body, headline, author and lead image are in its HTML, and what inside the body is dropped: ads, newsletter boxes, related links, captions). A seventh source is a new variant with its extractor and fixture.
+
+## The edition
+
+The Kindle wakes itself at **06:30 local time** (the alarm of `/dev/rtc0`), fetches, and sleeps again. The screen keeps what it showed. The same fetch runs from Settings, `Fetch now`, and from `vx fetch`. If the Kindle was off or without Wi-Fi at 06:30, the fetch runs at the next wake that finds the last edition older than the last 06:30.
+
+One fetch, in order, one request at a time:
+
+1. Wi-Fi up: join the known network that is in range ([Wi-Fi](#wi-fi)).
+2. Clock: one SNTP exchange with `pool.ntp.org` sets the system clock and the RTC.
+3. For each feed: `GET` with the `ETag` and `Last-Modified` it last answered with; a 304 ends the feed. Each item whose `guid` is not known becomes an article.
+4. For each new article: fetch its page, extract it, fetch its lead image, write the article ([Library](#library)).
+5. Wi-Fi down: unload the module.
+
+A request that fails is logged with its cause and leaves its article or feed for the next edition; nothing is retried within a fetch. A first fetch takes everything the feeds list (about 300 items, 200 of them from n+1).
+
+Requests send `User-Agent: voyagex/VERSION` and `Accept-Encoding: gzip`, and follow redirects within HTTPS.
+
+## Library
+
+Everything voyagex keeps lies under `voyagex/` on the userstore, as files a person can read. Each is written beside its place and renamed into it.
+
+| Path | Holds |
+|---|---|
+| `library/SOURCE/DATE-SLUG.md` | an article: front matter, then Markdown |
+| `library/SOURCE/DATE-SLUG.jpg` or `.png` | its lead image, as fetched |
+| `library/SOURCE/DATE-SLUG.brief.md` | its brief, once one was asked for |
+| `state/index` | one line per article: path, date, source, title, author, words, position, blocked or not, brief or not |
+| `state/feeds` | per feed: `ETag`, `Last-Modified`, the known `guid`s |
+| `state/settings` | key and value lines |
+| `secrets/openai`, `secrets/nyt`, `secrets/networks` | the API key; the NYT cookie and user agent; SSID and passphrase pairs |
+| `fonts/`, `hyphen/` | baked font strikes and hyphenation patterns ([Typography](#typography)) |
+
+`SOURCE` is the source's short name (`nyt`, `quanta`, `nautilus`, `noema`, `aeon`, `nplusone`), `DATE` the publication date as `yyyy-mm-dd`, `SLUG` the title in lower-case ASCII letters, digits and hyphens, cut at 80 characters.
+
+An article file:
+
+```
+---
+title: ...
+source: aeon
+author: ...
+published: 2026-12-14
+url: https://...
+guid: ...
+words: 3420
+image: 2026-12-14-slug.jpg
+---
+
+Paragraphs as Markdown: `##` headings, `>` quotes, `*emphasis*`, `**strong**`, lists. Links keep their text and lose their address.
+```
+
+`state/index` is a cache of the files: it is rebuilt from the library when it is missing or older than a file. The position in an article is a paragraph and a character in it, so that it holds across themes and text sizes. An article is read once its last page has shown.
+
+Nothing is ever deleted. The secrets are plain files; whoever holds the cable reads them through the console.
+
+**Export.** `vx export DIR` copies the whole library to the computer, every article with its image and brief, skipping files that are there with the same size and checksum.
+
+## Briefs
+
+A brief is made when the reader taps `Brief` on an article, and kept. It needs the OpenAI key and Wi-Fi; the request brings Wi-Fi up and takes it down again.
+
+*Checked against the API documentation:* `POST https://api.openai.com/v1/responses` with `Authorization: Bearer KEY`; body fields `model`, `instructions`, `input`, `reasoning: {effort}`, `max_output_tokens`, `store`, and `text: {format: {type: "json_schema", name, strict: true, schema}}` for an answer held to a schema, whose objects name every field in `required` and set `additionalProperties: false`. The answer's text is the `output_text` part of the `message` item in `output`, wherever it stands in that array; `status` is `incomplete` with `incomplete_details.reason` `max_output_tokens` where the limit cut it; `usage` holds `input_tokens`, `output_tokens` and `output_tokens_details.reasoning_tokens`. `GET /v1/models` lists `data[].id`.
+
+The request:
+
+| Field | Value |
+|---|---|
+| `model` | the setting; default `gpt-6.1-terra` |
+| `reasoning.effort` | the setting; default `high` |
+| `instructions` | the brief's prompt (a constant of `domain::brief`) with the language of the setting |
+| `input` | the article: title, author, source, date, then its text |
+| `text.format` | the schema below, strict |
+| `max_output_tokens` | 25000, what the reasoning guide recommends reserving for reasoning and output |
+| `store` | `false` |
+
+The schema, one object:
+
+| Field | Holds |
+|---|---|
+| `thesis` | the piece's claim in one sentence |
+| `points` | the argument in four to six points |
+| `evidence` | the facts, numbers and studies it rests on |
+| `contested` | what is disputed, weak or left out |
+| `matters` | why it matters, in two sentences |
+| `quotes` | two or three passages, word for word |
+
+The prompt asks for an analyst's brief for a reader who may not read the piece: plain declarative sentences, no praise, nothing that is not in the text. funcore drops a quote that does not occur in the article's text letter for letter, and writes the brief as Markdown with the model, the effort and the token counts of `usage` in its last line. A request that fails shows its cause on the brief's page: no key, no network, the HTTP status with the API's message, an answer cut by the limit.
+
+**Models.** Settings lists the ids of `GET /v1/models` that read `gpt-MAJOR[.MINOR]-NAME` with `MAJOR` 6 or more, newest version first. Effort is one of `low`, `medium`, `high`, `xhigh`, `max`, the values the default model's page lists besides `none`; a model that refuses one answers with an error, which the brief's page shows. The brief's language is `English` or `German`, English by default.
+
+## Screens
+
+One tree, the same in every theme:
+
+```
+Front page
+├── Article
+│   └── Brief
+└── Settings
+    ├── Theme            Book, Newspaper, Terminal, Night, Classic Mac
+    ├── Text size        five sizes
+    ├── Wi-Fi            known networks; Join another (scan, keyboard); Forget
+    ├── Briefs           model, effort, language
+    ├── Edition          last fetch and what it brought; Fetch now
+    ├── Sources          per source: articles kept, last fetch; the NYT session's state
+    ├── Device           battery, storage, clock, version
+    └── Power            Sleep, Restart, Power off, Kindle (Amazon's interface from then on)
+Quick panel              over any screen
+Keyboard                 over Wi-Fi's Join
+```
+
+**Front page.** One list of every article, newest first, in pages. A line holds the source and date, the title, the author and the word count, and its marks: unread, begun (with how far), read, blocked, has a brief. A tap opens the article at its position. The top band holds the name of the paper in the theme's manner, the date and a way into Settings; the bottom band the page of the list and the count of unread pieces.
+
+**Article.** The first page carries the lead image at the column's width, the headline, the author, the source and the date; the text follows in pages. The bottom band shows the page of the article and the source. A tap in the top band shows the article's bar for as long as it is needed: `Back`, `Brief`, `Text size`.
+
+**Brief.** The brief in pages of its own, in this order: thesis, points, evidence, contested, why it matters, quotes. Where none is kept, the page says what a tap on `Write the brief` will send where, and writes it; while the request runs, the page says so.
+
+**Quick panel.** A swipe down from the top edge opens it over any screen: the frontlight slider, the battery with whether it charges, the clock, Wi-Fi's state, and the fetch if one runs. The slider's position f from 0 to 1 sets the brightness to 4095·f², so that even steps of the finger look like even steps of light. The level is kept.
+
+**Keyboard.** QWERTY in four rows with shift, a second layer of digits and signs, backspace and enter, drawn in the theme's manner. It is the only place where anything is typed, and only a Wi-Fi passphrase is.
+
+**Sleep.** A short press of the power key, `Sleep` in Settings or 600 s without input (the idle time of Amazon's own power daemon) put the Kindle to sleep: the screen shows the theme's art, the light goes out, the alarm is set for the next edition, the Kindle suspends. The power key wakes it to the screen it left. The art is a full-screen picture each theme paints itself, with no content of the library in it.
+
+## Input
+
+| Input | On the front page | In an article or brief | Elsewhere |
+|---|---|---|---|
+| tap | opens the line's article | right two thirds: next page; left third: previous page; top band: the bar | activates what it hits |
+| swipe left, swipe right | next, previous page of the list | next, previous page | |
+| swipe down from the top edge | the quick panel | the quick panel | the quick panel |
+| swipe up | | back to the front page | closes the panel or the keyboard |
+| page keys | next, previous page of the list | next, previous page | |
+| power key, short | sleep | sleep | sleep |
+
+- A touch is the first contact of the panel's protocol B; further fingers are ignored.
+- A touch that ends within 9 mm (106 px at 300 px per inch) of where it began is a tap; one that travels further is a swipe along the axis it travelled most. Nothing that is tapped is smaller than 9 mm.
+- A touch that begins within 16 px of the left or right edge is dropped: a squeeze of a page key shows up there (measured at 0 to 13 px).
+- The press of the power key that woke the Kindle is no request to sleep: it is the one whose event time is not later than the moment the write to `/sys/power/state` returned.
+
+## Themes
+
+A theme is a `Look`: for each element one style value (faces and sizes, rules, margins, how a list line and a band are built, black on white or white on black) and its sleep art. Screens ask the look and never a theme's name.
+
+| Theme | Text | Headlines and chrome | Manner |
+|---|---|---|---|
+| Book | a book serif, justified and hyphenated | the same serif, small capitals for labels | wide margins, hairline rules, almost no chrome |
+| Newspaper | a newspaper serif, justified and hyphenated | a high-contrast display serif; a blackletter masthead with the date line | rules between items, a denser front page, a drop capital |
+| Terminal | a monospace, ragged right | the same, inverse bands, box-drawing lines | a fixed grid, `>` before the chosen line |
+| Night | as Book | as Book | white on black |
+| Classic Mac | a bitmap face of the 1980s desktop, ragged right, at whole multiples of its pixels | a bitmap system face; title bars with stripes, a menu bar, 1-bit patterns | windows with close boxes for Back, rounded buttons |
+
+The faces are open-licensed fonts fetched by `scripts/fetchfonts.sh` from their projects' repositories, each with its license file; a face without an open license is not used. The art and every icon are drawn by the theme's own code and copy no existing artwork.
+
+## Typography
+
+- **Faces.** `vx fonts` rasterizes each face at each size a look uses into a strike: per glyph its advance, its offset and a 4-bit coverage bitmap (the panel shows 16 grays), plus the kerning pairs. The strikes are files in `fonts/`; funcore reads the format and never an outline. The rasterizer is a dependency of the host tool alone.
+- **Sizes.** Text sets at 9, 10, 11, 12 or 14 pt, 10 by default; at 300 px per inch a point is 300/72 px.
+- **Lines.** Justified themes break paragraphs by total fit (Knuth and Plass) with Liang's hyphenation from the TeX patterns for American English in `hyphen/`; ragged themes break first-fit without hyphens.
+- **Pages.** An article is laid out for the look and size when it opens, into pages of whole lines: no heading as a page's last line, no single line of a paragraph alone at a page's top or foot where the paragraph has more than three.
+- **Characters.** Latin with the typographic punctuation, dashes, quotes and accents the six sources print. A character no strike holds shows as a box.
+
+## The panel
+
+funcore paints into a picture of 1072x1448 gray bytes and returns what changed and how it is to be shown; impshell copies those rows into the framebuffer and sends the update.
+
+| What changed | Waveform | Update |
+|---|---|---|
+| a page of text | `REAGL` where the panel's waveform file has it, else `GL16` | the page's area |
+| a page with a picture, a new screen, the sleep art, the wake | `GC16` | full |
+| a press shown on a button or key, the slider | `DU` | its area |
+
+A page turn is a partial update, which leaves a trace of the page before; after a count of them a full `GC16` clears it. The count is set by looking at the panel ([To verify first](#to-verify-first)).
+
+## Wi-Fi
+
+voyagex drives Amazon's own tools, which are on the root filesystem: the driver module with the arguments Amazon's job gives it, `wpa_supplicant` with a configuration written from `secrets/networks`, and `udhcpc` with `device/dhcp.sh`, which sets the address, the route and `/var/run/resolv.conf` (where `/etc/resolv.conf` points). impshell talks to `wpa_supplicant` over its control socket: it attaches, asks for scans, and waits for the event that says the link stands. funcore owns the configuration's text and the control messages.
+
+Wi-Fi is up only during a fetch and a brief's request. Networks are added from the computer with `vx wifi add SSID` (the passphrase is asked for there) or on the Kindle through `Join another`: a scan, a choice, the keyboard.
+
+## Network
+
+- **TLS:** rustls with the pure-Rust `rustls-rustcrypto` provider and the `webpki-roots` trust anchors, so that the build still needs no C toolchain. *Checked:* this stack builds for `armv7-unknown-linux-musleabihf` and fetched a feed over HTTPS when run on the host.
+- **HTTP:** funcore builds requests and reads responses (status, headers, chunked bodies, redirects, cookies); impshell owns the socket and the TLS session. HTTP/1.1, one connection per request.
+- **Names:** the C library's resolver, by the address DHCP wrote.
+- **Bodies:** funcore's own inflate for gzip bodies and PNG, its own JPEG decoder (baseline and progressive), its own readers of RSS, HTML and JSON.
+- **Pictures:** a lead image is decoded, scaled to the column by the mean of the samples each pixel covers, and dithered to the panel's 16 grays; the scaled picture is cached beside the file it came from.
+
+## Power and time
+
+- The CPU governor is `ondemand`, the mode Amazon's own configuration names; voyagex writes it at start.
+- The Kindle suspends when it sleeps; nothing runs between a sleep and a wake but the alarm for the next edition.
+- Below 4 % or 3460 mV, the limits of Amazon's boot, voyagex shows a low-battery picture and powers off.
+- The clocks hold UTC. Local time follows a POSIX TZ rule in `state/settings` (`CET-1CEST,M3.5.0,M10.5.0/3` for Central Europe), which `vx clock` reads from the computer's zone file and stores while it sets the Kindle's clocks.
+
+## Console and vx
+
+The console gains the requests the app answers itself; each is a `Request` variant with its line in funcore.
+
+| Request | Does |
+|---|---|
+| `fetch` | starts an edition's fetch |
+| `tap X Y`, `swipe X1 Y1 X2 Y2`, `key next\|previous\|power` | feeds the interface an input, as the panel or a key would |
+
+| Command | Does |
+|---|---|
+| `vx shot FILE.png` | reads the framebuffer and writes it as a PNG |
+| `vx tap`, `vx swipe`, `vx key`, `vx fetch` | send the requests above |
+| `vx wifi add SSID`, `vx wifi list`, `vx wifi forget SSID` | edit `secrets/networks` |
+| `vx key openai` | asks for the API key and stores it |
+| `vx nyt` | reads a copied browser request from standard input and stores its cookie and user agent |
+| `vx clock` | sets the Kindle's clocks and time zone rule to the computer's |
+| `vx fonts` | bakes the strikes from the fetched fonts |
+| `vx export DIR` | copies the library to the computer |
+| `vx flash` | as now, and pushes the files of `fonts/` and `hyphen/` that differ |
+
+`vx shot` with the input requests lets a change to the interface be driven and looked at from the computer.
+
+## Code
+
+funcore's modules stand in layers, each importing only lower ones:
+
+| Layer | Modules |
+|---|---|
+| `base` | `lines` (key and value files), `text` (UTF-8 helpers, slugs), `time` (dates, the TZ rule) |
+| `codec` | `inflate`, `jpeg`, `png`, `base64` |
+| `gfx` | `picture` (the gray picture and its damage), `font` (strikes), `dither`, `scale` |
+| `text` | `hyphen` (Liang), `breaks` (total fit, first fit), `pages` |
+| `format` | `json`, `html`, `rss`, `markdown` |
+| `net` | `http`, `sntp`, `wpa` (configuration and control messages), `dhcp` (the lease `dhcp.sh` reports) |
+| `input` | `evdev`, `touch` (protocol B to taps and swipes), `keys` |
+| `domain` | `sources`, `reader` (the extractors), `library` (article files, the index), `edition` (a fetch's steps), `brief` (the prompt, the schema, the checks), `settings`, `power` |
+| `ui` | `look` and `themes/`, `elements/`, `screens/`, `keyboard`, `view` (composition) |
+| `console`, `session` | as now |
+
+A fetch, a brief's request and the interface are state machines in funcore that return their next step as an enum (`edition::Step`: join, sync the clock, get this URL, write this file, leave); impshell does the step and hands back its outcome.
+
+impshell: `sys`; `display`, `input`, `power` (suspend, alarm, battery, frontlight, governor), `storage`; `wifi`, `net` (sockets, TLS); `console`; `app` (the main loop and its threads); `main`. Threads: the main loop with the interface; one per input device; the console; one worker that runs a fetch or a brief's request, so that the interface never waits on the network.
+
+Tests: every funcore module below `ui` has host tests of its formats, decisions and state machines; each extractor has a fixture page reduced to the source's structure, with no article's text in it. The interface is checked by rendering screens to PNG on the host (`cargo run -p voyagex-funcore --example shot`) and on the device with `vx shot`.
+
+## Build order
+
+Each step ends in something the device shows or does.
+
+1. `gfx`, strikes and `vx fonts`, `vx shot`: text in every face on the panel, seen from the computer.
+2. `touch`, the input requests, `power`: taps and swipes logged, sleep and wake by the power key and by an alarm.
+3. `breaks`, `hyphen`, `pages`, the looks, front page and article over fixture articles in `library/`: the reader, offline, in five themes.
+4. Wi-Fi, TLS, HTTP, SNTP, `vx wifi`, `vx clock`: a feed fetched on the device.
+5. `rss`, `html`, the extractors, `jpeg`, `png`, `edition`: a real edition, at 06:30 and on request.
+6. `json`, `brief`, `vx key`: briefs.
+7. Settings, the quick panel, the keyboard and `Join another`, `vx nyt`, `vx export`.
+
+## To verify first
+
+- **NYT with a session.** Whether an article page answers 200 to rustls with the owner's cookie and user agent. If it stays 403, NYT articles reach the Kindle only through a computer whose browser holds the session; that path is not part of this design.
+- **TLS on the Kindle.** The stack runs on the host; its handshake on the 3.0.35 kernel and its speed on one Cortex-A9 core are not measured.
+- **`wpa_supplicant` and `udhcpc` without Amazon's daemons.** The module loads and `wlan0` comes up; an association is not tried yet.
+- **Waveforms.** Whether the panel's waveform file holds `REAGL`, and after how many partial page turns the trace calls for a full update.
+- **The wake press.** That the waking press's event time is never later than the return of the suspend write.
+- **Strike sizes in memory** and the time to lay out a 10000-word article.

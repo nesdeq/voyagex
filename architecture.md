@@ -31,7 +31,7 @@ Rules for every change:
 | Kernel | | `3.0.35-lab126 #2 PREEMPT` of 2021-04-08: modules without version checks, no kexec, no IPv6, no devtmpfs |
 | Display | `/dev/fb0`, `mxc_epdc_fb` | 1072x1448 visible, stride 1088, one gray byte per pixel (0 is black), rotate 3. A picture shows on `MXCFB_SEND_UPDATE` (`_IOW('F', 0x2E)`, the 72-byte `mxcfb_update_data` with Amazon's two histogram waveforms); `MXCFB_WAIT_FOR_UPDATE_COMPLETE` (`_IOWR('F', 0x2F)`) returns when it is up |
 | Touch | `/dev/input/event1`, `cyttsp4_mt` | multi-touch protocol B: `ABS_MT_SLOT`, `ABS_MT_TRACKING_ID`, `ABS_MT_POSITION_X` and `_Y` in display pixels, `BTN_TOUCH` |
-| Page keys | `/dev/input/event2`, `fsr_keypad` | four pressure sensors, `KEY_PAGEUP` (104) and `KEY_PAGEDOWN` (109). The driver sends keys only after `KEYPAD_IOCTL_EVENT_ENABLE` (`_IOW('B', 0x03, u32)`) on `/dev/keypad`, which impshell does at start |
+| Page keys | `/dev/input/event2`, `fsr_keypad` | four pressure sensors, `KEY_PAGEUP` (104) and `KEY_PAGEDOWN` (109). The driver sends keys, each with a haptic click, only after `KEYPAD_IOCTL_EVENT_ENABLE` (`_IOW('B', 0x03, u32)`) on `/dev/keypad`, which impshell does at start. A squeeze also shows up as a touch within 13 px of the screen's edge |
 | Power key | `/dev/input/event0`, `max77696-onkey` | `KEY_POWER` (116); wakes the Kindle from suspend, and the waking press arrives as an event |
 | Frontlight | `/sys/class/backlight/max77696-bl/brightness` | 0 to 4095, 512 after boot |
 | Battery | `/sys/class/power_supply/max77696-battery/uevent` | capacity in percent, mV, mA, temperature |
@@ -172,10 +172,9 @@ cargo build --release -p voyagex-impshell --target armv7-unknown-linux-musleabih
 
 ## Unverified
 
-- Page keys: the enabling ioctl succeeds on the device, but no sensor has been pressed since.
 - The `poweroff` and `stock` endings: they run Amazon's `poweroff` and `reboot` as the verified `reboot` ending does.
 - A restart forced by holding the power button during a hung session. `reboot -f` from the console, which also skips the shutdown, was followed by a normal boot.
 - Wi-Fi beyond the interface coming up: a scan right after `ifconfig wlan0 up` failed because the chip's firmware was not ready yet.
-- Haptics, the light sensor and the cover sensor.
+- The light sensor and the cover sensor, and haptics other than the page keys' own click.
 - Sessions longer than a few minutes: the growth of `syslog-ng`'s files in the tmpfs, power draw under the `performance` governor.
 - `vx` on Linux.
