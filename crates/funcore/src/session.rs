@@ -4,6 +4,8 @@ pub const HOME: &str = "/mnt/base-us/voyagex";
 pub const BINARY: &str = "voyagex";
 /// The start script's name in `HOME`.
 pub const START: &str = "start.sh";
+/// The name in `HOME` of the script the DHCP client runs.
+pub const DHCP: &str = "dhcp.sh";
 /// The name in `HOME` of the count `device/start.sh` keeps of the boots in a row nobody reached a session in.
 pub const TRIES: &str = "tries";
 /// The log's name in `HOME`.

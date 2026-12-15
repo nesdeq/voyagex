@@ -42,7 +42,7 @@ Rules for every change:
 | CPU frequency | `/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor` | `performance` from Amazon's `system` job; voyagex writes `ondemand` at start |
 | Watchdog | none in userspace | 60 s hardware watchdog that the kernel itself pings every 15 s: it catches a hung kernel, not a hung session |
 | USB | modules `g_file_storage`, `g_serial`, `g_ether` on `arcotg_udc` | one gadget at a time |
-| Wi-Fi | modules `ath6kl_sdio`, `cfg80211` (AR6003, nl80211) | Amazon loads them with `recovery_enable=1 suspend_mode=1 board_data_file=/opt/ar6k/target/AR6003/hw2.1.1/bin/AR6003_wfo_calfile.bin`; `wlan0` appears about 1 s after the load |
+| Wi-Fi | modules `ath6kl_sdio`, `cfg80211` (AR6003, nl80211) | Amazon loads them with `recovery_enable=1 suspend_mode=1 board_data_file=/opt/ar6k/target/AR6003/hw2.1.1/bin/AR6003_wfo_calfile.bin`; `wlan0` appears about 1 s after the load and is ready once `/sys/class/net/wlan0/address` is no longer all zeroes. `wpa_supplicant -D nl80211` and busybox `udhcpc` join a network without any of Amazon's daemons |
 | Haptics, light sensor, cover sensor | `/dev/haptic`, `/dev/als`, `/dev/hall` | present |
 
 Storage, eMMC `mmcblk0`:
@@ -101,6 +101,7 @@ The USB port is a CDC ACM serial port (`g_serial`, `/dev/ttyGS0` on the Kindle, 
 | `sh COMMAND` | each line the command prints as `\|LINE`, then `ok` for status 0, `failed STATUS` otherwise |
 | `restart`, `reboot`, `poweroff`, `stock` | `ok`, then the session ends with that ending |
 | `tap X Y`, `swipe X1 Y1 X2 Y2`, `key next\|previous\|power` | `ok`, and the interface takes the input as from the panel or a key |
+| `fetch` | `ok`, and a fetch starts on a thread of its own, unless one runs |
 | anything else | `unknown command` |
 
 A thread of the binary answers the port and runs shell commands itself, so a busy main loop does not stop the console. It opens the port anew when the host leaves; the console comes back after a replug and after a suspend. After a request to end the session it answers nothing more, so that no answer of an ending session is taken for the next one's. A request sent while no session runs is lost, so `vx` probes with `sh echo TOKEN` until a session answers.
@@ -111,9 +112,9 @@ The console is a root shell for whoever holds the cable.
 
 ```
 crates/funcore    decisions and formats; tested on the host
-crates/impshell   the voyagex binary: sys (ioctl), display, input, power, storage, console, app (the main loop), main
-crates/flasher    vx: port (serial console), push (file transfer), fonts (the strikes' baker), main (commands)
-device/           voyagex.conf (the upstart job), start.sh, install.sh, uninstall.sh
+crates/impshell   the voyagex binary: sys (ioctl, programs), display, input, power, storage, wifi, net (sockets, TLS), worker (a fetch's thread), console, app (the main loop), main
+crates/flasher    vx: port (serial console), push (file transfer), fonts (the strikes' baker), setup (networks, the clock), main (commands)
+device/           voyagex.conf (the upstart job), start.sh, dhcp.sh (run by the DHCP client), install.sh, uninstall.sh
 tools/rustc-remap the compiler wrapper that keeps this computer's paths out of what is built
 scripts/gates.sh  the gates
 scripts/fetchfonts.sh  downloads the fonts and their licenses into fonts/src
@@ -123,7 +124,7 @@ hyphen/           the fetched hyphenation patterns; not in the repository
 fixtures/library  articles of filler text in the library's form, for the host renderer and for trying the reader
 ```
 
-On the Kindle's userstore, in `voyagex/`: `voyagex` (the binary), `start.sh`, `voyagex.conf` (the job as installed), `boot` (the flag), `tries` (the count), `log` and `log.1` (this boot's sessions and the boot's before), `fonts/` (the strikes), `hyphen/` (the patterns), `library/` (the articles), `state/settings` and `state/index`. On its root filesystem: `/etc/upstart/voyagex.conf`, nothing else.
+On the Kindle's userstore, in `voyagex/`: `voyagex` (the binary), `start.sh`, `dhcp.sh`, `voyagex.conf` (the job as installed), `boot` (the flag), `tries` (the count), `log` and `log.1` (this boot's sessions and the boot's before), `fonts/` (the strikes), `hyphen/` (the patterns), `library/` (the articles), `state/settings` and `state/index`, `secrets/networks` (the Wi-Fi networks' names and passphrases, in the clear). On its root filesystem: `/etc/upstart/voyagex.conf`, nothing else.
 
 ## Build
 
@@ -133,7 +134,7 @@ Any macOS or Linux with rustup builds everything; `rust-toolchain.toml` pins Rus
 cargo build --release -p voyagex-impshell --target armv7-unknown-linux-musleabihf
 ```
 
-The result is one static ELF of about 655 KB at `target/armv7-unknown-linux-musleabihf/release/voyagex`.
+The result is one static ELF of about 2.0 MB, three quarters of it TLS, at `target/armv7-unknown-linux-musleabihf/release/voyagex`.
 
 The strikes are built once and after a change to a look's faces or sizes: `scripts/fetchfonts.sh`, then `cargo vx fonts`. The patterns are fetched once: `scripts/fetchhyphen.sh`.
 
@@ -151,6 +152,9 @@ The strikes are built once and after a change to a look's faces or sizes: `scrip
 | `vx sh COMMAND...` | runs a command line in the Kindle's shell and exits with its status |
 | `vx push FILE PATH` | writes a file to a path on the Kindle |
 | `vx tap X Y`, `vx swipe X1 Y1 X2 Y2`, `vx key next\|previous\|power` | feeds the interface an input; `key power` puts the Kindle to sleep, and the console is gone until it wakes |
+| `vx fetch` | starts a fetch; `vx log` shows how it goes |
+| `vx wifi add SSID`, `vx wifi list`, `vx wifi forget SSID` | edits the networks the Kindle may join; `add` asks for the passphrase without showing it, or reads it from a pipe |
+| `vx clock` | sets the Kindle's clocks to the computer's, keeps the computer's zone rule in `state/settings`, restarts the session |
 | `vx log` | prints the log of this boot's sessions |
 | `vx wait` | waits until a console is plugged in and answers |
 | `vx restart`, `reboot`, `poweroff`, `stock` | ends the session that way; a reboot answers on the console again after about 25 s |
@@ -188,7 +192,6 @@ cargo build --release -p voyagex-impshell --target armv7-unknown-linux-musleabih
 
 - The `poweroff` and `stock` endings: they run Amazon's `poweroff` and `reboot` as the verified `reboot` ending does.
 - A restart forced by holding the power button during a hung session. `reboot -f` from the console, which also skips the shutdown, was followed by a normal boot.
-- Wi-Fi beyond the interface coming up: a scan right after `ifconfig wlan0 up` failed because the chip's firmware was not ready yet.
 - Why a suspend is refused on a computer's USB port: the kernel returns `EBUSY` where a wake-capable interrupt is pending as it enters the suspend, and which one is pending was not found. A charger without a computer behind it was not tried.
 - How a page turn looks on the panel: the `REAGL` updates are taken by the driver, and nobody has yet judged by eye the traces they leave or whether a full refresh every 6 turns is the right count.
 - The light sensor and the cover sensor, and haptics other than the page keys' own click.

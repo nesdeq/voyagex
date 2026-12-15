@@ -2,6 +2,7 @@ use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 const WRITE: u32 = 1;
 const READ: u32 = 2;
@@ -31,4 +32,19 @@ pub fn ioctl<T>(file: &File, request: u32, argument: &mut T) -> io::Result<()> {
 /// Names the path an effect failed on.
 pub fn at(path: &Path) -> impl FnOnce(io::Error) -> io::Error {
     move |error| io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+}
+
+/// Logs the error of an effect the session goes on without.
+pub fn report<T>(outcome: io::Result<T>) -> Option<T> {
+    outcome.inspect_err(|error| eprintln!("{error}")).ok()
+}
+
+/// Runs a program to its end and returns what it printed; a status other than 0 is an error that names the program.
+pub fn run(program: &str, arguments: &[&str]) -> io::Result<String> {
+    let output = Command::new(program).args(arguments).stdin(Stdio::null()).stderr(Stdio::inherit()).output();
+    let output = output.map_err(|error| io::Error::new(error.kind(), format!("{program}: {error}")))?;
+    match output.status.success() {
+        true => Ok(String::from_utf8_lossy(&output.stdout).into_owned()),
+        false => Err(io::Error::other(format!("{program} {}: {}", arguments.join(" "), output.status))),
+    }
 }

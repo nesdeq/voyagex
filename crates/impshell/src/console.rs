@@ -56,7 +56,9 @@ fn serve(port: File, messages: &Sender<Message>) -> bool {
         let mut replies = BufWriter::new(&port);
         let request = Request::parse(&line);
         let written = match request {
-            Some(Request::End(_) | Request::Input(_)) => writeln!(replies, "{}", Reply::Verdict(Verdict::Taken)),
+            Some(Request::End(_) | Request::Input(_) | Request::Fetch) => {
+                writeln!(replies, "{}", Reply::Verdict(Verdict::Taken))
+            }
             Some(Request::Shell(command)) => run(command, &mut replies),
             None => writeln!(replies, "{}", Reply::Verdict(Verdict::Refused)),
         };
@@ -64,6 +66,7 @@ fn serve(port: File, messages: &Sender<Message>) -> bool {
         let message = match request {
             Some(Request::End(ending)) => Message::End(ending),
             Some(Request::Input(input)) => Message::Input(input),
+            Some(Request::Fetch) => Message::Fetch,
             Some(Request::Shell(_)) | None => Message::Request,
         };
         // A session that is ending answers nothing more: its answer would be taken for the next session's.

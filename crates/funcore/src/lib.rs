@@ -10,6 +10,7 @@ pub mod domain;
 pub mod format;
 pub mod gfx;
 pub mod input;
+pub mod net;
 pub mod session;
 pub mod text;
 pub mod ui;

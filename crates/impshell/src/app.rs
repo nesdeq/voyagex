@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fs, io};
 
@@ -16,7 +16,8 @@ use voyagex_funcore::ui::themes;
 use voyagex_funcore::ui::view::{Happening, Now, Setup, Stamp, Step, View};
 
 use crate::display::Display;
-use crate::{Message, console, input, power, storage, sys};
+use crate::sys::report;
+use crate::{Message, console, input, power, storage, sys, worker};
 
 const KERNEL_RELEASE: &str = "/proc/sys/kernel/osrelease";
 
@@ -27,6 +28,8 @@ struct App {
     fonts: Fonts,
     display: Display,
     started: Instant,
+    /// The way a worker tells the main loop of its end.
+    messages: Sender<Message>,
 }
 
 impl App {
@@ -83,17 +86,16 @@ impl App {
                     report(storage::write(&path, &text));
                     Vec::new()
                 }
+                Step::Fetch => match report(worker::start(self.messages.clone())) {
+                    Some(()) => Vec::new(),
+                    None => self.tell(Happening::Fetched),
+                },
                 Step::End(ending) => return Ok(Some(ending)),
             };
             steps.extend(next);
         }
         Ok(None)
     }
-}
-
-/// Logs the error of an effect the session goes on without.
-fn report<T>(outcome: io::Result<T>) -> Option<T> {
-    outcome.inspect_err(|error| eprintln!("{error}")).ok()
 }
 
 /// Reads the strikes a theme sets something in.
@@ -131,26 +133,26 @@ pub fn run() -> io::Result<Ending> {
         exceptions: &hyphen(session::EXCEPTIONS),
     };
     let view = View::new(&setup, geometry.width as i32);
+    match input::enable_page_keys() {
+        Ok(()) => println!("page keys enabled"),
+        Err(error) => eprintln!("{error}"),
+    }
+    let devices = input::start(&sender)?;
+    for (node, name) in &devices {
+        println!("input {} {name}", node.display());
+    }
+    let kinds: Vec<Option<Device>> = devices.iter().map(|(_, name)| Device::of_name(name)).collect();
     let mut app = App {
         fonts: load_fonts(view.settings().theme),
         view,
         picture: Picture::new(geometry.width as usize, geometry.height as usize, WHITE),
         display,
         started: Instant::now(),
+        messages: sender,
     };
     if let Some(ending) = app.feed(Happening::Started)? {
         return Ok(ending);
     }
-    match input::enable_page_keys() {
-        Ok(()) => println!("page keys enabled"),
-        Err(error) => eprintln!("{error}"),
-    }
-    let devices = input::start(&sender)?;
-    drop(sender);
-    for (node, name) in &devices {
-        println!("input {} {name}", node.display());
-    }
-    let kinds: Vec<Option<Device>> = devices.iter().map(|(_, name)| Device::of_name(name)).collect();
     let tries = Path::new(session::HOME).join(session::TRIES);
     let mut proof = Proof::default();
     loop {
@@ -158,10 +160,11 @@ pub fn run() -> io::Result<Ending> {
             Ok(message) => Some(message),
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "every input ended"));
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "every sender ended"));
             }
         };
-        if message.is_some() && proof.give() {
+        let is_from_outside = !matches!(message, None | Some(Message::Fetched));
+        if is_from_outside && proof.give() {
             match fs::remove_file(&tries) {
                 Ok(()) => println!("session reached"),
                 // An earlier session of this boot has cleared the count.
@@ -177,6 +180,8 @@ pub fn run() -> io::Result<Ending> {
             },
             Some(Message::Input(input)) => Happening::Request(input),
             Some(Message::Request) => continue,
+            Some(Message::Fetch) => Happening::FetchAsked,
+            Some(Message::Fetched) => Happening::Fetched,
             Some(Message::End(ending)) => {
                 app.feed(Happening::Leaving)?;
                 return Ok(ending);

@@ -66,6 +66,10 @@ pub enum Happening<'a> {
     Refused,
     /// The session is about to end at the console's word.
     Leaving,
+    /// A fetch was asked for.
+    FetchAsked,
+    /// The fetch the interface started is over.
+    Fetched,
     /// The battery's and the charger's files, as asked for.
     Supply { battery: &'a str, cable: &'a str },
     /// The library's files, as asked for, each by its path from the home.
@@ -95,6 +99,8 @@ pub enum Step {
     Read(String),
     /// Write the text to the file at this path from the home.
     Write(String, String),
+    /// Start a fetch beside the interface; `Fetched` tells its end.
+    Fetch,
     End(Ending),
 }
 
@@ -135,6 +141,7 @@ pub struct View {
     front: Option<Front>,
     current: Option<usize>,
     awaiting: Awaiting,
+    is_fetching: bool,
     /// The partial page turns since the last full refresh.
     turns: u32,
     width: i32,
@@ -166,6 +173,7 @@ impl View {
             front: None,
             current: None,
             awaiting: Awaiting::Nothing,
+            is_fetching: false,
             turns: 0,
             width,
             tracker: Tracker::new(width),
@@ -252,6 +260,11 @@ impl View {
             Happening::Tick => match (self.dozing_from, self.alarm) {
                 (Some(_), Some(alarm)) if now.wall.seconds >= alarm => self.wake(now, picture, fonts),
                 (Some(_), _) => vec![Step::Suspend],
+                // A fetch keeps the Kindle awake.
+                (None, _) if self.is_fetching => {
+                    self.idle_from = now.up;
+                    Vec::new()
+                }
                 (None, _) => {
                     self.is_sleep_due = true;
                     vec![Step::ReadSupply]
@@ -266,6 +279,15 @@ impl View {
                 vec![Step::Log("suspend refused".into())]
             }
             Happening::Leaving => self.kept(),
+            Happening::FetchAsked if self.is_fetching => vec![Step::Log("a fetch runs already".into())],
+            Happening::FetchAsked => {
+                self.is_fetching = true;
+                vec![Step::Fetch]
+            }
+            Happening::Fetched => {
+                (self.is_fetching, self.idle_from) = (false, now.up);
+                Vec::new()
+            }
             Happening::Supply { battery, cable } => {
                 let is_sleep_due = core::mem::take(&mut self.is_sleep_due);
                 match Supply::parse(battery, cable) {
@@ -724,6 +746,22 @@ mod tests {
         assert_eq!(steps.last(), Some(&Step::Suspend), "off the cable it sleeps");
         let steps = bench.feed(Happening::Supply { battery: BATTERY, cable: "0" }, EVENING, 2 * idle);
         assert_eq!(steps, [], "a later look at the battery sleeps nothing");
+    }
+
+    #[test]
+    fn fetch_runs_once_and_keeps_awake() {
+        let idle = power::IDLE_SECONDS * MILLISECONDS;
+        let mut bench = Bench::new();
+        assert_eq!(bench.feed(Happening::FetchAsked, EVENING, 0), [Step::Fetch], "a fetch is started");
+        let again = bench.feed(Happening::FetchAsked, EVENING, 1);
+        assert_eq!(again, [Step::Log("a fetch runs already".into())], "a second is not, while the first runs");
+        assert_eq!(bench.feed(Happening::Tick, EVENING, idle), [], "the idle time does not sleep a fetch");
+        assert_eq!(bench.feed(Happening::Fetched, EVENING, idle + 5), [], "the fetch ends");
+        assert_eq!(
+            bench.feed(Happening::Tick, EVENING, 2 * idle + 5),
+            [Step::ReadSupply],
+            "and the idle time counts again"
+        );
     }
 
     #[test]

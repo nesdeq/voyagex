@@ -1,6 +1,7 @@
 mod fonts;
 mod port;
 mod push;
+mod setup;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -23,6 +24,11 @@ usage: vx COMMAND
   tap X Y           tap the screen at a pixel
   swipe X1 Y1 X2 Y2 swipe from one pixel to another
   key NAME          press a key: next, previous or power
+  fetch             start an edition's fetch
+  wifi add SSID     add a network the Kindle may join; the passphrase is asked for
+  wifi list         list the networks the Kindle knows
+  wifi forget SSID  forget a network
+  clock             set the Kindle's clocks and zone to this computer's
   log               print the log of this boot's sessions
   wait              wait until a console is plugged in and answers, as after a reboot
   restart           run the binary on the Kindle anew
@@ -59,7 +65,9 @@ fn run(arguments: &[String]) -> io::Result<ExitCode> {
             let binary = build(&root)?;
             let mut port = Port::open()?;
             push::push(&mut port, &binary, &home(session::BINARY))?;
-            push::push(&mut port, &root.join(DEVICE_FILES).join(session::START), &home(session::START))?;
+            for script in [session::START, session::DHCP] {
+                push::push(&mut port, &root.join(DEVICE_FILES).join(script), &home(script))?;
+            }
             for (local, remote) in [(fonts::STRIKES, session::FONTS), (session::HYPHEN, session::HYPHEN)] {
                 let local = root.join(local);
                 if local.is_dir() {
@@ -93,11 +101,20 @@ fn run(arguments: &[String]) -> io::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         [command, drive] if command == "install" => install(Path::new(drive)).map(|()| ExitCode::SUCCESS),
+        [command, words @ ..] if command == "wifi" => match setup::wifi(&mut Port::open()?, words)? {
+            true => Ok(ExitCode::SUCCESS),
+            false => usage(),
+        },
+        [command] if command == "clock" => {
+            let mut port = Port::open()?;
+            setup::clock(&mut port)?;
+            end(&mut port, Ending::Restart)
+        }
         words => {
             let line = words.join(" ");
             match Request::parse(&line) {
                 Some(Request::End(ending)) => end(&mut Port::open()?, ending),
-                Some(request @ Request::Input(_)) => {
+                Some(request @ (Request::Input(_) | Request::Fetch)) => {
                     let answer = Port::open()?.ask(&request)?;
                     Ok(if answer.verdict == Verdict::Taken { ExitCode::SUCCESS } else { ExitCode::FAILURE })
                 }
@@ -163,6 +180,7 @@ fn install(drive: &Path) -> io::Result<()> {
     let copies = [
         (binary, home.join(session::BINARY)),
         (device.join(session::START), home.join(session::START)),
+        (device.join(session::DHCP), home.join(session::DHCP)),
         (device.join(JOB), home.join(JOB)),
         (device.join(INSTALLER), drive.join(RUNME)),
     ];

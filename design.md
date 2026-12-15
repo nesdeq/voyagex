@@ -196,14 +196,14 @@ A page turn is a partial update, which leaves a trace of the page before; the si
 
 ## Wi-Fi
 
-voyagex drives Amazon's own tools, which are on the root filesystem: the driver module with the arguments Amazon's job gives it, `wpa_supplicant` with a configuration written from `secrets/networks`, and `udhcpc` with `device/dhcp.sh`, which sets the address, the route and `/var/run/resolv.conf` (where `/etc/resolv.conf` points). impshell talks to `wpa_supplicant` over its control socket: it attaches, asks for scans, and waits for the event that says the link stands. funcore owns the configuration's text and the control messages.
+voyagex drives Amazon's own tools, which are on the root filesystem: the driver module with the arguments Amazon's job gives it, `wpa_supplicant` (driver `nl80211`, as Amazon's job starts it) with a configuration written from `secrets/networks`, and `udhcpc` with `device/dhcp.sh`, which sets the address, the route and `/var/run/resolv.conf` (where `/etc/resolv.conf` points). The driver is ready once `wlan0` shows a hardware address of its own, the test of Amazon's scripts; voyagex waits 20 s for that, as they do. impshell talks to `wpa_supplicant` over its control socket: it attaches, asks for scans, and waits up to 30 s for the event that says the link stands. funcore owns the configuration's text and the control messages. *Checked:* the Kindle joins a WPA2 network and takes a lease this way.
 
 Wi-Fi is up only during a fetch and a brief's request. Networks are added from the computer with `vx wifi add SSID` (the passphrase is asked for there) or on the Kindle through `Join another`: a scan, a choice, the keyboard.
 
 ## Network
 
-- **TLS:** rustls with the pure-Rust `rustls-rustcrypto` provider and the `webpki-roots` trust anchors, so that the build still needs no C toolchain. *Checked:* this stack builds for `armv7-unknown-linux-musleabihf` and fetched a feed over HTTPS when run on the host.
-- **HTTP:** funcore builds requests and reads responses (status, headers, chunked bodies, redirects, cookies); impshell owns the socket and the TLS session. HTTP/1.1, one connection per request.
+- **TLS:** rustls with the pure-Rust `rustls-rustcrypto` provider and the `webpki-roots` trust anchors, so that the build still needs no C toolchain. *Checked:* on the Kindle a whole fetch of the eight feeds (Wi-Fi up, the clock, ten requests over TLS, Wi-Fi down) takes about 9 s.
+- **HTTP:** funcore builds requests and reads responses (status, headers, chunked bodies, redirects, cookies); impshell owns the socket and the TLS session. HTTP/1.1, one connection per request. An address is followed through at most 5 redirects, and a server that neither takes nor sends anything for 30 s is given up.
 - **Names:** the C library's resolver, by the address DHCP wrote.
 - **Bodies:** funcore's own inflate for gzip bodies and PNG, its own JPEG decoder (baseline and progressive), its own readers of RSS, HTML and JSON.
 - **Pictures:** a lead image is decoded, scaled to the column by the mean of the samples each pixel covers, and dithered to the panel's 16 grays; the scaled picture is cached beside the file it came from.
@@ -276,6 +276,4 @@ Each step ends in something the device shows or does.
 ## To verify first
 
 - **NYT with a session.** Whether an article page answers 200 to rustls with the owner's cookie and user agent. If it stays 403, NYT articles reach the Kindle only through a computer whose browser holds the session; that path is not part of this design.
-- **TLS on the Kindle.** The stack runs on the host; its handshake on the 3.0.35 kernel and its speed on one Cortex-A9 core are not measured.
-- **`wpa_supplicant` and `udhcpc` without Amazon's daemons.** The module loads and `wlan0` comes up; an association is not tried yet.
 - **Waveforms.** How the `REAGL` page turns look on the panel, and whether a full update every six of them is the right count.

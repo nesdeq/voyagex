@@ -4,6 +4,7 @@ use crate::input::Input;
 use crate::session::Ending;
 
 const SHELL: &str = "sh ";
+const FETCH: &str = "fetch";
 const OUTPUT: char = '|';
 const TAKEN: &str = "ok";
 const FAILED: &str = "failed";
@@ -18,6 +19,8 @@ pub enum Request<'a> {
     Shell(&'a str),
     /// Feed the interface an input, as the panel or a key would.
     Input(Input),
+    /// Start an edition's fetch.
+    Fetch,
 }
 
 impl<'a> Request<'a> {
@@ -25,7 +28,8 @@ impl<'a> Request<'a> {
         let line = line.trim();
         let ending = Ending::ALL.into_iter().find(|ending| verb(*ending) == line);
         let shell = || line.strip_prefix(SHELL).map(Self::Shell);
-        ending.map(Self::End).or_else(shell).or_else(|| Input::parse(line).map(Self::Input))
+        let fetch = || (line == FETCH).then_some(Self::Fetch);
+        ending.map(Self::End).or_else(shell).or_else(fetch).or_else(|| Input::parse(line).map(Self::Input))
     }
 }
 
@@ -35,6 +39,7 @@ impl fmt::Display for Request<'_> {
             Self::End(ending) => f.write_str(verb(*ending)),
             Self::Shell(command) => write!(f, "{SHELL}{command}"),
             Self::Input(input) => input.fmt(f),
+            Self::Fetch => f.write_str(FETCH),
         }
     }
 }
@@ -118,6 +123,7 @@ mod tests {
             (Request::End(Ending::Stock), "stock"),
             (Request::Shell("cat /proc/version"), "sh cat /proc/version"),
             (Request::Input(Input::Key(Key::Power)), "key power"),
+            (Request::Fetch, "fetch"),
         ];
         for (request, line) in requests {
             assert_eq!(request.to_string(), line, "the line start.sh's rescue reads too");

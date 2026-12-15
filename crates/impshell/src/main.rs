@@ -2,9 +2,12 @@ mod app;
 mod console;
 mod display;
 mod input;
+mod net;
 mod power;
 mod storage;
 mod sys;
+mod wifi;
+mod worker;
 
 use std::process::ExitCode;
 
@@ -20,6 +23,10 @@ enum Message {
     Input(Input),
     /// The console answered a request of its own.
     Request,
+    /// The console was asked for a fetch.
+    Fetch,
+    /// The worker's fetch is over.
+    Fetched,
     /// The console was asked to end the session.
     End(Ending),
 }
