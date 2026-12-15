@@ -111,16 +111,19 @@ The console is a root shell for whoever holds the cable.
 
 ```
 crates/funcore    decisions and formats; tested on the host
-crates/impshell   the voyagex binary: sys (ioctl), display, input, power, console, app (the main loop), main
+crates/impshell   the voyagex binary: sys (ioctl), display, input, power, storage, console, app (the main loop), main
 crates/flasher    vx: port (serial console), push (file transfer), fonts (the strikes' baker), main (commands)
 device/           voyagex.conf (the upstart job), start.sh, install.sh, uninstall.sh
 tools/rustc-remap the compiler wrapper that keeps this computer's paths out of what is built
 scripts/gates.sh  the gates
 scripts/fetchfonts.sh  downloads the fonts and their licenses into fonts/src
+scripts/fetchhyphen.sh downloads the hyphenation patterns and their license into hyphen/
 fonts/            the fetched fonts (src) and the strikes baked from them (strikes); not in the repository
+hyphen/           the fetched hyphenation patterns; not in the repository
+fixtures/library  articles of filler text in the library's form, for the host renderer and for trying the reader
 ```
 
-On the Kindle's userstore, in `voyagex/`: `voyagex` (the binary), `start.sh`, `voyagex.conf` (the job as installed), `boot` (the flag), `tries` (the count), `log` and `log.1` (this boot's sessions and the boot's before), `fonts/` (the strikes), `state/settings` (key and value lines). On its root filesystem: `/etc/upstart/voyagex.conf`, nothing else.
+On the Kindle's userstore, in `voyagex/`: `voyagex` (the binary), `start.sh`, `voyagex.conf` (the job as installed), `boot` (the flag), `tries` (the count), `log` and `log.1` (this boot's sessions and the boot's before), `fonts/` (the strikes), `hyphen/` (the patterns), `library/` (the articles), `state/settings` and `state/index`. On its root filesystem: `/etc/upstart/voyagex.conf`, nothing else.
 
 ## Build
 
@@ -130,9 +133,11 @@ Any macOS or Linux with rustup builds everything; `rust-toolchain.toml` pins Rus
 cargo build --release -p voyagex-impshell --target armv7-unknown-linux-musleabihf
 ```
 
-The result is one static ELF of about 485 KB at `target/armv7-unknown-linux-musleabihf/release/voyagex`.
+The result is one static ELF of about 655 KB at `target/armv7-unknown-linux-musleabihf/release/voyagex`.
 
-The strikes are built once and after a change to a face: `scripts/fetchfonts.sh`, then `cargo vx fonts`.
+The strikes are built once and after a change to a look's faces or sizes: `scripts/fetchfonts.sh`, then `cargo vx fonts`. The patterns are fetched once: `scripts/fetchhyphen.sh`.
+
+`cargo run --release -p voyagex-funcore --example shot -- DIRECTORY` walks the interface through the fixture library in every theme on the computer and writes each screen as a PNG.
 
 ## Flash and control
 
@@ -140,8 +145,8 @@ The strikes are built once and after a change to a face: `scripts/fetchfonts.sh`
 
 | Command | Does |
 |---|---|
-| `vx flash` | builds, pushes the binary and `start.sh` over the console, makes the Kindle's `fonts/` hold the baked strikes and no others, restarts the session; about 2 s with the build and the strikes up to date |
-| `vx fonts` | bakes every face at its sizes from `fonts/src` into `fonts/strikes`; about 15 s |
+| `vx flash` | builds, pushes the binary and `start.sh` over the console, makes the Kindle's `fonts/` and `hyphen/` hold the baked strikes and the fetched patterns and no others, restarts the session; about 2 s with all of it up to date |
+| `vx fonts` | bakes every face at the sizes the looks set it at from `fonts/src` into `fonts/strikes`; about 15 s |
 | `vx shot FILE.png` | reads the framebuffer and writes what the screen shows as a PNG; about 2 s |
 | `vx sh COMMAND...` | runs a command line in the Kindle's shell and exits with its status |
 | `vx push FILE PATH` | writes a file to a path on the Kindle |
@@ -185,6 +190,7 @@ cargo build --release -p voyagex-impshell --target armv7-unknown-linux-musleabih
 - A restart forced by holding the power button during a hung session. `reboot -f` from the console, which also skips the shutdown, was followed by a normal boot.
 - Wi-Fi beyond the interface coming up: a scan right after `ifconfig wlan0 up` failed because the chip's firmware was not ready yet.
 - Why a suspend is refused on a computer's USB port: the kernel returns `EBUSY` where a wake-capable interrupt is pending as it enters the suspend, and which one is pending was not found. A charger without a computer behind it was not tried.
+- How a page turn looks on the panel: the `REAGL` updates are taken by the driver, and nobody has yet judged by eye the traces they leave or whether a full refresh every 6 turns is the right count.
 - The light sensor and the cover sensor, and haptics other than the page keys' own click.
 - Sessions longer than a few minutes: the growth of `syslog-ng`'s files in the tmpfs, power draw under the `performance` governor.
 - `vx` on Linux.

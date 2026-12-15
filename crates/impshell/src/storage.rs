@@ -1,0 +1,55 @@
+use std::path::{Path, PathBuf};
+use std::{fs, io};
+
+use voyagex_funcore::session;
+
+use crate::sys;
+
+/// The suffix of a file that is being written beside its place.
+const STAGED: &str = ".new";
+
+fn home(path: &str) -> PathBuf {
+    Path::new(session::HOME).join(path)
+}
+
+/// The text of a file in the home; a file that is not there is empty.
+pub fn read(path: &str) -> io::Result<String> {
+    let path = home(path);
+    match fs::read_to_string(&path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        read => read.map_err(sys::at(&path)),
+    }
+}
+
+/// Writes a file in the home beside its place and moves it into it.
+pub fn write(path: &str, text: &str) -> io::Result<()> {
+    let (path, staged) = (home(path), home(&[path, STAGED].concat()));
+    if let Some(directory) = path.parent() {
+        fs::create_dir_all(directory).map_err(sys::at(directory))?;
+    }
+    fs::write(&staged, text).map_err(sys::at(&staged))?;
+    fs::rename(&staged, &path).map_err(sys::at(&path))
+}
+
+/// The files under a directory of the home, each by its path from the home; a directory that is not there holds none.
+pub fn list(directory: &str) -> io::Result<Vec<String>> {
+    let mut files = Vec::new();
+    let mut directories = vec![home(directory)];
+    while let Some(directory) = directories.pop() {
+        let entries = match fs::read_dir(&directory) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            entries => entries.map_err(sys::at(&directory))?,
+        };
+        for entry in entries {
+            let path = entry.map_err(sys::at(&directory))?.path();
+            match path.is_dir() {
+                true => directories.push(path),
+                false => {
+                    files.extend(path.strip_prefix(session::HOME).ok().map(|path| path.to_string_lossy().into_owned()))
+                }
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}

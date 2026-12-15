@@ -16,11 +16,6 @@ pub const fn pixels(points: u32) -> u16 {
 
 /// The sizes text can be set at, in points.
 pub const TEXT_POINTS: [u32; 5] = [9, 10, 11, 12, 14];
-/// The size text is set at until another is chosen.
-pub const DEFAULT_POINTS: u32 = 10;
-
-/// The panel pixels a square of a face drawn on squares can take: a pixel of a 72 px per inch screen is 4.17 of them.
-pub const SQUARE_PIXELS: RangeInclusive<u32> = 2..=5;
 
 /// A typeface in one style.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,14 +83,6 @@ impl Face {
             _ => None,
         }
     }
-
-    /// The em sizes, in pixels, the face is rasterized at: the text sizes, or for a face drawn on squares those at which a square is a whole number of pixels.
-    pub fn sizes(self) -> Vec<u16> {
-        match self.squares_per_em() {
-            Some((squares, parts)) => SQUARE_PIXELS.map(|side| ((side * squares + parts / 2) / parts) as u16).collect(),
-            None => TEXT_POINTS.into_iter().map(pixels).collect(),
-        }
-    }
 }
 
 const EXTENSION: &str = ".vxf";
@@ -150,13 +137,7 @@ mod tests {
 
     #[test]
     fn points_to_pixels() {
-        assert_eq!(Face::Literata.sizes(), [38, 42, 46, 50, 58], "300 pixels an inch over 72 points an inch, rounded");
-    }
-
-    #[test]
-    fn square_faces_take_whole_pixels() {
-        assert_eq!(Face::ArkPixel12.sizes(), [24, 36, 48, 60], "an em of 12 squares of 2 to 5 pixels");
-        assert_eq!(Face::Jersey10.sizes(), [37, 56, 75, 93], "an em of 18 2/3 squares, to the nearest pixel");
+        assert_eq!(TEXT_POINTS.map(pixels), [38, 42, 46, 50, 58], "300 pixels an inch over 72 points an inch, rounded");
     }
 
     #[test]

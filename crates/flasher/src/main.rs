@@ -60,10 +60,12 @@ fn run(arguments: &[String]) -> io::Result<ExitCode> {
             let mut port = Port::open()?;
             push::push(&mut port, &binary, &home(session::BINARY))?;
             push::push(&mut port, &root.join(DEVICE_FILES).join(session::START), &home(session::START))?;
-            let strikes = root.join(fonts::STRIKES);
-            if strikes.is_dir() {
-                let (pushed, removed) = push::sync(&mut port, &strikes, &home(session::FONTS))?;
-                println!("strikes: {pushed} pushed, {removed} removed");
+            for (local, remote) in [(fonts::STRIKES, session::FONTS), (session::HYPHEN, session::HYPHEN)] {
+                let local = root.join(local);
+                if local.is_dir() {
+                    let (pushed, removed) = push::sync(&mut port, &local, &home(remote))?;
+                    println!("{remote}: {pushed} pushed, {removed} removed");
+                }
             }
             end(&mut port, Ending::Restart)
         }

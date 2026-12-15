@@ -71,7 +71,7 @@ image: 2026-12-14-slug.jpg
 Paragraphs as Markdown: `##` headings, `>` quotes, `*emphasis*`, `**strong**`, lists. Links keep their text and lose their address.
 ```
 
-`state/index` is a cache of the files: it is rebuilt from the library when it is missing or older than a file. The position in an article is a paragraph and a character in it, so that it holds across themes and text sizes. An article is read once its last page has shown.
+`state/index` is a cache of the files: at each start it takes in the article files it does not know and drops the entries whose files are gone. The position in an article is a paragraph and a character in it, so that it holds across themes and text sizes; the index keeps it when the article is left, when the Kindle sleeps and when the session ends. An article is read once its last page has shown.
 
 Nothing is ever deleted. The secrets are plain files; whoever holds the cable reads them through the console.
 
@@ -177,9 +177,9 @@ The faces are open-licensed fonts fetched by `scripts/fetchfonts.sh` from their 
 ## Typography
 
 - **Faces.** `vx fonts` rasterizes each face at each size a look uses into a strike: per glyph its advance, its offset and a 4-bit coverage bitmap (the panel shows 16 grays), plus the kerning pairs. The strikes are files in `fonts/`; funcore reads the format and never an outline. The rasterizer is a dependency of the host tool alone.
-- **Sizes.** Text sets at 9, 10, 11, 12 or 14 pt, 10 by default; at 300 px per inch a point is 300/72 px. A face drawn on squares is baked only where a square is 2, 3, 4 or 5 whole pixels (a pixel of a 72 px per inch screen is 4.17 of the panel's).
-- **Lines.** Justified themes break paragraphs by total fit (Knuth and Plass) with Liang's hyphenation from the TeX patterns for American English in `hyphen/`; ragged themes break first-fit without hyphens.
-- **Pages.** An article is laid out for the look and size when it opens, into pages of whole lines: no heading as a page's last line, no single line of a paragraph alone at a page's top or foot where the paragraph has more than three.
+- **Sizes.** Text sets at 9, 10, 11, 12 or 14 pt, 10 by default; at 300 px per inch a point is 300/72 px. A face drawn on squares is set only where a square is a whole number of pixels (a pixel of a 72 px per inch screen is 4.17 of the panel's): Classic Mac's five sizes are Ark Pixel 12 at 3, Ark Pixel 10 at 4, 12 at 4, 10 at 5 and 12 at 5 pixels a square, with strong text set twice a square apart and emphasis underlined, as that desktop did. Headlines, list titles, labels and mastheads have one size each in a look and do not follow the text size.
+- **Lines.** Justified themes break paragraphs by total fit (Knuth and Plass, with plain TeX's penalties and tolerance) with Liang's hyphenation from the TeX patterns for American English in `hyphen/`, fetched by `scripts/fetchhyphen.sh`; ragged themes break first-fit without hyphens. Newspaper's drop capital stands two lines high.
+- **Pages.** An article is laid out for the look and size when it opens, into pages of whole lines: no heading as a page's last line, no single line of a paragraph alone at a page's top or foot where the paragraph has more than three. *Measured:* opening an article of 10000 words takes 0.45 s of processor time on the Kindle.
 - **Characters.** Latin with the typographic punctuation, dashes, quotes and accents the six sources print. A character no strike holds shows as a box.
 
 ## The panel
@@ -188,11 +188,11 @@ funcore paints into a picture of 1072x1448 gray bytes and returns what changed a
 
 | What changed | Waveform | Update |
 |---|---|---|
-| a page of text | `REAGL` where the panel's waveform file has it, else `GL16` | the page's area |
+| a page of text | `REAGL`, which KOReader uses for page turns on this Kindle; `GL16` in Night | the page's area |
 | a page with a picture, a new screen, the sleep art, the wake | `GC16` | full |
 | a press shown on a button or key, the slider | `DU` | its area |
 
-A page turn is a partial update, which leaves a trace of the page before; after a count of them a full `GC16` clears it. The count is set by looking at the panel ([To verify first](#to-verify-first)).
+A page turn is a partial update, which leaves a trace of the page before; the sixth in a row is a full `GC16`, which clears it. Six is KOReader's default, to be judged by looking at the panel ([To verify first](#to-verify-first)).
 
 ## Wi-Fi
 
@@ -247,7 +247,7 @@ funcore's modules stand in layers, each importing only lower ones:
 | `base` | `lines` (key and value files), `text` (UTF-8 helpers, slugs), `time` (dates, the TZ rule) |
 | `codec` | `bytes`, `checksum` (CRC-32, Adler-32, `cksum`), `inflate`, `jpeg`, `png`, `base64` |
 | `gfx` | `picture` (the gray picture and its damage), `font` (strikes), `face` (the faces, their sizes and loaded strikes), `dither`, `scale` |
-| `text` | `hyphen` (Liang), `breaks` (total fit, first fit), `pages` |
+| `text` | `hyphen` (Liang), `breaks` (total fit, first fit), `set` (a paragraph into lines of runs), `pages` |
 | `format` | `json`, `html`, `rss`, `markdown` |
 | `net` | `http`, `sntp`, `wpa` (configuration and control messages), `dhcp` (the lease `dhcp.sh` reports) |
 | `input` | `evdev`, `touch` (protocol B to taps and swipes), `keys` |
@@ -278,5 +278,4 @@ Each step ends in something the device shows or does.
 - **NYT with a session.** Whether an article page answers 200 to rustls with the owner's cookie and user agent. If it stays 403, NYT articles reach the Kindle only through a computer whose browser holds the session; that path is not part of this design.
 - **TLS on the Kindle.** The stack runs on the host; its handshake on the 3.0.35 kernel and its speed on one Cortex-A9 core are not measured.
 - **`wpa_supplicant` and `udhcpc` without Amazon's daemons.** The module loads and `wlan0` comes up; an association is not tried yet.
-- **Waveforms.** Whether the panel's waveform file holds `REAGL`, and after how many partial page turns the trace calls for a full update.
-- **The time to lay out a 10000-word article.** The strikes are measured: all 67 take 24.5 MB, and 1.9 s to read from a cold cache.
+- **Waveforms.** How the `REAGL` page turns look on the panel, and whether a full update every six of them is the right count.

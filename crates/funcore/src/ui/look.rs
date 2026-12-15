@@ -1,0 +1,70 @@
+use crate::format::markdown::Style;
+use crate::gfx::Waveform;
+use crate::gfx::face::Face;
+use crate::ui::elements::Canvas;
+
+/// A face at a size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Type {
+    pub face: Face,
+    pub em: u16,
+}
+
+/// How what stands around the text is built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Chrome {
+    /// Hairlines and little else.
+    Bare,
+    /// A masthead over a date line between rules, rules between items.
+    Ruled,
+    /// Bands of white on black, lines of box-drawing characters.
+    Inverse,
+    /// A menu bar over a desktop, and a window with a title bar.
+    Windows,
+}
+
+/// A theme's style values: what every element is set and drawn with.
+pub struct Look {
+    pub ink: u8,
+    pub ground: u8,
+    pub regular: Type,
+    pub emphasis: Type,
+    pub strong: Type,
+    /// For a face with one cut alone, the pixels by which strong text is set a second time and emphasis is underlined; 0 where the cuts are real.
+    pub smear: i32,
+    /// From one baseline of the text to the next.
+    pub leading: i32,
+    pub is_justified: bool,
+    /// How far a paragraph's first line stands in, and the space between paragraphs.
+    pub indent: i32,
+    pub gap: i32,
+    pub margin: i32,
+    /// The face of an article's first letter where it stands two lines high.
+    pub capital: Option<Type>,
+    pub headline: Type,
+    pub title: Type,
+    pub label: Type,
+    pub masthead: Type,
+    pub is_label_capitals: bool,
+    pub chrome: Chrome,
+    /// The waveform of a page turn.
+    pub turn: Waveform,
+    /// Paints the picture the Kindle sleeps with.
+    pub art: fn(&mut Canvas),
+}
+
+impl Look {
+    pub fn of(&self, style: Style) -> Type {
+        match style {
+            Style::Regular => self.regular,
+            Style::Emphasis => self.emphasis,
+            Style::Strong => self.strong,
+        }
+    }
+
+    /// Every face and size the look sets something in.
+    pub fn types(&self) -> impl Iterator<Item = Type> {
+        let fixed = [self.regular, self.emphasis, self.strong, self.headline, self.title, self.label, self.masthead];
+        fixed.into_iter().chain(self.capital)
+    }
+}

@@ -3,6 +3,7 @@ mod console;
 mod display;
 mod input;
 mod power;
+mod storage;
 mod sys;
 
 use std::process::ExitCode;

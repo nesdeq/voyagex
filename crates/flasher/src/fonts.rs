@@ -5,9 +5,12 @@ use std::{fs, io};
 use ab_glyph_rasterizer::{Point, Rasterizer, point};
 use rustybuzz::ttf_parser::{GlyphId, OutlineBuilder, Tag};
 use rustybuzz::{Feature, UnicodeBuffer, Variation};
+use voyagex_funcore::domain::settings::Theme;
 use voyagex_funcore::gfx::face::{self, Face, PIXELS_PER_INCH, REPERTOIRE};
 use voyagex_funcore::gfx::font::{self, Drawn, Measures, PIXEL};
 use voyagex_funcore::gfx::picture::{FULL_COVER, Shape};
+use voyagex_funcore::ui::look::Type;
+use voyagex_funcore::ui::themes;
 
 /// Where `scripts/fetchfonts.sh` puts the fonts, and where the strikes baked from them go.
 const SOURCES: &str = "fonts/src";
@@ -44,20 +47,27 @@ fn source(face: Face) -> (&'static str, Option<f32>) {
     }
 }
 
-/// Bakes every face at every size it is set at into a strike file under the workspace.
+/// Bakes every face at every size a theme sets it at into the strike files under the workspace, and no others.
 pub fn bake(root: &Path) -> io::Result<()> {
     let strikes = root.join(STRIKES);
+    if strikes.is_dir() {
+        fs::remove_dir_all(&strikes)?;
+    }
     fs::create_dir_all(&strikes)?;
+    let wanted: Vec<Type> = Theme::ALL.into_iter().flat_map(themes::strikes).collect();
     for face in Face::ALL {
+        let mut sizes: Vec<u16> = wanted.iter().filter(|kind| kind.face == face).map(|kind| kind.em).collect();
+        sizes.sort_unstable();
+        sizes.dedup();
         let (file, weight) = source(face);
         let path = root.join(SOURCES).join(file);
         let data = fs::read(&path).map_err(|error| io::Error::other(format!("{}: {error}", path.display())))?;
-        for em in face.sizes() {
-            let strike = strike(&data, weight, face.squares_per_em(), em)
+        for em in &sizes {
+            let strike = strike(&data, weight, face.squares_per_em(), *em)
                 .ok_or_else(|| io::Error::other(format!("{file}: no font")))?;
-            fs::write(strikes.join(face::file_name(face, em)), strike)?;
+            fs::write(strikes.join(face::file_name(face, *em)), strike)?;
         }
-        println!("{}", face.name());
+        println!("{} {sizes:?}", face.name());
     }
     Ok(())
 }

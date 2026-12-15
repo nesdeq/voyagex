@@ -1,3 +1,20 @@
+use alloc::format;
+use alloc::string::String;
+
+const MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
 const MINUTE: i64 = 60;
 const HOUR: i64 = 60 * MINUTE;
 const DAY: i64 = 24 * HOUR;
@@ -99,6 +116,12 @@ impl Zone {
         let end = daylight.end.in_year(year) - daylight.offset;
         let is_daylight = if start < end { (start..end).contains(&utc) } else { utc >= start || utc < end };
         if is_daylight { daylight.offset } else { self.standard }
+    }
+
+    /// The date the zone's clocks show at a moment, as `15 December 2026`.
+    pub fn date(&self, utc: i64) -> String {
+        let (year, month, day) = civil_from_days((utc + self.offset(utc)).div_euclid(DAY));
+        format!("{day} {} {year}", MONTHS[(month - 1) as usize])
     }
 
     /// The first moment after this one at which the zone's clocks show the time of day.
@@ -208,6 +231,13 @@ mod tests {
         assert_eq!(Zone::parse("CET-1CEST,J60,J300"), None, "changes by day of the year");
         assert_eq!(Zone::parse("CET-1CEST,M3.5.0"), None, "one change alone");
         assert_eq!(Zone::parse("CET-1CEST,M13.5.0,M10.5.0"), None, "a month that does not exist");
+    }
+
+    #[test]
+    fn date_in_words() {
+        let zone = Zone::parse(CENTRAL_EUROPE).expect("a rule");
+        assert_eq!(zone.date(utc(2026, 12, 15, 16, 41)), "15 December 2026", "the same day in both");
+        assert_eq!(zone.date(utc(2026, 12, 31, 23, 30)), "1 January 2027", "half past midnight of the new year there");
     }
 
     #[test]

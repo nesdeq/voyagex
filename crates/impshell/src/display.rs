@@ -19,6 +19,7 @@ const MXCFB_WAIT_FOR_UPDATE_COMPLETE: u32 = sys::write_read_request::<Marker>(b'
 const WAVEFORM_MODE_DU: u32 = 0x1;
 const WAVEFORM_MODE_GC16: u32 = 0x2;
 const WAVEFORM_MODE_GL16: u32 = 0x5;
+const WAVEFORM_MODE_REAGL: u32 = 0x8;
 const TEMP_USE_AUTO: i32 = 0x1001;
 
 /// `struct fb_var_screeninfo`, its fields past `grayscale` unread.
@@ -159,6 +160,7 @@ impl Display {
             waveform_mode: match refresh.waveform {
                 Waveform::Gc16 => WAVEFORM_MODE_GC16,
                 Waveform::Gl16 => WAVEFORM_MODE_GL16,
+                Waveform::Reagl => WAVEFORM_MODE_REAGL,
                 Waveform::Du => WAVEFORM_MODE_DU,
             },
             update_mode: u32::from(refresh.is_full),

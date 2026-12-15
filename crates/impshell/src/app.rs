@@ -4,17 +4,19 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fs, io};
 
+use voyagex_funcore::domain::library;
 use voyagex_funcore::domain::power::GOVERNOR;
-use voyagex_funcore::domain::settings::Settings;
+use voyagex_funcore::domain::settings::Theme;
 use voyagex_funcore::gfx::WHITE;
 use voyagex_funcore::gfx::face::{self, Fonts};
 use voyagex_funcore::gfx::picture::Picture;
 use voyagex_funcore::input::Device;
 use voyagex_funcore::session::{self, Ending, Proof};
-use voyagex_funcore::ui::view::{Happening, Now, Stamp, Step, View};
+use voyagex_funcore::ui::themes;
+use voyagex_funcore::ui::view::{Happening, Now, Setup, Stamp, Step, View};
 
 use crate::display::Display;
-use crate::{Message, console, input, power, sys};
+use crate::{Message, console, input, power, storage, sys};
 
 const KERNEL_RELEASE: &str = "/proc/sys/kernel/osrelease";
 
@@ -36,42 +38,54 @@ impl App {
         }
     }
 
+    fn tell(&mut self, happening: Happening) -> Vec<Step> {
+        self.view.feed(happening, &self.now(), &mut self.picture, &self.fonts)
+    }
+
     /// Tells the interface what happened and does what it asks for; returns the ending it asks for.
     fn feed(&mut self, happening: Happening) -> io::Result<Option<Ending>> {
-        let mut steps = VecDeque::from(self.view.feed(happening, &self.now(), &mut self.picture, &self.fonts));
+        let mut steps = VecDeque::from(self.tell(happening));
         while let Some(step) = steps.pop_front() {
-            let outcome = match step {
+            let next = match step {
                 Step::Log(line) => {
                     println!("{line}");
-                    None
+                    Vec::new()
                 }
                 Step::Show(refresh) => {
                     self.display.show(&self.picture, &refresh)?;
-                    None
+                    Vec::new()
                 }
                 Step::Light(level) => {
                     report(power::set_light(level));
-                    None
+                    Vec::new()
                 }
                 Step::Alarm(utc) => {
                     report(power::set_alarm(utc));
-                    None
+                    Vec::new()
                 }
-                Step::Suspend => Some(match report(power::suspend()) {
-                    Some(()) => Happening::Woke,
-                    None => Happening::Refused,
-                }),
+                Step::Suspend => match report(power::suspend()) {
+                    Some(()) => self.tell(Happening::Woke),
+                    None => self.tell(Happening::Refused),
+                },
                 Step::ReadSupply => {
                     let (battery, cable) = report(power::supply()).unwrap_or_default();
-                    let read = Happening::Supply { battery: &battery, cable: &cable };
-                    steps.extend(self.view.feed(read, &self.now(), &mut self.picture, &self.fonts));
-                    None
+                    self.tell(Happening::Supply { battery: &battery, cable: &cable })
+                }
+                Step::List => {
+                    let files = report(storage::list(library::LIBRARY)).unwrap_or_default();
+                    self.tell(Happening::Listed(&files))
+                }
+                Step::Read(path) => {
+                    let text = report(storage::read(&path)).unwrap_or_default();
+                    self.tell(Happening::Loaded { path: &path, text: &text })
+                }
+                Step::Write(path, text) => {
+                    report(storage::write(&path, &text));
+                    Vec::new()
                 }
                 Step::End(ending) => return Ok(Some(ending)),
             };
-            if let Some(outcome) = outcome {
-                steps.extend(self.view.feed(outcome, &self.now(), &mut self.picture, &self.fonts));
-            }
+            steps.extend(next);
         }
         Ok(None)
     }
@@ -82,28 +96,17 @@ fn report<T>(outcome: io::Result<T>) -> Option<T> {
     outcome.inspect_err(|error| eprintln!("{error}")).ok()
 }
 
-/// Reads every strike in the fonts directory.
-fn load_fonts() -> Fonts {
+/// Reads the strikes a theme sets something in.
+fn load_fonts(theme: Theme) -> Fonts {
     let directory = Path::new(session::HOME).join(session::FONTS);
     let mut fonts = Fonts::default();
-    let entries = fs::read_dir(&directory).map_err(sys::at(&directory));
-    for entry in report(entries).into_iter().flatten().flatten() {
-        if let Some((face, em)) = face::parse_file_name(&entry.file_name().to_string_lossy())
-            && let Some(file) = report(fs::read(entry.path()).map_err(sys::at(&entry.path())))
-        {
-            fonts.add(face, em, file);
+    for kind in themes::strikes(theme) {
+        let path = directory.join(face::file_name(kind.face, kind.em));
+        if let Some(file) = report(fs::read(&path).map_err(sys::at(&path))) {
+            fonts.add(kind.face, kind.em, file);
         }
     }
     fonts
-}
-
-/// The settings file's text; a file that is not there yet is an empty one.
-fn load_settings() -> String {
-    let path = Path::new(session::HOME).join(session::SETTINGS);
-    match fs::read_to_string(&path) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => report(Err(sys::at(&path)(error))).unwrap_or_default(),
-        read => read.unwrap_or_default(),
-    }
 }
 
 /// Runs the interface until it or the console ends the session.
@@ -119,10 +122,19 @@ pub fn run() -> io::Result<Ending> {
     let display = Display::open()?;
     let geometry = display.geometry();
     println!("{geometry}");
+    let text = |path: &str| report(storage::read(path)).unwrap_or_default();
+    let hyphen = |name: &str| text(&format!("{}/{name}", session::HYPHEN));
+    let setup = Setup {
+        settings: &text(session::SETTINGS),
+        index: &text(library::INDEX),
+        patterns: &hyphen(session::PATTERNS),
+        exceptions: &hyphen(session::EXCEPTIONS),
+    };
+    let view = View::new(&setup, geometry.width as i32);
     let mut app = App {
-        view: View::new(Settings::parse(&load_settings()).zone, geometry.width as i32),
+        fonts: load_fonts(view.settings().theme),
+        view,
         picture: Picture::new(geometry.width as usize, geometry.height as usize, WHITE),
-        fonts: load_fonts(),
         display,
         started: Instant::now(),
     };
@@ -165,7 +177,10 @@ pub fn run() -> io::Result<Ending> {
             },
             Some(Message::Input(input)) => Happening::Request(input),
             Some(Message::Request) => continue,
-            Some(Message::End(ending)) => return Ok(ending),
+            Some(Message::End(ending)) => {
+                app.feed(Happening::Leaving)?;
+                return Ok(ending);
+            }
         };
         if let Some(ending) = app.feed(happening)? {
             return Ok(ending);

@@ -12,6 +12,10 @@ pub const LOG: &str = "log";
 pub const FONTS: &str = "fonts";
 /// The path in `HOME` of the settings.
 pub const SETTINGS: &str = "state/settings";
+/// The name in `HOME` of the directory of the hyphenation patterns, and the names of the patterns and of their exceptions in it.
+pub const HYPHEN: &str = "hyphen";
+pub const PATTERNS: &str = "hyph-en-us.pat.txt";
+pub const EXCEPTIONS: &str = "hyph-en-us.hyp.txt";
 
 /// How a session ends in order; its status tells `device/start.sh` what comes next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

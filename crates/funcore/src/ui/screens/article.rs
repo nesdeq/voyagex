@@ -1,0 +1,241 @@
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::ops::Range;
+
+use crate::domain::library::{Entry, Position};
+use crate::format::markdown::{self, Block, Kind, Style};
+use crate::gfx::Rect;
+use crate::gfx::font::PIXEL;
+use crate::text::hyphen::Patterns;
+use crate::text::pages::{self, Row};
+use crate::text::set::{self, Column, Drop, Metrics, Run};
+use crate::ui::elements::{Canvas, Frame, TARGET};
+use crate::ui::look::Chrome;
+
+const NAME: &str = "Voyagex";
+const PAD: i32 = 16;
+const DOT: char = '\u{B7}';
+const BULLET: &str = "\u{2022}";
+/// The lines an article's first letter stands high where the look sets one large.
+const CAPITAL_LINES: usize = 2;
+/// A first paragraph shorter than this many bytes is not sure to have the lines its large letter stands beside.
+const CAPITAL_LEAST: usize = 300;
+/// A cap's height is about this many tenths of the em in the text faces.
+const CAP_TENTHS: i32 = 7;
+const BUTTON_WIDTH: i32 = 3 * TARGET;
+
+/// What a tap on the article's bar asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Button {
+    Back,
+    Size,
+}
+
+/// A line of the article, set.
+struct Line {
+    runs: Vec<Run>,
+    /// How far it stands in from the column's left edge.
+    inset: i32,
+}
+
+/// An article set in a look: its lines in pages.
+pub struct Layout {
+    blocks: Vec<Block>,
+    lines: Vec<Line>,
+    rows: Vec<Row>,
+    pages: Vec<Range<usize>>,
+    head: Vec<String>,
+    byline: String,
+    title: String,
+    source: String,
+    /// The first letter where it is set large, with the block it begins.
+    capital: Option<(usize, String)>,
+}
+
+/// Where a painted page can be tapped.
+pub struct Painted {
+    /// Above this the tap asks for the bar.
+    pub top: i32,
+    pub close: Option<Rect>,
+    pub buttons: Vec<(Rect, Button)>,
+}
+
+struct Faces<'a, 'b>(&'a Canvas<'b>);
+
+impl Metrics for Faces<'_, '_> {
+    fn width(&self, text: &str, style: Style) -> i32 {
+        self.0.measure(self.0.look.of(style), text)
+    }
+}
+
+fn frame<'a>(canvas: &Canvas, layout_title: &'a str, source: &'a str, foot: &'a str) -> Frame<'a> {
+    let title = if canvas.look.chrome == Chrome::Windows { layout_title } else { NAME };
+    Frame { title, note: source, foot: ["", foot, ""], is_closable: true }
+}
+
+impl Layout {
+    /// Sets an article's body in the canvas's look, hyphenated by the patterns where the look justifies.
+    pub fn new(canvas: &mut Canvas, entry: &Entry, body: &str, patterns: Option<&Patterns>) -> Self {
+        let look = canvas.look;
+        let content = canvas.frame(&frame(canvas, &entry.title, &entry.source, "")).content;
+        let em = i32::from(look.regular.em);
+        let mut blocks = markdown::parse(body);
+        let (mut lines, mut rows, mut capital) = (Vec::new(), Vec::new(), None);
+        for index in 0..blocks.len() {
+            let kind = blocks[index].kind;
+            if kind == Kind::Heading {
+                blocks[index].spans = vec![(blocks[index].text.len(), Style::Strong)];
+            }
+            let block = &blocks[index];
+            let is_opening = index == 0 || blocks[index - 1].kind == Kind::Heading;
+            let (inset, indent, gap) = match kind {
+                Kind::Paragraph if is_opening => (0, 0, look.gap),
+                Kind::Paragraph => (0, look.indent, look.gap),
+                Kind::Heading => (0, 0, look.leading),
+                Kind::Quote => (em * 3 / 2, 0, look.leading / 2),
+                Kind::Item => (em, 0, look.leading / 4),
+            };
+            let first = block
+                .text
+                .chars()
+                .next()
+                .filter(|_| index == 0 && kind == Kind::Paragraph && block.text.len() >= CAPITAL_LEAST);
+            let drop = look.capital.zip(first).map(|(kind, letter)| {
+                let letter = String::from(letter);
+                let width = (canvas.width(kind, &letter) + PAD / 2) * PIXEL;
+                capital = Some((index, letter.clone()));
+                Drop { lines: CAPITAL_LINES, width, skip: letter.len() }
+            });
+            let column = Column {
+                width: (content.width - if kind == Kind::Quote { 2 * inset } else { inset }) * PIXEL,
+                indent: indent * PIXEL,
+                patterns: patterns.filter(|_| look.is_justified && kind != Kind::Heading),
+                drop,
+            };
+            let set = set::set(block, &column, &Faces(canvas));
+            let count = set.len();
+            for (line, runs) in set.into_iter().enumerate() {
+                let beside = column.drop.as_ref().filter(|drop| line < drop.lines).map_or(0, |drop| drop.width / PIXEL);
+                lines.push(Line { runs, inset: inset + beside });
+                let gap = if line == 0 { gap } else { 0 };
+                rows.push(Row {
+                    block: index,
+                    line,
+                    lines: count,
+                    is_heading: kind == Kind::Heading,
+                    height: look.leading,
+                    gap,
+                });
+            }
+        }
+        let head = canvas.wrapped(look.headline, &entry.title, content.width, usize::MAX);
+        let facts = [entry.author.as_str(), entry.source.as_str(), entry.published.as_str()];
+        let facts: Vec<&str> = facts.into_iter().filter(|fact| !fact.is_empty()).collect();
+        let byline = canvas.label(&facts.join(&format!(" {DOT} ")));
+        let mut layout = Self {
+            blocks,
+            lines,
+            rows,
+            pages: Vec::new(),
+            head,
+            byline,
+            title: entry.title.clone(),
+            source: entry.source.clone(),
+            capital,
+        };
+        let first = content.height - layout.head_height(canvas);
+        layout.pages = pages::paginate(&layout.rows, first, content.height);
+        if layout.pages.is_empty() {
+            layout.pages.push(0..0);
+        }
+        layout
+    }
+
+    /// The height of the headline and the byline over the first page's text.
+    fn head_height(&self, canvas: &Canvas) -> i32 {
+        let look = canvas.look;
+        self.head.len() as i32 * canvas.line(look.headline) + canvas.line(look.label) + look.leading
+    }
+
+    pub fn pages(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// The page that holds a position.
+    pub fn page_of(&self, position: Position) -> usize {
+        let starts = self.pages.iter().map(|page| self.position_at(page.start));
+        starts.take_while(|start| *start <= position).count().saturating_sub(1)
+    }
+
+    /// Where a page begins.
+    pub fn position_of(&self, page: usize) -> Position {
+        self.position_at(self.pages[page.min(self.pages.len() - 1)].start)
+    }
+
+    fn position_at(&self, row: usize) -> Position {
+        match (self.rows.get(row), self.lines.get(row)) {
+            (Some(row), Some(line)) => {
+                Position { block: row.block, byte: line.runs.first().map_or(0, |run| run.text.start) }
+            }
+            _ => Position::default(),
+        }
+    }
+
+    /// Paints a page, with the article's bar over its top where that is shown.
+    pub fn paint(&self, canvas: &mut Canvas, page: usize, has_bar: bool) -> Painted {
+        let look = canvas.look;
+        let page = page.min(self.pages.len() - 1);
+        let turn = format!("{} / {}", page + 1, self.pages.len());
+        let framed = canvas.frame(&frame(canvas, &self.title, &self.source, &turn));
+        let content = framed.content;
+        let mut y = content.top;
+        if page == 0 {
+            for line in &self.head {
+                canvas.text(look.headline, content.left, y + canvas.ascent(look.headline), line);
+                y += canvas.line(look.headline);
+            }
+            canvas.text(look.label, content.left, y + canvas.ascent(look.label), &self.byline);
+            y = content.top + self.head_height(canvas);
+        }
+        let em = i32::from(look.regular.em);
+        for (place, at) in self.pages[page].clone().enumerate() {
+            let (row, line) = (&self.rows[at], &self.lines[at]);
+            if place > 0 {
+                y += row.gap;
+            }
+            let baseline = y + (look.leading + em * CAP_TENTHS / 10) / 2;
+            let (block, left) = (&self.blocks[row.block], content.left + line.inset);
+            for run in &line.runs {
+                canvas.run(run.style, left * PIXEL + run.x, baseline, &block.text[run.text.clone()], run.is_hyphenated);
+            }
+            if block.kind == Kind::Item && row.line == 0 {
+                canvas.text(look.regular, content.left, baseline, BULLET);
+            }
+            if let (Some(kind), Some((_, letter))) =
+                (look.capital, self.capital.as_ref().filter(|(at, _)| *at == row.block))
+                && row.line + 1 == CAPITAL_LINES
+            {
+                canvas.text(kind, content.left, baseline, letter);
+            }
+            y += row.height;
+        }
+        let mut buttons = Vec::new();
+        if has_bar {
+            canvas.fill(&Rect { left: 0, top: 0, width: canvas.area().width, height: content.top }, look.ground);
+            for (place, (button, word)) in [(Button::Back, "Back"), (Button::Size, "Text size")].into_iter().enumerate()
+            {
+                let area = Rect {
+                    left: look.margin + place as i32 * (BUTTON_WIDTH + PAD),
+                    top: (content.top - TARGET) / 2,
+                    width: BUTTON_WIDTH,
+                    height: TARGET,
+                };
+                canvas.button(&area, word);
+                buttons.push((area, button));
+            }
+        }
+        Painted { top: content.top, close: framed.close, buttons }
+    }
+}
