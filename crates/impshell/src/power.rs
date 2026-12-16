@@ -1,6 +1,8 @@
 use std::path::Path;
 use std::{fs, io};
 
+use voyagex_funcore::domain::power::is_cabled;
+
 use crate::sys;
 
 const LIGHT: &str = "/sys/class/backlight/max77696-bl/brightness";
@@ -12,6 +14,9 @@ const TO_RAM: &str = "mem";
 const BATTERY: &str = "/sys/class/power_supply/max77696-battery/uevent";
 const CABLE: &str = "/sys/devices/system/wario_charger/wario_charger0/connected";
 const GOVERNOR: &str = "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor";
+/// The green lamp of the power key.
+const LAMP: &str = "/sys/bus/platform/devices/max77696-leds.0/ctrl";
+const LAMP_OFF: &str = "0";
 
 fn write(path: &str, value: &str) -> io::Result<()> {
     let path = Path::new(path);
@@ -36,6 +41,10 @@ pub fn set_alarm(utc: i64) -> io::Result<()> {
 
 /// Suspends to RAM and returns once the Kindle is awake again.
 pub fn suspend() -> io::Result<()> {
+    // Off the cable the kernel lights the lamp at a press of the power key, and a suspend cancels its putting it out 2 s later; on the cable the lamp tells of the charge.
+    if sys::report(read(CABLE)).is_some_and(|connected| !is_cabled(&connected)) {
+        sys::report(write(LAMP, LAMP_OFF));
+    }
     write(STATE, TO_RAM)
 }
 

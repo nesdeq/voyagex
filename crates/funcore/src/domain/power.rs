@@ -24,6 +24,11 @@ pub fn place_of(level: u16, width: i32) -> i32 {
     squared.isqrt() as i32
 }
 
+/// Whether the charger's `connected` file tells of a cable.
+pub fn is_cabled(connected: &str) -> bool {
+    connected.trim() == "1"
+}
+
 /// What the battery and the charger report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Supply {
@@ -42,7 +47,7 @@ impl Supply {
         Some(Self {
             percent: field("POWER_SUPPLY_CAPACITY")?,
             millivolts: field("POWER_SUPPLY_VOLTAGE_NOW")?,
-            is_cabled: cable.trim() == "1",
+            is_cabled: is_cabled(cable),
         })
     }
 

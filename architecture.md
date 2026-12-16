@@ -33,6 +33,7 @@ Rules for every change:
 | Touch | `/dev/input/event1`, `cyttsp4_mt` | multi-touch protocol B: `ABS_MT_SLOT`, `ABS_MT_TRACKING_ID`, `ABS_MT_POSITION_X` and `_Y` in display pixels, `BTN_TOUCH` |
 | Page keys | `/dev/input/event2`, `fsr_keypad` | four pressure sensors, `KEY_PAGEUP` (104) and `KEY_PAGEDOWN` (109). The driver sends keys, each with a haptic click, only after `KEYPAD_IOCTL_EVENT_ENABLE` (`_IOW('B', 0x03, u32)`) on `/dev/keypad`, which impshell does at start. A squeeze also shows up as a touch within 13 px of the screen's edge |
 | Power key | `/dev/input/event0`, `max77696-onkey` | `KEY_POWER` (116); wakes the Kindle from suspend, and the waking press arrives as an event. Held for 12 s (the board file's `manual_reset_time`) it restarts the Kindle whatever runs |
+| Power key's lamp | `/sys/bus/platform/devices/max77696-leds.0/ctrl` (green), `max77696-leds.1` (amber) | the kernel's own: on a cable green above 95 %, below that left to the charger chip; off the cable green for 2 s at a press of the power key. A suspend cancels its going out, so voyagex writes `0` before each suspend off the cable |
 | Frontlight | `/sys/class/backlight/max77696-bl/brightness` | 0 to 4095, 512 after boot |
 | Battery | `/sys/class/power_supply/max77696-battery/uevent` | capacity in percent, mV, mA, temperature |
 | Cable | `/sys/devices/system/wario_charger/wario_charger0/connected` | 1 while a USB cable is plugged in, 0 without |
