@@ -5,8 +5,9 @@ rustc-wrapper = "tools/rustc-remap"
 [target.armv7-unknown-linux-musleabihf]
 # The toolchain's own linker and its copy of musl link the static binary, so no C toolchain is needed.
 linker = "rust-lld"
-rustflags = ["-C", "link-self-contained=yes"]
+# NEON stays off, as the target has it: on the Kindle it makes decryption faster and page layout slower.
+rustflags = ["-C", "link-self-contained=yes", "-C", "target-cpu=cortex-a9"]
 
 [alias]
 # `cargo vx COMMAND` runs the host tool from anywhere in the workspace, optimized: unoptimized, baking the strikes takes hours.
-vx = "run --release --quiet -p voyagex-flasher --"
+vx = "run --profile host --quiet -p voyagex-flasher --"

@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/funcore", "crates/impshell", "crates/flasher"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.99"
 license = "GPL-2.0-or-later"
@@ -13,5 +13,13 @@ voyagex-funcore = { path = "crates/funcore" }
 libc = "0.2"
 
 [profile.release]
+lto = "fat"
+codegen-units = 1
 panic = "abort"
 strip = true
+
+# The host tool gains nothing from the link-time optimization and is built anew with every change to funcore.
+[profile.host]
+inherits = "release"
+lto = false
+codegen-units = 16
