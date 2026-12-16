@@ -1,3 +1,4 @@
+use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -136,6 +137,13 @@ pub fn attribute(attributes: &str, name: &str) -> Option<String> {
     pairs(attributes).find(|(found, _)| found.eq_ignore_ascii_case(name)).map(|(_, value)| decode(value))
 }
 
+/// Whether one of the classes among a tag's attributes is such a one.
+pub fn has_class(attributes: &str, is_it: impl Fn(&str) -> bool) -> bool {
+    let class = pairs(attributes).find(|(name, _)| name.eq_ignore_ascii_case("class")).map_or("", |(_, class)| class);
+    let class = if class.contains('&') { Cow::Owned(decode(class)) } else { Cow::Borrowed(class) };
+    class.split_whitespace().any(is_it)
+}
+
 /// The names of a tag's attributes with their values as written.
 pub fn pairs(attributes: &str) -> impl Iterator<Item = (&str, &str)> {
     let mut rest = attributes;
@@ -256,6 +264,8 @@ mod tests {
         assert_eq!(attribute(attributes, "hidden").as_deref(), Some(""), "an attribute without a value");
         assert_eq!(attribute(attributes, "data-n").as_deref(), Some("5"), "a value without quotes");
         assert_eq!(attribute(attributes, "class"), None, "an attribute that is not there");
+        let is_wide = |attributes: &str| has_class(attributes, |class| class == "a&b");
+        assert_eq!([is_wide("CLASS=\"c a&amp;b\""), is_wide("class=\"a&b-c\""), is_wide("")], [true, false, false]);
     }
 
     #[test]

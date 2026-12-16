@@ -58,16 +58,7 @@ struct Paper<'a> {
 pub fn extract(tokens: &[Token]) -> Option<Extract> {
     let is_document = |token: &Token| matches!(token, Token::Open { attributes, .. } if has(attributes, DOCUMENT));
     let start = tokens.iter().position(is_document)?;
-    let mut paper = Paper {
-        tokens,
-        at: start + 1,
-        writer: Writer::default(),
-        notes: Vec::new(),
-        title: String::new(),
-        authors: Vec::new(),
-        pictures: Vec::new(),
-        figures: 0,
-    };
+    let mut paper = Paper { at: start + 1, ..Paper::of(tokens) };
     let Token::Open { name, .. } = tokens[start] else { return None };
     paper.within(name);
     let stamp = tokens.iter().find_map(|token| match token {
@@ -90,10 +81,24 @@ pub fn extract(tokens: &[Token]) -> Option<Extract> {
 
 /// Whether an element is of a class.
 fn has(attributes: &str, class: &str) -> bool {
-    html::attribute(attributes, "class").is_some_and(|classes| classes.split_whitespace().any(|word| word == class))
+    html::has_class(attributes, |known| known == class)
 }
 
-impl Paper<'_> {
+impl<'a> Paper<'a> {
+    /// A paper of these tokens with nothing read.
+    fn of(tokens: &'a [Token<'a>]) -> Self {
+        Self {
+            tokens,
+            at: 0,
+            writer: Writer::default(),
+            notes: Vec::new(),
+            title: String::new(),
+            authors: Vec::new(),
+            pictures: Vec::new(),
+            figures: 0,
+        }
+    }
+
     /// Reads what the open element of this name holds, up to its closing tag.
     fn within(&mut self, name: &str) {
         while let Some(token) = self.tokens.get(self.at).copied() {
@@ -127,7 +132,7 @@ impl Paper<'_> {
 
     /// The words of a stretch of tokens, formulas on their line, marks that are drawn as signs, without notes.
     fn words(&self, range: Range<usize>) -> String {
-        let mut part = Paper { at: range.start, ..self.over(range.end) };
+        let mut part = self.over(range);
         let mut words = String::new();
         while let Some(token) = part.tokens.get(part.at).copied() {
             part.at += 1;
@@ -156,18 +161,9 @@ impl Paper<'_> {
         words.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
-    /// A paper of the same tokens up to this one, with nothing read.
-    fn over(&self, end: usize) -> Paper<'_> {
-        Paper {
-            tokens: &self.tokens[..end],
-            at: 0,
-            writer: Writer::default(),
-            notes: Vec::new(),
-            title: String::new(),
-            authors: Vec::new(),
-            pictures: Vec::new(),
-            figures: 0,
-        }
+    /// A stretch of the same tokens, with nothing read.
+    fn over(&self, range: Range<usize>) -> Paper<'a> {
+        Paper { at: range.start, ..Paper::of(&self.tokens[..range.end]) }
     }
 
     /// Writes a block of a kind from what the open element of this name holds, and the notes of it after it.
@@ -294,8 +290,7 @@ impl Paper<'_> {
         let start = self.tokens[..end]
             .iter()
             .rposition(|token| matches!(token, Token::Open { attributes, .. } if has(attributes, "ltx_authors")));
-        let mut part = self.over(end);
-        part.at = start.unwrap_or(end);
+        let mut part = self.over(start.unwrap_or(end)..end);
         let mut authors = Vec::new();
         while let Some(token) = part.tokens.get(part.at).copied() {
             part.at += 1;
@@ -368,7 +363,7 @@ impl Paper<'_> {
 
     /// The stretches of text within a drawing.
     fn boxes(&self, drawing: Range<usize>) -> Vec<Range<usize>> {
-        let mut part = self.over(drawing.end);
+        let mut part = self.over(drawing.clone());
         let mut boxes = Vec::new();
         for at in drawing {
             if at >= part.at
@@ -419,8 +414,7 @@ impl Paper<'_> {
     /// The file of a drawing: as the page has it, but its texts as Markdown, a line each where they have several, with the size they are set in.
     fn drawn(&self, attributes: &str, range: Range<usize>) -> String {
         let mut file = format!("<svg {attributes}>");
-        let mut part = self.over(range.end);
-        part.at = range.start;
+        let mut part = self.over(range);
         while let Some(token) = part.tokens.get(part.at).copied() {
             part.at += 1;
             match token {
@@ -452,7 +446,7 @@ impl Paper<'_> {
 
     /// The text of a stretch of tokens as Markdown, on one line.
     fn marked(&self, range: Range<usize>) -> String {
-        let mut part = Paper { at: range.start, ..self.over(range.end) };
+        let mut part = self.over(range);
         part.writer.begin(Kind::Paragraph);
         while let Some(token) = part.tokens.get(part.at).copied() {
             part.at += 1;
@@ -474,10 +468,8 @@ impl Paper<'_> {
                 || ["ltx_p", "ltx_tr"].iter().any(|class| opens(token, class))
         };
         let starts = range.clone().filter(|at| is_break(&self.tokens[*at]));
-        let mut ends: Vec<usize> = starts.collect();
-        ends.push(range.end);
         let mut start = range.start;
-        let lines = ends.into_iter().map(|end| self.marked(core::mem::replace(&mut start, end)..end));
+        let lines = starts.chain([range.end]).map(|end| self.marked(core::mem::replace(&mut start, end)..end));
         lines.filter(|line| !line.is_empty()).collect()
     }
 
@@ -521,8 +513,7 @@ impl Paper<'_> {
             if has(attributes, "ltx_listingline") {
                 let line = self.pass(name);
                 let mut text = String::new();
-                let mut part = self.over(line.end);
-                part.at = line.start;
+                let mut part = self.over(line);
                 while let Some(token) = part.tokens.get(part.at).copied() {
                     part.at += 1;
                     match token {
@@ -550,8 +541,10 @@ fn opens(token: &Token, class: &str) -> bool {
 /// The size of its letters that an element's style tells in a unit.
 fn font_size(attributes: &str, unit: &str) -> Option<f32> {
     let style = html::attribute(attributes, "style")?;
-    let sizes = style.split(';').filter_map(|rule| rule.split_once(':')).filter(|(key, _)| key.trim() == "font-size");
-    sizes.filter_map(|(_, size)| size.trim().strip_suffix(unit)?.parse().ok()).next()
+    let rules = style.split(';').filter_map(|rule| rule.split_once(':'));
+    rules
+        .filter(|(key, _)| key.trim() == "font-size")
+        .find_map(|(_, size)| size.trim().strip_suffix(unit)?.parse().ok())
 }
 
 /// The sign for a drawing that is a mark: one that holds no text and is no larger than a letter.
@@ -581,7 +574,7 @@ fn is_after_name(token: &Token) -> bool {
 }
 
 fn is_second(attributes: &str) -> bool {
-    SECOND.iter().any(|class| has(attributes, class))
+    html::has_class(attributes, |class| SECOND.contains(&class))
 }
 
 /// A table's rows as lines of columns, the widest columns broken into lines where all of them are wider than the panel.

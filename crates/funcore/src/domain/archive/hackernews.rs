@@ -96,7 +96,7 @@ pub fn lines(at: &Url, page: &str) -> Vec<Line> {
 
 /// Whether a line is a thread of Hacker News itself.
 fn is_own(line: &Line) -> bool {
-    Url::parse(&line.url).and_then(|url| Source::of_page(&url)) == Some(Source::HackerNews)
+    Source::of_address(&line.url) == Some(Source::HackerNews)
 }
 
 #[cfg(test)]

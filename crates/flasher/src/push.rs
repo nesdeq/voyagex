@@ -16,8 +16,8 @@ pub fn push(port: &mut Port, local: &Path, remote: &str) -> io::Result<()> {
 
 /// Writes bytes to a path on the Kindle: beside the place, checked there, then moved into it; the path's directory is made.
 pub fn write(port: &mut Port, bytes: &[u8], remote: &str) -> io::Result<()> {
-    let staged = format!("{remote}.new");
-    port.shell(&format!("mkdir -p \"$(dirname {remote})\" && : > {staged}"))?;
+    let (place, staged) = (word(remote), word(&format!("{remote}.new")));
+    port.shell(&format!("mkdir -p \"$(dirname {place})\" && : > {staged}"))?;
     for chunk in bytes.chunks(CHUNK) {
         port.shell(&format!("echo {} | base64 -d >> {staged}", base64::encode(chunk)))?;
     }
@@ -25,12 +25,12 @@ pub fn write(port: &mut Port, bytes: &[u8], remote: &str) -> io::Result<()> {
     if sum != [sum_line(bytes)] {
         return Err(io::Error::other(format!("{remote}: arrived as {sum:?}")));
     }
-    port.shell(&format!("mv -f {staged} {remote} && sync")).map(drop)
+    port.shell(&format!("mv -f {staged} {place} && sync")).map(drop)
 }
 
 /// The bytes of a file on the Kindle; a file that is not there has none.
 fn pull(port: &mut Port, remote: &str) -> io::Result<Vec<u8>> {
-    let printed = port.shell(&format!("[ ! -f {remote} ] || base64 {remote}"))?;
+    let printed = port.shell(&format!("[ ! -f {0} ] || base64 {0}", word(remote)))?;
     base64::decode(&printed.concat()).ok_or_else(|| io::Error::other(format!("{remote}: did not arrive whole")))
 }
 
@@ -41,7 +41,8 @@ pub fn read(port: &mut Port, remote: &str) -> io::Result<String> {
 
 /// Copies the files under the Kindle's directory into the local one, less those that are there already, and returns how many it copied and how many were there.
 pub fn export(port: &mut Port, remote: &str, local: &Path) -> io::Result<(usize, usize)> {
-    let listed = port.shell(&format!("cd {remote} && find . -type f | while read -r f; do cksum \"$f\"; done"))?;
+    let listed =
+        port.shell(&format!("cd {} && find . -type f | while read -r f; do cksum \"$f\"; done", word(remote)))?;
     let (mut copied, mut kept) = (0, 0);
     for line in &listed {
         // A line of `cksum` holds the sum, the size and the name.
@@ -68,7 +69,8 @@ pub fn export(port: &mut Port, remote: &str, local: &Path) -> io::Result<(usize,
 /// Makes the Kindle's directory hold the local directory's files and no others, and returns how many it pushed and removed.
 pub fn sync(port: &mut Port, local: &Path, remote: &str) -> io::Result<(usize, usize)> {
     let listed = port.shell(&format!(
-        "mkdir -p {remote} && cd {remote} && for f in *; do [ -f \"$f\" ] && cksum \"$f\"; done; true"
+        "mkdir -p {0} && cd {0} && for f in *; do [ -f \"$f\" ] && cksum \"$f\"; done; true",
+        word(remote)
     ))?;
     let (mut pushed, mut removed) = (0, 0);
     let mut files: Vec<_> = fs::read_dir(local)?.filter_map(|entry| entry.ok().map(|entry| entry.path())).collect();
@@ -85,14 +87,33 @@ pub fn sync(port: &mut Port, local: &Path, remote: &str) -> io::Result<(usize, u
     // A line of `cksum` holds the sum, the size and the name.
     for name in listed.iter().filter_map(|line| line.splitn(3, ' ').nth(2)) {
         if !files.iter().any(|file| name_of(file) == name) {
-            port.shell(&format!("rm -f '{remote}/{name}'"))?;
+            port.shell(&format!("rm -f {}", word(&format!("{remote}/{name}"))))?;
             removed += 1;
         }
     }
     Ok((pushed, removed))
 }
 
+/// A path as one word of the shell, whatever characters it has.
+fn word(path: &str) -> String {
+    format!("'{}'", path.replace('\'', r"'\''"))
+}
+
 /// What `cksum` prints for these bytes read from its standard input.
 fn sum_line(bytes: &[u8]) -> String {
     format!("{} {}", cksum(bytes), bytes.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn shell_takes_a_path_as_one_word() {
+        for path in ["/mnt/base-us/a.md", "/mnt/my notes.md", "it's $(here) \"so\" *", "a\\b;c"] {
+            let printed = Command::new("/bin/sh").args(["-c", &format!("printf %s {}", word(path))]).output();
+            assert_eq!(String::from_utf8_lossy(&printed.expect("a shell").stdout), path);
+        }
+    }
 }

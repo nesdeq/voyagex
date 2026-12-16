@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::{env, fs, io};
 
-use voyagex_funcore::codec::{base64, inflate, png};
+use voyagex_funcore::codec::{HELD_MOST, base64, inflate, png};
 use voyagex_funcore::console::{Request, Verdict};
 use voyagex_funcore::domain::library::LIBRARY;
 use voyagex_funcore::gfx;
@@ -159,7 +159,7 @@ fn shot(file: &Path) -> io::Result<()> {
     let stride: usize = stride.parse().map_err(|_| unread())?;
     let (width, height) = gfx::parse_mode(mode).ok_or_else(unread)?;
     let packed = port.shell(&format!("dd if=/dev/fb0 bs={stride} count={height} 2>/dev/null | gzip -1 | base64"))?;
-    let unpacked = base64::decode(&packed.concat()).and_then(|packed| inflate::gunzip(&packed).ok());
+    let unpacked = base64::decode(&packed.concat()).and_then(|packed| inflate::gunzip(&packed, HELD_MOST).ok());
     let rows = unpacked.ok_or_else(|| io::Error::other("the framebuffer did not arrive whole"))?;
     let pixels: Vec<u8> = rows.chunks(stride).flat_map(|row| &row[..width.min(row.len())]).copied().collect();
     fs::write(file, png::encode(width, height, &pixels))

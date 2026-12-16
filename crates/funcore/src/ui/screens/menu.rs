@@ -4,10 +4,9 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use crate::gfx::Rect;
-use crate::ui::elements::{Canvas, Foot, Frame, TARGET, Taps};
+use crate::ui::elements::{Canvas, Foot, Frame, HAIRLINE, PAD, TARGET, Taps};
+use crate::ui::look::Type;
 
-const PAD: i32 = 16;
-const LINE: i32 = 2;
 /// The height of the bar under a row that shows how far what it leads to is read.
 const BAR: i32 = 6;
 /// The most lines a label takes, and what is said of it.
@@ -51,13 +50,13 @@ impl Row {
     }
 }
 
-/// A row as it is set: the name of its group, its facts and its label in lines, how high its first line stands and how far its last baseline lies under its first, and its own height.
+/// A row as it is set: the name of its group, its facts and its label in lines, what its first line is set in and how far its last baseline lies under that one's, and its own height.
 struct Set<'a> {
     group: &'a str,
     over: Vec<String>,
     label: Vec<String>,
     under: Vec<String>,
-    first: i32,
+    first: Type,
     further: i32,
     height: i32,
 }
@@ -116,8 +115,9 @@ pub fn paint(canvas: &mut Canvas, frame: &Frame, said: &str, rows: &[Row], page:
             };
             let further =
                 steps(over.len(), line, small) + steps(label.len(), 0, line) + steps(under.len(), beneath, small);
-            let first = canvas.ascent(if over.is_empty() { look.title } else { look.label });
-            Set { group, over, label, under, first, further, height: (first + further + 5 * PAD / 2).max(TARGET) }
+            let first = if over.is_empty() { look.title } else { look.label };
+            let height = (canvas.ascent(first) + further + 5 * PAD / 2).max(TARGET);
+            Set { group, over, label, under, first, further, height }
         })
         .collect();
     let name = |at: usize, is_on_top: bool| {
@@ -149,16 +149,15 @@ pub fn paint(canvas: &mut Canvas, frame: &Frame, said: &str, rows: &[Row], page:
             let group = canvas.fitted(look.label, set.group, content.width - canvas.width(look.label, &turn) - PAD);
             let baseline = top + PAD + canvas.ascent(look.label);
             canvas.text(look.label, content.left, baseline, &group);
-            canvas.fill(&Rect { top: top + name - LINE, height: LINE, ..content }, look.ink);
+            canvas.fill(&Rect { top: top + name - HAIRLINE, height: HAIRLINE, ..content }, look.ink);
             named = Some(baseline);
         }
         let area = Rect { top: top + name, height: set.height, ..content };
-        // The lines stand in the row's middle, a little above it, as what hangs below a baseline weighs less.
-        let mut baseline = area.top + (set.height + set.first - set.further) / 2 - set.first / 6;
+        let mut baseline = canvas.middle(set.first, &area, set.further);
         let mut left = area.left;
         if let Some(is_taken) = row.mark {
             let mark = Rect { left, top: baseline - side, width: side, height: side };
-            canvas.picture.frame(&mark, LINE, look.ink);
+            canvas.picture.frame(&mark, HAIRLINE, look.ink);
             if is_taken {
                 canvas.fill(&mark, look.ink);
             }
@@ -178,7 +177,7 @@ pub fn paint(canvas: &mut Canvas, frame: &Frame, said: &str, rows: &[Row], page:
             baseline += if place > 0 { small } else { beneath };
             canvas.text(look.label, left, baseline, shown);
         }
-        canvas.fill(&Rect { top: area.bottom() - LINE, height: LINE, ..area }, look.ink);
+        canvas.fill(&Rect { top: area.bottom() - HAIRLINE, height: HAIRLINE, ..area }, look.ink);
         if let Some(far) = row.far {
             let width = area.width * i32::from(far) / i32::from(WHOLE);
             canvas.fill(&Rect { top: area.bottom() - BAR, height: BAR, width, ..area }, gray);

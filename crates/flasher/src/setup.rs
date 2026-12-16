@@ -5,7 +5,7 @@ use std::{fs, mem};
 
 use voyagex_funcore::base::time::Zone;
 use voyagex_funcore::domain::brief;
-use voyagex_funcore::domain::settings::Settings;
+use voyagex_funcore::domain::settings::{SETTINGS, Settings};
 use voyagex_funcore::net::wpa::{self, Network};
 use voyagex_funcore::session;
 
@@ -58,10 +58,7 @@ pub fn wifi(port: &mut Port, words: &[String]) -> io::Result<bool> {
             let passphrase = secret(&format!("passphrase of {ssid} (empty for an open network): "))?;
             wpa::with(known, Network { ssid, passphrase })
         }
-        [verb, name @ ..] if verb == "forget" && !name.is_empty() => {
-            let ssid = name.join(" ");
-            known.into_iter().filter(|network| network.ssid != ssid).collect()
-        }
+        [verb, name @ ..] if verb == "forget" && !name.is_empty() => wpa::without(known, &name.join(" ")),
         _ => return Ok(false),
     };
     push::write(port, wpa::secrets(&networks).as_bytes(), &path)?;
@@ -87,7 +84,7 @@ pub fn clock(port: &mut Port) -> io::Result<()> {
     if Zone::parse(rule).is_none() {
         return Err(io::Error::other(format!("{ZONE_FILE}: its rule {rule:?} is of a form that is not read")));
     }
-    let path = home(session::SETTINGS);
+    let path = home(SETTINGS);
     let mut settings = Settings::parse(&push::read(port, &path)?);
     settings.zone_rule = rule.into();
     push::write(port, settings.write().as_bytes(), &path)?;

@@ -1,5 +1,5 @@
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -142,12 +142,19 @@ impl Feeds {
         file
     }
 
-    /// The sources that picked the article of a key.
-    pub fn pickers(&self, key: &str) -> Vec<Source> {
-        let has_picked = |source: &Source| {
-            self.0.iter().any(|feed| feed.url == source.feed() && feed.picks.iter().any(|(picked, _)| picked == key))
-        };
-        Source::ALL.into_iter().filter(has_picked).collect()
+    /// The sources that picked each article, by its key.
+    pub fn pickers(&self) -> BTreeMap<&str, Vec<Source>> {
+        let mut pickers: BTreeMap<&str, Vec<Source>> = BTreeMap::new();
+        for source in Source::ALL {
+            let feeds = self.0.iter().filter(|feed| feed.url == source.feed());
+            for (key, _) in feeds.flat_map(|feed| &feed.picks) {
+                let sources = pickers.entry(key).or_default();
+                if sources.last() != Some(&source) {
+                    sources.push(source);
+                }
+            }
+        }
+        pickers
     }
 
     /// Whether a piece of an archive is dealt with: its article was kept, or its page holds none that can be read.
@@ -538,6 +545,10 @@ impl Fetch {
                 let header = |name: &str| response.header(name).unwrap_or_default().to_string();
                 let kept = self.feeds.of(source.feed());
                 (kept.etag, kept.modified, kept.fetched) = (header("ETag"), header("Last-Modified"), self.now);
+                // What a feed lists no more need not be known any longer; an answer without items is no list.
+                if !items.is_empty() {
+                    kept.guids.retain(|guid| items.iter().any(|item| item.guid == *guid));
+                }
                 items.retain(|item| !kept.guids.contains(&item.guid));
                 let told = format!("fetch: {url} {count} items, {} new", items.len());
                 for item in items {
@@ -810,7 +821,7 @@ mod tests {
         let feeds = Feeds::parse(file);
         assert_eq!((feeds.0[0].guids.as_slice(), feeds.0[0].fetched), (&["one".into(), "two".into()][..], NOW));
         assert_eq!(feeds.write(), file, "the feeds' file reads back as what wrote it");
-        assert_eq!(feeds.pickers("nymag.com/a"), [Source::ArtsLetters]);
+        assert_eq!(feeds.pickers(), [("nymag.com/a", vec![Source::ArtsLetters])].into());
         assert_eq!(feeds.article("theverge.com/b"), "nymag.com/a", "an address that was seen to lead to another");
         assert_eq!(feeds.article("example.org/c"), "example.org/c", "any other is its article's own");
         let edition = Edition { fetched: NOW, kept: 12, failed: 1, closed: 4 };
@@ -937,8 +948,8 @@ mod tests {
         let is_article = |path: &&str| path.starts_with(library::LIBRARY);
         assert!(!writes(&steps).iter().any(is_article), "a page that names a kept article as itself is that article");
         let feeds = Feeds::parse(&file(&steps, FEEDS));
-        assert_eq!(feeds.pickers("aeon.co/essays/first"), [Source::ArtsLetters]);
-        assert_eq!(feeds.pickers("aeon.co/essays/second"), [Source::ArtsLetters], "each is marked as picked");
+        let picked = ["aeon.co/essays/first", "aeon.co/essays/second"].map(|key| (key, vec![Source::ArtsLetters]));
+        assert_eq!(feeds.pickers(), picked.into(), "each is marked as picked");
         assert_eq!(
             feeds.article("mirror.example/b"),
             "aeon.co/essays/first",
@@ -1079,6 +1090,14 @@ mod tests {
         let steps = got(&mut fetch, "200 OK", &feed(&[("First Piece", "https://aeon.co/essays/first")]));
         assert_eq!(steps[0], Step::Log(format!("fetch: {AEON} 1 items, 0 new")));
         assert_eq!(gets(&steps).len(), 0, "a kept item is no new article");
+
+        let kept = format!("{kept}guid https://aeon.co/essays/before\n");
+        let guids = |items: &[(&str, &str)]| {
+            let steps = got(&mut begun(&kept).0, "200 OK", &feed(items));
+            file(&steps, FEEDS).matches("guid ").count()
+        };
+        assert_eq!(guids(&[("First Piece", "https://aeon.co/essays/first")]), 1, "what is listed no more is forgotten");
+        assert_eq!(guids(&[]), 2, "but not by an answer that lists nothing");
     }
 
     #[test]

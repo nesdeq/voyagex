@@ -2,7 +2,7 @@ use alloc::string::String;
 
 use crate::format::html::{self, Token};
 use crate::format::rss::Item;
-use crate::net::http::Url;
+use crate::net::http::{self, Url};
 
 /// The category of 3 Quarks Daily's feed that its own essays stand in.
 const OWN_ESSAYS: &str = "Monday Magazine";
@@ -126,6 +126,15 @@ impl Source {
         }
     }
 
+    /// What an archive's lists hold, as a reader is told it.
+    pub fn pieces(self) -> &'static str {
+        match self {
+            Self::HackerNews => "stories",
+            Self::TextFiles => "texts",
+            _ => "articles",
+        }
+    }
+
     /// The feed that names the source's articles; an archive's first list.
     pub fn feed(self) -> &'static str {
         match self {
@@ -142,13 +151,15 @@ impl Source {
         }
     }
 
-    pub fn of_feed(address: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|source| source.feed() == address)
-    }
-
     /// The source a page belongs to, by its site.
     pub fn of_page(page: &Url) -> Option<Self> {
-        Self::ALL.into_iter().find(|source| Url::parse(source.feed()).is_some_and(|feed| feed.site() == page.site()))
+        let host = |source: &Self| source.feed().split('/').nth(2).unwrap_or_default();
+        Self::ALL.into_iter().find(|source| http::site(host(source)) == page.site())
+    }
+
+    /// The source that the page of an address belongs to.
+    pub fn of_address(address: &str) -> Option<Self> {
+        Self::of_page(&Url::parse(address)?)
     }
 
     /// Whether the titles the source gives are the articles' own, rather than what it says of them.
@@ -259,10 +270,11 @@ mod tests {
     fn sources_by_name_and_by_page() {
         for source in Source::ALL {
             assert_eq!(Source::of_name(source.name()), Some(source));
+            assert_eq!(Source::of_address(source.feed()), Some(source));
         }
-        let of_page = |address: &str| Url::parse(address).and_then(|url| Source::of_page(&url));
-        assert_eq!(of_page("https://nplusonemag.com/issue-54/reviews/a/"), Some(Source::NPlusOne), "without its www.");
-        assert_eq!(of_page("https://example.org/a"), None, "a page of nobody's here");
+        let unnamed = Source::of_address("https://nplusonemag.com/issue-54/reviews/a/");
+        assert_eq!(unnamed, Some(Source::NPlusOne), "without its www.");
+        assert_eq!(Source::of_address("https://example.org/a"), None, "a page of nobody's here");
     }
 
     #[test]

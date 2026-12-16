@@ -1,4 +1,3 @@
-use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -7,8 +6,9 @@ use crate::domain::job::Job;
 use crate::net::http::{Response, Url};
 use crate::net::wpa::Network;
 
-/// Why work that a reader waits for brought nothing.
+/// Why work that a reader waits for brought nothing: no network, or nobody left who does it.
 pub const NO_NETWORK: &str = "No Wi-Fi network in reach.";
+pub const NO_WORKER: &str = "The Kindle\u{2019}s work on the network has ended. Restart it.";
 
 /// What a piece of work on the network has the shell do next.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,18 +75,4 @@ pub trait Work {
 
     /// Gives up what is still to come of an order.
     fn stop(&mut self, _order: &Order) {}
-}
-
-impl<W: Work + ?Sized> Work for Box<W> {
-    fn step(&mut self, outcome: Outcome) -> Vec<Step> {
-        (**self).step(outcome)
-    }
-
-    fn take(&mut self, order: &Order, list: &str) -> bool {
-        (**self).take(order, list)
-    }
-
-    fn stop(&mut self, order: &Order) {
-        (**self).stop(order);
-    }
 }

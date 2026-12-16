@@ -54,32 +54,28 @@ fn serve(port: File, messages: &Sender<Message>) -> bool {
     for line in BufReader::new(&port).lines() {
         let Ok(line) = line else { return true };
         let mut replies = BufWriter::new(&port);
-        let request = Request::parse(&line);
-        if let Some(Request::Input(input)) = request {
-            let (taken, held) = mpsc::channel::<()>();
-            if messages.send(Message::Input(input, taken)).is_err() {
-                return false;
+        let mut answer = |verdict| writeln!(replies, "{}", Reply::Verdict(verdict));
+        // How the answer was written, and what the main loop is handed once it is sent.
+        let (written, message) = match Request::parse(&line) {
+            Some(Request::Input(input)) => {
+                let (taken, held) = mpsc::channel::<()>();
+                if messages.send(Message::Input(input, taken)).is_err() {
+                    return false;
+                }
+                // The input is answered once the interface has taken it and let go of its end, with what it changed shown.
+                let _ = held.recv();
+                (answer(Verdict::Taken), None)
             }
-            // The input is answered once the interface has taken it and let go of its end, with what it changed shown.
-            let _ = held.recv();
-        }
-        let written = match request {
-            Some(Request::End(_) | Request::Input(_) | Request::Fetch) => {
-                writeln!(replies, "{}", Reply::Verdict(Verdict::Taken))
-            }
-            Some(Request::Shell(command)) => run(command, &mut replies),
-            None => writeln!(replies, "{}", Reply::Verdict(Verdict::Refused)),
+            Some(Request::Shell(command)) => (run(command, &mut replies), Some(Message::Request)),
+            Some(Request::Fetch) => (answer(Verdict::Taken), Some(Message::Fetch)),
+            Some(Request::End(ending)) => (answer(Verdict::Taken), Some(Message::End(ending))),
+            None => (answer(Verdict::Refused), Some(Message::Request)),
         };
         let sent = written.and_then(|()| replies.flush());
-        let message = match request {
-            Some(Request::End(ending)) => Some(Message::End(ending)),
-            Some(Request::Fetch) => Some(Message::Fetch),
-            Some(Request::Shell(_)) | None => Some(Message::Request),
-            Some(Request::Input(_)) => None,
-        };
         // A session that is ending answers nothing more: its answer would be taken for the next session's.
+        let is_over = matches!(message, Some(Message::End(_)));
         let is_gone = message.is_some_and(|message| messages.send(message).is_err());
-        if is_gone || matches!(request, Some(Request::End(_))) {
+        if is_gone || is_over {
             return false;
         }
         if sent.is_err() {
@@ -97,4 +93,66 @@ fn run(command: &str, replies: &mut impl Write) -> io::Result<()> {
         writeln!(replies, "{}", Reply::Output(line))?;
     }
     writeln!(replies, "{}", Reply::Verdict(Verdict::of_status(output.status.code())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{ErrorKind, Read};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc::Receiver;
+    use std::thread::JoinHandle;
+    use voyagex_funcore::session::Ending;
+
+    /// The host's end of a port that is served, with what the main loop is handed and whether the console goes on.
+    fn served() -> (UnixStream, Receiver<Message>, JoinHandle<bool>) {
+        let (host, port) = UnixStream::pair().expect("a pair of sockets");
+        let (sender, messages) = mpsc::channel();
+        let console = thread::spawn(move || serve(File::from(OwnedFd::from(port)), &sender));
+        (host, messages, console)
+    }
+
+    fn answer(host: &UnixStream, lines: usize) -> Vec<String> {
+        BufReader::new(host).lines().take(lines).map(|line| line.expect("a line")).collect()
+    }
+
+    #[test]
+    fn requests_are_answered_and_handed_on() {
+        let (mut host, messages, console) = served();
+        let mut ask = |line: &str, lines: usize| {
+            writeln!(host, "{line}").expect("a request is sent");
+            (answer(&host, lines), messages.recv().expect("a message"))
+        };
+        assert!(matches!(ask("fetch", 1), (told, Message::Fetch) if told == ["ok"]));
+        assert!(
+            matches!(ask("sh echo one; echo two >&2; exit 3", 3), (told, Message::Request) if told == ["|one", "|two", "failed 3"])
+        );
+        assert!(matches!(ask("halt", 1), (told, Message::Request) if told == ["unknown command"]));
+        drop(host);
+        assert!(console.join().expect("the console ends"), "a host that leaves may come again");
+    }
+
+    #[test]
+    fn input_is_answered_once_it_is_taken() {
+        let (mut host, messages, _console) = served();
+        writeln!(host, "tap 1 2").expect("a request is sent");
+        let Ok(Message::Input(_, taken)) = messages.recv() else { panic!("an input") };
+        host.set_nonblocking(true).expect("a socket that does not wait");
+        assert_eq!(host.read(&mut [0; 8]).expect_err("no answer yet").kind(), ErrorKind::WouldBlock);
+        host.set_nonblocking(false).expect("a socket that waits");
+        drop(taken);
+        assert_eq!(answer(&host, 1), ["ok"]);
+    }
+
+    #[test]
+    fn nothing_is_answered_after_the_end() {
+        let (mut host, messages, console) = served();
+        write!(host, "restart\nfetch\n").expect("two requests are sent");
+        assert!(!console.join().expect("the console ends"));
+        assert!(matches!(messages.recv(), Ok(Message::End(Ending::Restart))));
+        let mut told = String::new();
+        host.read_to_string(&mut told).expect("what the port was sent");
+        assert_eq!((told.as_str(), messages.try_iter().count()), ("ok\n", 0));
+    }
 }

@@ -1,3 +1,4 @@
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -12,7 +13,6 @@ use crate::domain::library::{Index, Section};
 use crate::domain::power::Supply;
 use crate::domain::settings::{EFFORTS, Language, Settings, Theme};
 use crate::domain::sources::{Kind, Source};
-use crate::net::http::Url;
 use crate::net::wpa::{Network, Seen};
 use crate::session::{self, Ending};
 use crate::ui::screens::listing;
@@ -148,16 +148,7 @@ fn grouped(group: &str, rows: impl Iterator<Item = (Row, Act)>) -> impl Iterator
 
 /// The source whose list lies at an address.
 fn source_of(list: &str) -> Source {
-    Url::parse(list).and_then(|url| Source::of_page(&url)).unwrap_or(Source::Typewriter)
-}
-
-/// What an archive's lists hold, as a reader is told it.
-fn pieces(source: Source) -> &'static str {
-    match source {
-        Source::HackerNews => "stories",
-        Source::TextFiles => "texts",
-        _ => "articles",
-    }
+    Source::of_address(list).unwrap_or(Source::Typewriter)
 }
 
 impl Facts<'_> {
@@ -172,11 +163,14 @@ impl Facts<'_> {
         (listing::article(&self.index.entries[at]), Act::Read(at))
     }
 
-    /// The place in the index of the article a line of a list leads to.
-    pub fn article_of(&self, line: &Line) -> Option<usize> {
-        let key = line.key();
-        let key = self.feeds.article(&key);
-        self.index.entries.iter().position(|entry| entry.key == key)
+    /// The places of the articles in the index, by their keys.
+    pub fn places(&self) -> BTreeMap<&str, usize> {
+        self.index.entries.iter().enumerate().rev().map(|(at, entry)| (entry.key.as_str(), at)).collect()
+    }
+
+    /// The place among these of the article a line of a list leads to.
+    pub fn article_of(&self, line: &Line, places: &BTreeMap<&str, usize>) -> Option<usize> {
+        places.get(self.feeds.article(&line.key())).copied()
     }
 
     /// The keys of all that a page could show by now, in its order: what opens when it is tapped.
@@ -187,11 +181,21 @@ impl Facts<'_> {
                 delivered.map(|entry| entry.key.clone()).collect()
             }
             Page::Shelf(_) => {
-                let opens = |line: &&Line| !line.is_shelf && (!line.is_story() || self.article_of(line).is_some());
+                let places = self.places();
+                let opens =
+                    |line: &&Line| !line.is_shelf && (!line.is_story() || self.article_of(line, &places).is_some());
                 self.newer.unwrap_or(self.shelf).lines.iter().filter(opens).map(Line::key).collect()
             }
             _ => Vec::new(),
         }
+    }
+
+    /// Those of them that the page does not show yet.
+    pub fn unshown(&self, page: &Page) -> Vec<String> {
+        let shown: BTreeSet<&str> = self.shown.iter().map(String::as_str).collect();
+        let mut keys = self.openable(page);
+        keys.retain(|key| !shown.contains(key.as_str()));
+        keys
     }
 
     /// The rows of the section that is open: what comes by itself, by its date, under the article to go on with; or the archives over what was opened from them.
@@ -199,8 +203,8 @@ impl Facts<'_> {
         let (entries, section) = (&self.index.entries, self.settings.section);
         match section {
             Section::Magazines => {
-                let begun = self.index.begun(section);
-                let held = self.shown.iter().filter_map(|key| entries.iter().position(|entry| entry.key == *key));
+                let (begun, places) = (self.index.begun(section), self.places());
+                let held = self.shown.iter().filter_map(|key| places.get(key.as_str()).copied());
                 let held = held.filter(|at| Some(*at) != begun).map(|at| self.article(at));
                 grouped(BEGUN, begun.into_iter().map(|at| self.article(at))).chain(grouped(LATEST, held)).collect()
             }
@@ -231,6 +235,7 @@ impl Facts<'_> {
             })
             .collect();
         let (opened, added) = self.shown.split_at(self.opened.min(self.shown.len()));
+        let (opened, places) = (opened.iter().collect::<BTreeSet<_>>(), self.places());
         let first = lines.iter().filter(|(_, key, line)| line.is_shelf || opened.contains(key));
         let then = added.iter().filter_map(|key| lines.iter().find(|(_, known, _)| known == key));
         let mut before = "";
@@ -240,7 +245,7 @@ impl Facts<'_> {
                 let further = (archive::title(line), line.url.clone());
                 let trail = trail.iter().cloned().chain([further]).collect();
                 (Row { said: line.said.clone(), ..Row::new(&line.title, "") }, Act::Open(Page::Shelf(trail)))
-            } else if let Some(at) = self.article_of(line) {
+            } else if let Some(at) = self.article_of(line, &places) {
                 self.article(at)
             } else {
                 // Who wrote a piece that its list does not say it of may stand on its page.
@@ -279,7 +284,7 @@ impl Facts<'_> {
                     (list.open(source, self.feeds).count(), list.lines.iter().filter(|line| line.is_story()).count());
                 match open {
                     0 => "Fetching the list".into(),
-                    open => format!("Fetching {}, {} of {all}", pieces(source), all - open),
+                    open => format!("Fetching {}, {} of {all}", source.pieces(), all - open),
                 }
             }
             Job::Fetch(Order::Piece(..)) => "Fetching this text".into(),
@@ -379,7 +384,7 @@ impl Page {
 
     /// The row of state of a page whose rows come over the network; none for any other.
     pub fn status(&self, facts: &Facts) -> Option<Status> {
-        let new = facts.openable(self).iter().filter(|key| !facts.shown.contains(key)).count();
+        let new = facts.unshown(self).len();
         if new > 0 {
             return Some(Status::new(&format!("{new} new"), "Show", Act::Show));
         }
@@ -393,7 +398,7 @@ impl Page {
                 Some(facts.state(is_its).unwrap_or_else(|| {
                     let job = Job::Fetch(Order::List { url: url.into(), is_new: true });
                     match facts.newer.unwrap_or(facts.shelf).fetched {
-                        0 => Status::new(&format!("No {} yet", pieces(source_of(url))), "Fetch now", Act::Run(job)),
+                        0 => Status::new(&format!("No {} yet", source_of(url).pieces()), "Fetch now", Act::Run(job)),
                         fetched => {
                             Status::new(&format!("List from {}", facts.clock(fetched)), "Refresh", Act::Run(job))
                         }

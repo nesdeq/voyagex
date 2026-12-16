@@ -1,4 +1,5 @@
 use alloc::vec;
+use alloc::vec::Vec;
 
 use crate::gfx::WHITE;
 use crate::gfx::picture::Picture;
@@ -7,9 +8,9 @@ use crate::gfx::picture::Picture;
 const PARTS: u32 = 16;
 
 /// The samples of a line of `from` that the sample at a place of a line of `to` covers, each with how much of it, in parts of which `from` are the whole.
-fn covered(place: usize, from: usize, to: usize) -> impl Iterator<Item = (usize, u32)> {
+fn covered(place: usize, from: usize, to: usize) -> Vec<(usize, u32)> {
     let (start, end) = (place * from, (place + 1) * from);
-    (start / to..end.div_ceil(to)).map(move |at| (at, (((at + 1) * to).min(end) - (at * to).max(start)) as u32))
+    (start / to..end.div_ceil(to)).map(|at| (at, (((at + 1) * to).min(end) - (at * to).max(start)) as u32)).collect()
 }
 
 /// The picture at another size: each pixel the mean of the part of the picture it covers.
@@ -18,19 +19,20 @@ pub fn scale(picture: &Picture, width: usize, height: usize) -> Picture {
     if from_width == 0 || from_height == 0 {
         return Picture::new(width, height, WHITE);
     }
+    let columns: Vec<Vec<(usize, u32)>> = (0..width).map(|x| covered(x, from_width, width)).collect();
     let mut across = vec![0u16; width * from_height];
     for (row, means) in picture.pixels().chunks(from_width).zip(across.chunks_mut(width.max(1))) {
-        for (x, mean) in means.iter_mut().enumerate() {
-            let sum: u32 = covered(x, from_width, width).map(|(at, part)| part * u32::from(row[at])).sum();
+        for (mean, samples) in means.iter_mut().zip(&columns) {
+            let sum: u32 = samples.iter().map(|(at, part)| part * u32::from(row[*at])).sum();
             *mean = ((sum * PARTS + from_width as u32 / 2) / from_width as u32) as u16;
         }
     }
     let whole = from_height as u32 * PARTS;
     let mut pixels = vec![0; width * height];
     for (y, row) in pixels.chunks_mut(width.max(1)).enumerate() {
+        let samples = covered(y, from_height, height);
         for (x, pixel) in row.iter_mut().enumerate() {
-            let sum: u32 =
-                covered(y, from_height, height).map(|(at, part)| part * u32::from(across[at * width + x])).sum();
+            let sum: u32 = samples.iter().map(|(at, part)| part * u32::from(across[at * width + x])).sum();
             *pixel = ((sum + whole / 2) / whole) as u8;
         }
     }

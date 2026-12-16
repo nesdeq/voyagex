@@ -6,6 +6,8 @@ use crate::base::time::Zone;
 use crate::domain::library::Section;
 use crate::domain::power::{BOOT_LIGHT, MOST_LIGHT};
 
+/// The path in the home of the settings.
+pub const SETTINGS: &str = "state/settings";
 const THEME: &str = "theme";
 const SIZE: &str = "size";
 const LIGHT: &str = "light";

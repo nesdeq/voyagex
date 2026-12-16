@@ -11,7 +11,7 @@ const ABS_MT_TRACKING_ID: u16 = 0x39;
 
 /// A touch that ends this near to where it began is a tap: 9 mm at 300 pixels an inch.
 const TAP_REACH: i64 = 106;
-/// A squeeze of a page key shows up as a touch that ends within 5 pixels of the panel's left or right edge.
+/// A tap that ends this near to the panel's left or right edge is a squeeze of a page key, whose touch ends within 5 pixels of it (measured).
 const EDGE: i32 = 16;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

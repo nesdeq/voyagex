@@ -48,7 +48,7 @@ impl Line {
 
     /// Whether it is a piece of somebody else's, of which only its page tells whether it can be read; a text and a thread of the archive's own can.
     pub fn is_story(&self) -> bool {
-        let owner = Url::parse(&self.url).and_then(|url| Source::of_page(&url));
+        let owner = Source::of_address(&self.url);
         !self.is_shelf && !matches!(owner, Some(Source::TextFiles | Source::HackerNews))
     }
 
@@ -131,13 +131,9 @@ impl Shelf {
     }
 }
 
-fn source(url: &str) -> Option<Source> {
-    Url::parse(url).and_then(|url| Source::of_page(&url))
-}
-
 /// Whether the list of an address is another every hour, so that the one that is kept only stands in for it.
 pub fn is_live(url: &str) -> bool {
-    source(url) == Some(Source::HackerNews)
+    Source::of_address(url) == Some(Source::HackerNews)
 }
 
 /// The path from the home at which the shelf of an address is kept.
@@ -147,7 +143,7 @@ pub fn path(url: &str) -> String {
 
 /// The name of the shelf a line leads to: the line's, but as its path writes it where the line only says that there is more.
 pub fn title(line: &Line) -> String {
-    if source(&line.url) != Some(Source::Typewriter) {
+    if Source::of_address(&line.url) != Some(Source::Typewriter) {
         return line.title.clone();
     }
     let path = Url::parse(&line.url).map_or(String::new(), |url| url.path);

@@ -5,7 +5,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fs, io};
 
 use voyagex_funcore::domain::power::GOVERNOR;
-use voyagex_funcore::domain::settings::Theme;
+use voyagex_funcore::domain::settings::{SETTINGS, Theme};
+use voyagex_funcore::domain::work::NO_WORKER;
 use voyagex_funcore::domain::{edition, library};
 use voyagex_funcore::gfx::WHITE;
 use voyagex_funcore::gfx::face::{self, Fonts};
@@ -21,7 +22,6 @@ use crate::worker::Ask;
 use crate::{Message, console, input, power, storage, sys, worker};
 
 const KERNEL_RELEASE: &str = "/proc/sys/kernel/osrelease";
-const NO_WORKER: &str = "The Kindle\u{2019}s work on the network has ended. Restart it.";
 
 /// The text of a file in the home, empty where it is not read.
 fn text(path: &str) -> String {
@@ -151,7 +151,7 @@ pub fn run() -> io::Result<Ending> {
     println!("{geometry}");
     let hyphen = |name: &str| text(&format!("{}/{name}", session::HYPHEN));
     let setup = Setup {
-        settings: &text(session::SETTINGS),
+        settings: &text(SETTINGS),
         index: &text(library::INDEX),
         edition: &text(edition::LAST),
         patterns: &hyphen(session::PATTERNS),

@@ -3,8 +3,8 @@ mod tables;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::codec::Flaw;
 use crate::codec::bytes::{le16, le32};
+use crate::codec::{Flaw, HELD_MOST};
 use tables::{FIRST, OTHERS, SUBMODES, TOKENS, UPDATES};
 
 const CONTAINER: &[u8] = b"RIFF";
@@ -532,7 +532,7 @@ fn frame(data: &[u8]) -> Result<(usize, usize, Vec<u8>), Flaw> {
     }
     let (across, down) = (width.div_ceil(MACRO), height.div_ceil(MACRO));
     // A header may claim any size: a macroblock's modes take two bits at least.
-    if across * down > data.len().saturating_mul(4) {
+    if across * down > data.len().saturating_mul(4).min(HELD_MOST / (MACRO * MACRO)) {
         return Err(Flaw);
     }
     let (modes, rest) = data[FRAME_HEAD..].split_at_checked((tag >> 5) as usize).ok_or(Flaw)?;
@@ -728,6 +728,9 @@ mod tests {
         let mut vast = file.to_vec();
         vast[26..30].fill(0xFF);
         assert_eq!(decode(&vast), Err(Flaw), "16383 by 16383 pixels in a thousand bytes");
+        vast.resize(1 << 20, 0);
+        vast[16..20].copy_from_slice(&(1u32 << 20).to_le_bytes());
+        assert_eq!(decode(&vast), Err(Flaw), "nor are as many held of a file that is long enough for them");
     }
 
     #[test]

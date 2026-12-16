@@ -28,6 +28,12 @@ impl Shape<'_> {
         width.div_ceil(2)
     }
 
+    /// The cover of a shape of this width from how far each of its pixels is covered, rows from the top.
+    pub fn pack(width: usize, levels: &[u8]) -> Vec<u8> {
+        let byte = |pair: &[u8]| pair[0] << 4 | pair.get(1).unwrap_or(&0);
+        levels.chunks(width).flat_map(|row| row.chunks(2).map(byte)).collect()
+    }
+
     fn cover_at(&self, x: usize, y: usize) -> u8 {
         let byte = self.cover[y * Self::row_bytes(self.width) + x / 2];
         if x.is_multiple_of(2) { byte >> 4 } else { byte & 0x0F }
@@ -177,6 +183,16 @@ mod tests {
         assert_eq!(picture.pixels(), [0, 255, 170], "full cover is ink, none leaves the ground, a third is a third");
         picture.cover(2, 0, &shape, BLACK);
         assert_eq!(picture.pixels()[2], 0, "a shape that leaves the picture is cut, not wrapped");
+    }
+
+    #[test]
+    fn packed_levels_read_back() {
+        let levels: Vec<u8> = (1..=15).collect();
+        let cover = Shape::pack(5, &levels);
+        let shape = Shape { width: 5, height: 3, cover: &cover };
+        assert_eq!(cover.len(), 3 * Shape::row_bytes(5), "each row a whole number of bytes");
+        let read: Vec<u8> = (0..15).map(|pixel| shape.cover_at(pixel % 5, pixel / 5)).collect();
+        assert_eq!(read, levels);
     }
 
     #[test]

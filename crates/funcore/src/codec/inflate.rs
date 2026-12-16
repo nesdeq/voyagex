@@ -19,25 +19,20 @@ const DISTANCE_EXTRA_BITS: [u32; 30] =
 /// The order a dynamic block lists the lengths of its code-length codes in.
 const CODE_LENGTH_ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
 
-/// The bytes of a DEFLATE stream (RFC 1951).
-pub fn inflate(stream: &[u8]) -> Result<Vec<u8>, Flaw> {
-    read(stream).map(|(bytes, _)| bytes)
-}
-
-/// The bytes of a zlib stream (RFC 1950), checked against its Adler-32.
-pub fn unzlib(stream: &[u8]) -> Result<Vec<u8>, Flaw> {
+/// The bytes of a zlib stream (RFC 1950), checked against its Adler-32; one of more than `most` is refused.
+pub fn unzlib(stream: &[u8], most: usize) -> Result<Vec<u8>, Flaw> {
     let [method, flags, body @ ..] = stream else { return Err(Flaw) };
     let has_dictionary = flags & 0x20 != 0;
     if method & 0x0F != 8 || (u16::from(*method) << 8 | u16::from(*flags)) % 31 != 0 || has_dictionary {
         return Err(Flaw);
     }
-    let (bytes, used) = read(body)?;
+    let (bytes, used) = read(body, most)?;
     let sum = body.get(used..used + 4).ok_or(Flaw)?;
     (sum == adler32(&bytes).to_be_bytes()).then_some(bytes).ok_or(Flaw)
 }
 
-/// The bytes of a gzip file's one member (RFC 1952), checked against its CRC-32 and length.
-pub fn gunzip(file: &[u8]) -> Result<Vec<u8>, Flaw> {
+/// The bytes of a gzip file's one member (RFC 1952), checked against its CRC-32 and length; one of more than `most` is refused.
+pub fn gunzip(file: &[u8], most: usize) -> Result<Vec<u8>, Flaw> {
     const HAS_HEADER_SUM: u8 = 0x02;
     const HAS_EXTRA: u8 = 0x04;
     const HAS_NAME: u8 = 0x08;
@@ -57,26 +52,29 @@ pub fn gunzip(file: &[u8]) -> Result<Vec<u8>, Flaw> {
     if flags & HAS_HEADER_SUM != 0 {
         rest = rest.get(2..).ok_or(Flaw)?;
     }
-    let (bytes, used) = read(rest)?;
+    let (bytes, used) = read(rest, most)?;
     let trailer = rest.get(used..used + 8).ok_or(Flaw)?;
     let is_whole = trailer[..4] == crc32(&bytes).to_le_bytes() && trailer[4..] == (bytes.len() as u32).to_le_bytes();
     is_whole.then_some(bytes).ok_or(Flaw)
 }
 
-/// The stream's bytes and how many bytes of the stream they took.
-fn read(stream: &[u8]) -> Result<(Vec<u8>, usize), Flaw> {
+/// The bytes of a DEFLATE stream (RFC 1951), at most so many, and how many bytes of the stream they took.
+fn read(stream: &[u8], most: usize) -> Result<(Vec<u8>, usize), Flaw> {
     let mut bits = Bits { bytes: stream, at: 0, held: 0, count: 0 };
     let mut bytes = Vec::new();
     loop {
         let is_last = bits.take(1)? == 1;
         match bits.take(2)? {
             0 => stored(&mut bits, &mut bytes)?,
-            1 => coded(&mut bits, &mut bytes, &Code::fixed_literals()?, &Code::fixed_distances()?)?,
+            1 => coded(&mut bits, &mut bytes, &Code::fixed_literals()?, &Code::fixed_distances()?, most)?,
             2 => {
                 let (literals, distances) = dynamic(&mut bits)?;
-                coded(&mut bits, &mut bytes, &literals, &distances)?;
+                coded(&mut bits, &mut bytes, &literals, &distances, most)?;
             }
             _ => return Err(Flaw),
+        }
+        if bytes.len() > most {
+            return Err(Flaw);
         }
         if is_last {
             return Ok((bytes, bits.at));
@@ -209,9 +207,12 @@ fn dynamic(bits: &mut Bits) -> Result<(Code, Code), Flaw> {
     Ok((Code::new(&lengths[..literals])?, Code::new(&lengths[literals..])?))
 }
 
-/// One block of literals and of copies from what came before.
-fn coded(bits: &mut Bits, bytes: &mut Vec<u8>, literals: &Code, distances: &Code) -> Result<(), Flaw> {
+/// One block of literals and of copies from what came before, until there are more than `most` bytes in all.
+fn coded(bits: &mut Bits, bytes: &mut Vec<u8>, literals: &Code, distances: &Code, most: usize) -> Result<(), Flaw> {
     loop {
+        if bytes.len() > most {
+            return Err(Flaw);
+        }
         let symbol = literals.decode(bits)?;
         if symbol < END_OF_BLOCK {
             bytes.push(symbol as u8);
@@ -265,6 +266,10 @@ mod tests {
         40, 74, 77, 76, 41, 86, 40, 201, 72, 85, 72, 75, 77, 77, 41, 6, 0, 222, 177, 130, 242, 23, 0, 0, 0,
     ];
 
+    fn inflate(stream: &[u8]) -> Result<Vec<u8>, Flaw> {
+        read(stream, usize::MAX).map(|(bytes, _)| bytes)
+    }
+
     #[test]
     fn stored_block() {
         let plain = PHRASE.repeat(3);
@@ -293,14 +298,20 @@ mod tests {
 
     #[test]
     fn wrappers_check_their_sums() {
-        assert_eq!(unzlib(&ZLIB).as_deref(), Ok(&b"voyagex"[..]), "a zlib stream");
-        assert_eq!(gunzip(&GZIP).as_deref(), Ok(&b"voyagex reads the feeds"[..]), "a gzip file with a name");
+        assert_eq!(unzlib(&ZLIB, 7).as_deref(), Ok(&b"voyagex"[..]), "a zlib stream");
+        assert_eq!(gunzip(&GZIP, 23).as_deref(), Ok(&b"voyagex reads the feeds"[..]), "a gzip file with a name");
         let mut bent = ZLIB;
         bent[14] ^= 1;
-        assert_eq!(unzlib(&bent), Err(Flaw), "a wrong Adler-32 is refused");
+        assert_eq!(unzlib(&bent, 7), Err(Flaw), "a wrong Adler-32 is refused");
         let mut bent = GZIP;
         bent[44] ^= 1;
-        assert_eq!(gunzip(&bent), Err(Flaw), "a wrong CRC-32 is refused");
+        assert_eq!(gunzip(&bent, 23), Err(Flaw), "a wrong CRC-32 is refused");
+    }
+
+    #[test]
+    fn streams_that_unpack_to_too_much_refused() {
+        assert_eq!((unzlib(&ZLIB, 6), gunzip(&GZIP, 22)), (Err(Flaw), Err(Flaw)), "a byte more than the most");
+        assert_eq!(read(&[1, 3, 0, 252, 255, 1, 2, 3], 2), Err(Flaw), "a stored block too");
     }
 
     #[test]

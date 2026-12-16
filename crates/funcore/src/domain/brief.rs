@@ -4,7 +4,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::domain::job::Job;
-use crate::domain::library;
+use crate::domain::library::{self, AUTHOR, File, PUBLICATION, PUBLISHED, SOURCE, TITLE};
 use crate::domain::settings::{Language, Settings};
 use crate::domain::work::{NO_NETWORK, Outcome, Step, Work};
 use crate::format::json::{self, Value};
@@ -106,14 +106,15 @@ pub fn models(answer: &str) -> Vec<String> {
 
 /// The headers and the body of the request for a brief of an article's file, with the owner's key.
 pub fn request(key: &str, settings: &Settings, article: &str) -> (Vec<(String, String)>, Vec<u8>) {
-    let (fields, text) = library::split(article).unwrap_or_default();
-    let field = |name: &str| fields.iter().find(|(key, _)| *key == name).map_or("", |(_, value)| value);
-    let source = if field("publication").is_empty() { field("source") } else { field("publication") };
+    let article = File::parse(article).unwrap_or_default();
+    let told = |name: &str| article.field(name);
+    let source = if told(PUBLICATION).is_empty() { told(SOURCE) } else { told(PUBLICATION) };
     let input = format!(
-        "Title: {}\nAuthor: {}\nSource: {source}\nPublished: {}\n\n{text}",
-        field("title"),
-        field("author"),
-        field("published")
+        "Title: {}\nAuthor: {}\nSource: {source}\nPublished: {}\n\n{}",
+        told(TITLE),
+        told(AUTHOR),
+        told(PUBLISHED),
+        article.body
     );
     let format = Value::object([
         ("type", Value::text("json_schema")),
@@ -161,8 +162,8 @@ pub fn brief(status: u16, answer: &str, settings: &Settings, article: &str) -> R
         }
     }
     let parts = written.and_then(json::parse).ok_or(EMPTY)?;
-    let (_, text) = library::split(article).unwrap_or_default();
-    let article: Vec<String> = markdown::parse(text).into_iter().map(|block| block.text).collect();
+    let article = File::parse(article).unwrap_or_default();
+    let article: Vec<String> = markdown::parse(article.body).into_iter().map(|block| block.text).collect();
     let headings = usize::from(settings.language == Language::German);
     let mut markdown = String::new();
     for (field, heading, set) in PARTS {
@@ -437,7 +438,7 @@ mod tests {
             ["gpt-7-luna", "gpt-6.3-astra", "gpt-6.1-sol", "gpt-6.1-terra"],
             "from version 6 on, the newest first, a version's models by name; no other kind of id"
         );
-        assert_eq!(models("not JSON"), [] as [&str; 0]);
+        assert!(models("not JSON").is_empty());
 
         let mut asked = Models::new("sk-test\n");
         assert_eq!(asked.step(Outcome::Begun).last(), Some(&Step::Join));

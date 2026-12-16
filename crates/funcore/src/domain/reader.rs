@@ -175,12 +175,11 @@ fn is_void(name: &str) -> bool {
 
 /// Whether one of an element's classes begins with one of these words.
 fn has_class(attributes: &str, begins: &[&str]) -> bool {
-    let class = html::attribute(attributes, "class").unwrap_or_default();
-    class.split_whitespace().any(|word| begins.iter().any(|begin| word.starts_with(begin)))
+    html::has_class(attributes, |class| begins.iter().any(|begin| class.starts_with(begin)))
 }
 
 fn is_hidden(attributes: &str) -> bool {
-    html::attribute(attributes, "class").is_some_and(|class| class.split_whitespace().any(|word| word == HIDDEN))
+    html::has_class(attributes, |class| class == HIDDEN)
 }
 
 /// The place of the innermost element that holds the share of the page's words in paragraphs an article has.

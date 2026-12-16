@@ -7,7 +7,7 @@ use ab_glyph_rasterizer::{Point, Rasterizer, point};
 use rustybuzz::ttf_parser::{GlyphId, OutlineBuilder, Tag};
 use rustybuzz::{Feature, UnicodeBuffer, Variation};
 use voyagex_funcore::domain::settings::{SIZES, Theme};
-use voyagex_funcore::gfx::face::{self, Face, PIXELS_PER_INCH};
+use voyagex_funcore::gfx::face::{self, Face, PIXELS_PER_INCH, POINTS_PER_INCH};
 use voyagex_funcore::gfx::font::{self, Drawn, PIXEL};
 use voyagex_funcore::gfx::picture::{FULL_COVER, Shape};
 use voyagex_funcore::ui::look::Type;
@@ -22,7 +22,6 @@ const OPTICAL_SIZE: Tag = Tag::from_bytes(b"opsz");
 const REGULAR: f32 = 400.0;
 const BOLD: f32 = 700.0;
 const BLACK: f32 = 900.0;
-const POINTS_PER_INCH: f32 = 72.0;
 /// The features that join or swap glyphs, switched off where two characters are shaped to find their kerning.
 const JOINING_FEATURES: [&[u8; 4]; 4] = [b"liga", b"clig", b"dlig", b"calt"];
 /// The characters that are kerned: Latin and the typographic punctuation; the pairs of every other letter would double the strikes.
@@ -79,7 +78,7 @@ pub fn bake(root: &Path) -> io::Result<()> {
 /// A strike's file for the font at an em of this many pixels.
 fn strike(data: &[u8], weight: Option<f32>, face: Face, em: u16) -> Option<Vec<u8>> {
     let mut font = rustybuzz::Face::from_slice(data, 0)?;
-    let points = f32::from(em) * POINTS_PER_INCH / PIXELS_PER_INCH as f32;
+    let points = f32::from(em) * POINTS_PER_INCH as f32 / PIXELS_PER_INCH as f32;
     let axes = [(OPTICAL_SIZE, Some(points)), (WEIGHT, weight)];
     let variations: Vec<Variation> =
         axes.into_iter().filter_map(|(tag, value)| Some(Variation { tag, value: value? })).collect();
@@ -154,12 +153,11 @@ fn draw(font: &rustybuzz::Face, character: char, glyph: GlyphId, advance: i32, s
         at: point(0.0, 0.0),
     };
     font.outline_glyph(glyph, &mut outline);
-    let row_bytes = Shape::row_bytes(width);
-    let mut cover = vec![0u8; row_bytes * height];
-    outline.rasterizer.for_each_pixel_2d(|x, y, alpha| {
-        let level = (alpha.clamp(0.0, 1.0) * f32::from(FULL_COVER)).round() as u8;
-        cover[y as usize * row_bytes + x as usize / 2] |= if x % 2 == 0 { level << 4 } else { level };
+    let mut levels = vec![0u8; width * height];
+    outline.rasterizer.for_each_pixel(|pixel, alpha| {
+        levels[pixel] = (alpha.clamp(0.0, 1.0) * f32::from(FULL_COVER)).round() as u8;
     });
+    let cover = Shape::pack(width, &levels);
     Drawn { character, advance, left: left as i16, top: top as i16, width: width as u16, height: height as u16, cover }
 }
 

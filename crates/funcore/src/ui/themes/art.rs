@@ -1,8 +1,10 @@
+use crate::domain::power::EDITION;
 use crate::gfx::Rect;
 use crate::ui::elements::Canvas;
 
 const NAME: &str = "Voyagex";
 const LINE: &str = "New articles come at half past six.";
+const _: () = assert!(EDITION.0 == 6 && EDITION.1 == 30, "the line names the edition's time");
 
 fn inset(area: &Rect, by: i32) -> Rect {
     Rect { left: area.left + by, top: area.top + by, width: area.width - 2 * by, height: area.height - 2 * by }
@@ -77,16 +79,9 @@ pub fn terminal(canvas: &mut Canvas) {
 pub fn mac(canvas: &mut Canvas) {
     let (look, area, square) = (canvas.look, canvas.area(), canvas.look.smear);
     canvas.fill(&area, look.ground);
-    for y in (0..area.height).step_by(square as usize) {
-        for x in (((y / square) % 2) * square..area.width).step_by(2 * square as usize) {
-            canvas.fill(&Rect { left: x, top: y, width: square, height: square }, look.ink);
-        }
-    }
     let window =
         Rect { left: area.width / 6, top: area.height / 3, width: area.width * 2 / 3, height: area.height / 4 };
-    canvas.fill(&Rect { left: window.left + 2 * square, top: window.top + 2 * square, ..window }, look.ink);
-    canvas.fill(&window, look.ground);
-    canvas.picture.frame(&window, square, look.ink);
+    canvas.desktop(&window);
     canvas.picture.frame(&inset(&window, 2 * square), square, look.ink);
     canvas.centred(look.headline, &window, window.top + window.height / 2, "Good night.");
     canvas.centred(look.label, &window, window.top + window.height * 3 / 4, LINE);

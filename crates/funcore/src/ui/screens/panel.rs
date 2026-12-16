@@ -4,10 +4,8 @@ use alloc::string::String;
 use crate::domain::power;
 use crate::domain::settings::{SIZE_NAMES, SIZES};
 use crate::gfx::Rect;
-use crate::ui::elements::{Canvas, TARGET};
+use crate::ui::elements::{Canvas, HAIRLINE, PAD, TARGET};
 
-const PAD: i32 = 16;
-const LINE: i32 = 2;
 const EDGE: i32 = 6;
 
 /// Where the menu lies, and in it the button of the row of state, the bands that set the light and the text size, and the button that opens the settings.
@@ -62,11 +60,11 @@ fn paint_bar(canvas: &mut Canvas, area: &Rect, name: &str, steps: i32, filled: i
     canvas.fill(area, look.ground);
     canvas.text(look.label, area.left, area.top + canvas.ascent(look.label), name);
     let bar = Rect { top: area.top + area.height / 2, height: area.height / 3, ..*area };
-    canvas.picture.frame(&bar, LINE, look.ink);
+    canvas.picture.frame(&bar, HAIRLINE, look.ink);
     canvas.fill(&Rect { width: filled, ..bar }, look.ink);
     for step in 1..steps {
         let left = bar.width * step / steps;
         let gray = if left < filled { look.ground } else { look.ink };
-        canvas.fill(&Rect { left: bar.left + left, width: LINE, ..bar }, gray);
+        canvas.fill(&Rect { left: bar.left + left, width: HAIRLINE, ..bar }, gray);
     }
 }

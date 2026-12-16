@@ -1,8 +1,8 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::codec::Flaw;
 use crate::codec::bytes::be16;
+use crate::codec::{Flaw, HELD_MOST};
 
 const MARKER: u8 = 0xFF;
 const START_OF_IMAGE: u8 = 0xD8;
@@ -500,7 +500,7 @@ fn frame(body: &[u8], file_bytes: usize) -> Result<Frame, Flaw> {
     let units = (width.div_ceil(BLOCK * across), height.div_ceil(BLOCK * down));
     let blocks = units.0 * across * units.1 * down;
     // A header may claim any size: a block takes at least a bit of the file.
-    if blocks > file_bytes.saturating_mul(u8::BITS as usize) {
+    if blocks > file_bytes.saturating_mul(u8::BITS as usize) || blocks > HELD_MOST / size_of::<[i16; COEFFICIENTS]>() {
         return Err(Flaw);
     }
     Ok(Frame { width, height, components, units, coefficients: vec![0; blocks * COEFFICIENTS] })
@@ -616,7 +616,8 @@ pub fn decode(file: &[u8], least_width: usize) -> Result<(usize, usize, Vec<u8>)
         }
     }
     let frame = read.filter(|_| scans > 0).ok_or(Flaw)?;
-    let count = SCALES.into_iter().find(|count| frame.width * count >= least_width * BLOCK).unwrap_or(BLOCK);
+    let least = least_width.saturating_mul(BLOCK);
+    let count = SCALES.into_iter().find(|count| frame.width * count >= least).unwrap_or(BLOCK);
     Ok(picture(&frame, &tables.quant[frame.components[0].quant], count))
 }
 
@@ -700,6 +701,8 @@ mod tests {
         let mut vast = file.to_vec();
         vast[frame + 5..frame + 9].fill(0xFF);
         assert_eq!(decode(&vast, WIDTH), Err(Flaw), "65535 by 65535 pixels in two thousand bytes");
+        vast.resize(9 << 20, 0);
+        assert_eq!(decode(&vast, WIDTH), Err(Flaw), "nor are as many held of a file that is long enough for them");
         let filled = [&file[..2], &[MARKER, MARKER], &file[2..]].concat();
         assert_eq!(decode(&filled, WIDTH), decode(file, WIDTH), "bytes that fill up to a marker");
     }

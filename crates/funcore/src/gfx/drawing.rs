@@ -122,7 +122,7 @@ fn places<'a>(tokens: &[Token<'a>]) -> (Vec<usize>, Vec<(&'a str, usize)>) {
     for (at, token) in tokens.iter().enumerate() {
         match token {
             Token::Open { name, attributes } => {
-                names.extend(html::pairs(attributes).find(|(key, _)| *key == "id").map(|(_, id)| (id, at)));
+                names.extend(attribute(attributes, "id").map(|id| (id, at)));
                 if HOLDERS.contains(name) {
                     open.push((*name, at));
                 }
@@ -251,7 +251,7 @@ impl Style {
     fn within(&self, attributes: &str) -> Self {
         let mut style = self.clone();
         html::pairs(attributes).for_each(|(key, value)| style.set(key, value));
-        let own = html::pairs(attributes).find(|(key, _)| *key == "style").map_or("", |(_, value)| value);
+        let own = attribute(attributes, "style").unwrap_or_default();
         own.split(';').filter_map(|rule| rule.split_once(':')).for_each(|(key, value)| style.set(key, value));
         style
     }
@@ -309,7 +309,7 @@ impl Drawing<'_> {
         (style, map, clip): (&Style, &Map, &Clip),
         picture: &mut Picture,
     ) {
-        let value = |name: &str| html::pairs(attributes).find(|(key, _)| *key == name).map(|(_, value)| value);
+        let value = |name: &str| attribute(attributes, name);
         let style = style.within(attributes);
         let map = map.after(&value("transform").map_or(Map::SAME, transform));
         let mut clip = clip.clone();
@@ -328,7 +328,7 @@ impl Drawing<'_> {
         let number = |name: &str| value(name).and_then(length).unwrap_or(0.0);
         match name {
             "svg" | "g" | "a" => self.walk(at + 1..self.ends[at], &style, &map, &clip, picture),
-            "path" | "rect" => self.shape(&outlines(name, attributes, &map), &style, &map, &clip, picture),
+            "path" | "rect" => shape(&outlines(name, attributes, &map), &style, &map, &clip, picture),
             "use" => {
                 let target = value("xlink:href").or_else(|| value("href")).and_then(|name| self.named(name, at));
                 if let Some(target) = target
@@ -386,32 +386,6 @@ impl Drawing<'_> {
             mask[y as usize * self.size.0 + x as usize] = (part * f32::from(WHITE) + 0.5) as u8;
         });
         clip.under(bounds, &mask)
-    }
-
-    /// Fills the area within lines, and draws along them.
-    fn shape(&self, lines: &[Line], style: &Style, map: &Map, clip: &Clip, picture: &mut Picture) {
-        let mut lay = |areas: &[&[Point]], is_even_odd: bool, gray: u8, opacity: f32| {
-            let bounds = outline::bounds(areas.iter().flat_map(|area| area.iter()));
-            let mut cover = Cover::new(bounds.meet(&clip.area));
-            areas.iter().for_each(|area| cover.add(area));
-            cover.each(is_even_odd, |x, y, part| clip.lay(picture, x, y, gray, part * opacity));
-        };
-        if let Some(gray) = style.fill {
-            let areas: Vec<&[Point]> = lines.iter().map(|line| line.points.as_slice()).collect();
-            lay(&areas, style.is_even_odd, gray, style.fill_opacity * style.opacity);
-        }
-        if let Some(gray) = style.stroke.filter(|_| style.pen.width > 0.0) {
-            // A line thinner than a pixel would fade on the panel.
-            let growth = map.scale();
-            let pen = Pen {
-                width: (style.pen.width * growth).max(1.0),
-                dashes: style.pen.dashes.iter().map(|dash| dash * growth).collect(),
-                ..style.pen.clone()
-            };
-            let areas: Vec<Vec<Point>> = lines.iter().flat_map(|line| pen.stroke(line)).collect();
-            let areas: Vec<&[Point]> = areas.iter().map(Vec::as_slice).collect();
-            lay(&areas, false, gray, style.stroke_opacity * style.opacity);
-        }
     }
 
     /// Lays a picture whose pixels a map leads to those of the drawing, each as the gray and the cover it stands for.
@@ -476,6 +450,32 @@ impl Drawing<'_> {
         let (gray, opacity) = (style.fill.unwrap_or(style.colour), style.opacity * style.fill_opacity);
         let white = f32::from(WHITE);
         self.image(&set, &map, |light| (gray, opacity * (white - f32::from(light)) / white), clip, picture);
+    }
+}
+
+/// Fills the area within lines, and draws along them.
+fn shape(lines: &[Line], style: &Style, map: &Map, clip: &Clip, picture: &mut Picture) {
+    let mut lay = |areas: &[&[Point]], is_even_odd: bool, gray: u8, opacity: f32| {
+        let bounds = outline::bounds(areas.iter().flat_map(|area| area.iter()));
+        let mut cover = Cover::new(bounds.meet(&clip.area));
+        areas.iter().for_each(|area| cover.add(area));
+        cover.each(is_even_odd, |x, y, part| clip.lay(picture, x, y, gray, part * opacity));
+    };
+    if let Some(gray) = style.fill {
+        let areas: Vec<&[Point]> = lines.iter().map(|line| line.points.as_slice()).collect();
+        lay(&areas, style.is_even_odd, gray, style.fill_opacity * style.opacity);
+    }
+    if let Some(gray) = style.stroke.filter(|_| style.pen.width > 0.0) {
+        // A line thinner than a pixel would fade on the panel.
+        let growth = map.scale();
+        let pen = Pen {
+            width: (style.pen.width * growth).max(1.0),
+            dashes: style.pen.dashes.iter().map(|dash| dash * growth).collect(),
+            ..style.pen.clone()
+        };
+        let areas: Vec<Vec<Point>> = lines.iter().flat_map(|line| pen.stroke(line)).collect();
+        let areas: Vec<&[Point]> = areas.iter().map(Vec::as_slice).collect();
+        lay(&areas, false, gray, style.stroke_opacity * style.opacity);
     }
 }
 
@@ -602,6 +602,9 @@ mod tests {
         let rows = drawn(&image, &none);
         assert_eq!(rows[1], [255, 0, 0, 100, 100, 255, 255, 255]);
         assert_eq!((&rows[0], &rows[2], &rows[3]), (&vec![255; 8], &rows[1], &rows[0]));
+        let photograph = base64::encode(include_bytes!("../../assets/pictures/baseline_444.jpg"));
+        let image = format!("<image width=\"8\" height=\"4\" href=\"data:image/jpeg;base64,{photograph}\"/>");
+        assert!(drawn(&image, &none).concat().iter().any(|pixel| *pixel < 100), "a JPEG is read as well");
     }
 
     #[test]

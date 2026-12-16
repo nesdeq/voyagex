@@ -7,10 +7,10 @@ use core::mem;
 use crate::domain::brief::{self, Models, Request};
 use crate::domain::edition::{self, Fetch, Order};
 use crate::domain::networks::{Join, Scan};
+use crate::domain::settings::SETTINGS;
 use crate::domain::work::{Outcome, Step, Work};
 use crate::domain::{archive, library};
 use crate::net::wpa::Network;
-use crate::session;
 
 const AGAIN: &str = "request not sent: sending it once more";
 
@@ -34,13 +34,18 @@ impl Job {
     pub fn files(&self) -> Vec<String> {
         match self {
             Self::Fetch(order) => {
-                let kept = [edition::FEEDS, session::SETTINGS, library::INDEX].map(String::from);
+                let kept = [edition::FEEDS, SETTINGS, library::INDEX].map(String::from);
                 kept.into_iter().chain(order.list().map(archive::path)).collect()
             }
-            Self::Brief(path) => vec![brief::KEY.into(), session::SETTINGS.into(), path.clone()],
+            Self::Brief(path) => vec![brief::KEY.into(), SETTINGS.into(), path.clone()],
             Self::Scan | Self::Join(_) => Vec::new(),
             Self::Models => vec![brief::KEY.into()],
         }
+    }
+
+    /// The text of the list a fetch names, the last of its files; none where it names no list.
+    fn list(texts: &[String]) -> &str {
+        texts.get(3).map_or("", String::as_str)
     }
 
     /// Whether it is about the same thing as another, of which nothing is to be said any more once it runs.
@@ -58,7 +63,7 @@ impl Job {
         match self {
             Self::Fetch(order) => {
                 let mut fetch = Fetch::new(text(0), text(1), text(2), width);
-                fetch.take(order, text(3));
+                fetch.take(order, Self::list(texts));
                 Box::new(fetch)
             }
             Self::Brief(path) => Box::new(Request::new(text(0), text(1), text(2), path)),
@@ -113,8 +118,7 @@ impl Errands {
     pub fn ask(&mut self, job: &Job, texts: &[String]) {
         let mut place = self.errands.len();
         if let Job::Fetch(order) = job {
-            let list = texts.get(3).map_or("", String::as_str);
-            if self.errands.iter_mut().any(|errand| errand.work.take(order, list)) {
+            if self.errands.iter_mut().any(|errand| errand.work.take(order, Job::list(texts))) {
                 return;
             }
             place = 0;

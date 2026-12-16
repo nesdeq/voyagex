@@ -1,6 +1,8 @@
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::cmp::Ordering;
 
 use crate::base::text;
 use crate::codec::{jpeg, png, webp};
@@ -15,8 +17,18 @@ pub const LIBRARY: &str = "library";
 pub const INDEX: &str = "state/index";
 const ARTICLE: &str = ".md";
 const BRIEF: &str = ".brief.md";
-const LEAD: &str = ".lead.png";
+pub const LEAD: &str = ".lead.png";
 const FENCE: &str = "---";
+/// The fields of an article's front matter.
+pub const TITLE: &str = "title";
+pub const SOURCE: &str = "source";
+pub const AUTHOR: &str = "author";
+pub const PUBLISHED: &str = "published";
+const URL: &str = "url";
+const GUID: &str = "guid";
+const WORDS: &str = "words";
+pub const PUBLICATION: &str = "publication";
+pub const IMAGE: &str = "image";
 const FIELD: char = '\t';
 const HAS_BRIEF: &str = "brief";
 
@@ -140,12 +152,26 @@ pub fn figure(file: &[u8], width: usize) -> Option<Vec<u8>> {
     })
 }
 
-/// An article file's front matter as keys and values, and its body.
-pub fn split(file: &str) -> Option<(Vec<(&str, &str)>, &str)> {
-    let rest = file.strip_prefix(FENCE)?.trim_start_matches('\r').strip_prefix('\n')?;
-    let (front, body) = rest.split_once("\n---")?;
-    let fields = front.lines().filter_map(|line| line.split_once(':')).map(|(key, value)| (key.trim(), value.trim()));
-    Some((fields.collect(), body.trim_start_matches(['\r', '\n'])))
+/// An article's file as it is read: the fields of its front matter, and its body.
+#[derive(Default)]
+pub struct File<'a> {
+    fields: Vec<(&'a str, &'a str)>,
+    pub body: &'a str,
+}
+
+impl<'a> File<'a> {
+    pub fn parse(file: &'a str) -> Option<Self> {
+        let rest = file.strip_prefix(FENCE)?.trim_start_matches('\r').strip_prefix('\n')?;
+        let (front, body) = rest.split_once("\n---")?;
+        let fields = front.lines().filter_map(|line| line.split_once(':'));
+        let fields = fields.map(|(name, value)| (name.trim(), value.trim())).collect();
+        Some(Self { fields, body: body.trim_start_matches(['\r', '\n']) })
+    }
+
+    /// What a field says; nothing where the file has none of the name.
+    pub fn field(&self, name: &str) -> &'a str {
+        self.fields.iter().find(|(known, _)| *known == name).map_or("", |(_, value)| value)
+    }
 }
 
 /// An article on its way into its file.
@@ -181,7 +207,7 @@ impl Article<'_> {
     pub fn file(&self) -> String {
         let line = |text: &str| text.replace(['\n', '\r'], " ");
         let mut front = format!(
-            "{FENCE}\ntitle: {}\nsource: {}\nauthor: {}\npublished: {}\nurl: {}\nguid: {}\nwords: {}\n",
+            "{FENCE}\n{TITLE}: {}\n{SOURCE}: {}\n{AUTHOR}: {}\n{PUBLISHED}: {}\n{URL}: {}\n{GUID}: {}\n{WORDS}: {}\n",
             line(self.title),
             self.source,
             line(self.author),
@@ -191,9 +217,9 @@ impl Article<'_> {
             text::words(self.body),
         );
         if !self.publication.is_empty() {
-            front += &format!("publication: {}\n", line(self.publication));
+            front += &format!("{PUBLICATION}: {}\n", line(self.publication));
         }
-        front.extend(self.image.map(|image| format!("image: {image}\n")));
+        front.extend(self.image.map(|image| format!("{IMAGE}: {image}\n")));
         format!("{front}{FENCE}\n\n{}\n", self.body.trim_end())
     }
 }
@@ -201,17 +227,16 @@ impl Article<'_> {
 impl Entry {
     /// The entry of an article file that was never opened.
     pub fn of_file(path: &str, file: &str) -> Option<Self> {
-        let (fields, _) = split(file)?;
-        let field = |name: &str| fields.iter().find(|(key, _)| *key == name).map_or("", |(_, value)| value).to_string();
+        let file = File::parse(file)?;
         Some(Self {
             path: path.into(),
-            published: field("published"),
-            source: field("source"),
-            title: field("title"),
-            author: field("author"),
-            words: field("words").parse().unwrap_or(0),
-            publication: field("publication"),
-            key: Url::parse(&field("url")).map_or_else(|| path.into(), |url| url.key()),
+            published: file.field(PUBLISHED).into(),
+            source: file.field(SOURCE).into(),
+            title: file.field(TITLE).into(),
+            author: file.field(AUTHOR).into(),
+            words: file.field(WORDS).parse().unwrap_or(0),
+            publication: file.field(PUBLICATION).into(),
+            key: Url::parse(file.field(URL)).map_or_else(|| path.into(), |url| url.key()),
             ..Self::default()
         })
     }
@@ -224,6 +249,11 @@ impl Entry {
     /// What the list is ordered by: the date it is shown with, then the day it came.
     fn dates(&self) -> (&str, &str) {
         (if self.published.is_empty() { self.day() } else { &self.published }, self.day())
+    }
+
+    /// How it stands to another in the list, the newest first.
+    fn order(&self, other: &Self) -> Ordering {
+        other.dates().cmp(&self.dates()).then_with(|| self.title.cmp(&other.title))
     }
 
     /// Where it appeared, as a reader is shown it.
@@ -313,13 +343,9 @@ pub struct Index {
 impl Index {
     /// Reads the index file; a line that is not an entry's is left out.
     pub fn parse(text: &str) -> Self {
-        let mut index = Self { entries: text.lines().filter_map(Entry::parse).collect() };
-        index.sort();
-        index
-    }
-
-    fn sort(&mut self) {
-        self.entries.sort_by(|a, b| b.dates().cmp(&a.dates()).then_with(|| a.title.cmp(&b.title)));
+        let mut entries: Vec<Entry> = text.lines().filter_map(Entry::parse).collect();
+        entries.sort_by(Entry::order);
+        Self { entries }
     }
 
     /// The place of the article to go on with in a section: of those that are begun the one opened last.
@@ -336,21 +362,23 @@ impl Index {
 
     /// The article files among the library's that the index does not know, or whose key it does not.
     pub fn missing<'a>(&self, files: &'a [String]) -> Vec<&'a str> {
-        let is_known = |path: &str| self.entries.iter().any(|entry| entry.path == path && !entry.key.is_empty());
-        files.iter().map(String::as_str).filter(|path| is_article(path) && !is_known(path)).collect()
+        let known = self.entries.iter().filter(|entry| !entry.key.is_empty());
+        let known: BTreeSet<&str> = known.map(|entry| entry.path.as_str()).collect();
+        files.iter().map(String::as_str).filter(|path| is_article(path) && !known.contains(path)).collect()
     }
 
-    /// Takes in an entry in place of the one of its path, of which it keeps how far and when it was read, and puts the newest first.
+    /// Takes in an entry at its place, for the one of its path, of which it keeps how far and when it was read.
     pub fn add(&mut self, entry: Entry) {
         let known = self.entries.iter().position(|known| known.path == entry.path).map(|at| self.entries.remove(at));
         let (progress, opened) = known.map_or((entry.progress, entry.opened), |known| (known.progress, known.opened));
-        self.entries.push(Entry { progress, opened, ..entry });
-        self.sort();
+        let entry = Entry { progress, opened, ..entry };
+        self.entries.insert(self.entries.partition_point(|before| before.order(&entry).is_le()), entry);
     }
 
     /// Drops the entries whose files the library no longer holds.
     pub fn keep(&mut self, files: &[String]) {
-        self.entries.retain(|entry| files.contains(&entry.path));
+        let held: BTreeSet<&str> = files.iter().map(String::as_str).collect();
+        self.entries.retain(|entry| held.contains(entry.path.as_str()));
     }
 }
 
@@ -362,11 +390,12 @@ mod tests {
 
     #[test]
     fn article_file_parts() {
-        let (fields, body) = split(FILE).expect("an article file");
-        assert_eq!(fields[0], ("title", "The Long Way Round"), "the front matter's first field");
-        assert_eq!(fields[4], ("url", "https://example.org/a"), "a value keeps its own colons");
-        assert_eq!(body, "First paragraph.\n\nSecond.\n", "the body begins after the fence");
-        assert_eq!(split("No front matter."), None, "a file without the fence is no article");
+        let file = File::parse(FILE).expect("an article file");
+        assert_eq!(file.field(TITLE), "The Long Way Round", "the front matter's first field");
+        assert_eq!(file.field(URL), "https://example.org/a", "a value keeps its own colons");
+        assert_eq!(file.field(IMAGE), "", "a field that is not there says nothing");
+        assert_eq!(file.body, "First paragraph.\n\nSecond.\n", "the body begins after the fence");
+        assert!(File::parse("No front matter.").is_none(), "a file without the fence is no article");
     }
 
     #[test]

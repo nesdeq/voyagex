@@ -5,9 +5,9 @@ use core::ops::RangeInclusive;
 
 use crate::gfx::font::Strike;
 
-/// The pixels of an inch of the panel.
+/// The pixels of an inch of the panel, and the points of print.
 pub const PIXELS_PER_INCH: u32 = 300;
-const POINTS_PER_INCH: u32 = 72;
+pub const POINTS_PER_INCH: u32 = 72;
 
 /// The height in pixels of an em set at this many points, to the nearest pixel.
 pub const fn pixels(points: u32) -> u16 {
@@ -103,17 +103,9 @@ impl Face {
     }
 }
 
-const EXTENSION: &str = ".vxf";
-
 /// The name of the file that holds a face's strike at an em of this many pixels.
 pub fn file_name(face: Face, em: u16) -> String {
-    format!("{}-{em}{EXTENSION}", face.name())
-}
-
-/// The face and em a strike's file name tells.
-pub fn parse_file_name(name: &str) -> Option<(Face, u16)> {
-    let (face, em) = name.strip_suffix(EXTENSION)?.rsplit_once('-')?;
-    Some((Face::ALL.into_iter().find(|candidate| candidate.name() == face)?, em.parse().ok()?))
+    format!("{}-{em}.vxf", face.name())
 }
 
 /// Accents set over a letter, Greek, the punctuation, raised and lowered figures, letter-like signs, arrows, operators, brackets and shapes, and the letters of formulas in their styles.
@@ -182,14 +174,11 @@ mod tests {
     }
 
     #[test]
-    fn file_names_round_trip() {
-        for face in Face::ALL {
-            let name = file_name(face, 42);
-            assert_eq!(parse_file_name(&name), Some((face, 42)), "{name} names its face and size");
-        }
+    fn each_face_has_its_own_files() {
         assert_eq!(file_name(Face::LiterataItalic, 42), "literata-italic-42.vxf", "the name's form");
-        assert_eq!(parse_file_name("literata-42.txt"), None, "another kind of file");
-        assert_eq!(parse_file_name("garamond-42.vxf"), None, "a face that is none of ours");
+        let mut names = Face::ALL.map(Face::name);
+        names.sort_unstable();
+        assert!(names.windows(2).all(|pair| pair[0] != pair[1]), "{names:?}");
     }
 
     #[test]

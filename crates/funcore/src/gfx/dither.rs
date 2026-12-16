@@ -1,9 +1,12 @@
+use core::array;
+
 use crate::gfx::picture::Picture;
 
 /// The grays the panel tells apart.
 const GRAYS: u32 = 16;
-/// The thresholds of Bayer's pattern of 8 by 8.
-const THRESHOLDS: u32 = 64;
+/// The side of Bayer's pattern, and its thresholds.
+const SIDE: usize = 8;
+const THRESHOLDS: u32 = (SIDE * SIDE) as u32;
 const WHITE: u32 = 255;
 
 /// A pixel's threshold in Bayer's pattern of 8 by 8: the bits of its row and of where its row and column differ, crossed and turned about.
@@ -14,11 +17,14 @@ fn threshold(x: usize, y: usize) -> u32 {
 
 /// Takes the picture's grays to the panel's sixteen; a gray between two of them becomes a pattern of both (ordered dither).
 pub fn dither(picture: &mut Picture) {
-    let width = picture.width();
-    for (at, pixel) in picture.pixels_mut().iter_mut().enumerate() {
-        let lifted = u32::from(*pixel) * (GRAYS - 1) * THRESHOLDS + threshold(at % width, at / width) * WHITE;
-        let level = (lifted + WHITE / 2) / (WHITE * THRESHOLDS);
-        *pixel = (level * WHITE / (GRAYS - 1)) as u8;
+    let pattern: [[u32; SIDE]; SIDE] = array::from_fn(|y| array::from_fn(|x| threshold(x, y)));
+    let width = picture.width().max(1);
+    for (line, thresholds) in picture.pixels_mut().chunks_mut(width).zip(pattern.iter().cycle()) {
+        for (pixel, threshold) in line.iter_mut().zip(thresholds.iter().cycle()) {
+            let lifted = u32::from(*pixel) * (GRAYS - 1) * THRESHOLDS + threshold * WHITE;
+            let level = (lifted + WHITE / 2) / (WHITE * THRESHOLDS);
+            *pixel = (level * WHITE / (GRAYS - 1)) as u8;
+        }
     }
 }
 

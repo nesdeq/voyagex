@@ -2,10 +2,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::gfx::Rect;
-use crate::ui::elements::{Canvas, Frame, TARGET, Taps};
+use crate::ui::elements::{Canvas, Frame, HAIRLINE, PAD, TARGET, Taps};
 
-const PAD: i32 = 16;
-const LINE: i32 = 2;
 /// The keys the widest row holds, which a key's width is the panel's width by.
 const ACROSS: i32 = 10;
 /// The rows of characters of each layer: small letters, capitals, digits with the common signs, the other signs.
@@ -88,9 +86,10 @@ impl Keyboard {
         let words = [if self.is_signs { "more" } else { "shift" }, if self.is_signs { "abc" } else { "123" }];
         // Each row's keys with how many halves of a letter's width each takes; the rows are ten letters wide or centred.
         let wide = |key: Key, word: &'static str, halves: i32| (key, String::from(word), halves);
-        let letters = |row: &str| row.chars().map(|letter| (Key::Character(letter), String::from(letter), 2)).collect();
-        let mut third: Vec<(Key, String, i32)> = Vec::from([wide(Key::Shift, words[0], 3)]);
-        third.extend(letters(rows[2]) as Vec<_>);
+        let letters =
+            |row: &str| -> Vec<_> { row.chars().map(|letter| (Key::Character(letter), letter.into(), 2)).collect() };
+        let mut third = Vec::from([wide(Key::Shift, words[0], 3)]);
+        third.extend(letters(rows[2]));
         third.push(wide(Key::Delete, "del", 3 + 2 * (7 - rows[2].chars().count() as i32)));
         let fourth =
             Vec::from([wide(Key::Signs, words[1], 4), wide(Key::Character(' '), "space", 10), wide(Key::Enter, "", 6)]);
@@ -116,16 +115,15 @@ impl Keyboard {
     pub fn paint_field(&self, canvas: &mut Canvas, painted: &Painted) {
         let (look, field) = (canvas.look, painted.field);
         canvas.fill(&field, look.ground);
-        canvas.picture.frame(&field, LINE, look.ink);
+        canvas.picture.frame(&field, HAIRLINE, look.ink);
         let room = field.width - 2 * PAD;
         let mut shown = self.typed.as_str();
         while canvas.width(look.title, shown) > room {
             shown = &shown[shown.chars().next().map_or(0, char::len_utf8)..];
         }
-        let baseline = field.top + (field.height + canvas.ascent(look.title)) / 2 - canvas.ascent(look.title) / 6;
-        let end = canvas.text(look.title, field.left + PAD, baseline, shown);
+        let end = canvas.text(look.title, field.left + PAD, canvas.middle(look.title, &field, 0), shown);
         canvas.fill(
-            &Rect { left: end + LINE, top: field.top + PAD / 2, width: LINE, height: field.height - PAD },
+            &Rect { left: end + HAIRLINE, top: field.top + PAD / 2, width: HAIRLINE, height: field.height - PAD },
             look.ink,
         );
     }

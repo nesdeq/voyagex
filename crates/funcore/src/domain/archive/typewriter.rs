@@ -4,7 +4,6 @@ use alloc::vec::Vec;
 use crate::domain::archive::{Line, is_readable};
 use crate::domain::sources::Source;
 use crate::format::html::{self, Token};
-use crate::net::http::Url;
 
 /// The ids of the elements of a page that its lists stand between.
 const LISTS: &str = "containerone";
@@ -44,7 +43,7 @@ pub fn lines(page: &str) -> Vec<Line> {
                 if text.is_empty() || !is_readable(&url) {
                     continue;
                 }
-                let is_shelf = Url::parse(&url).and_then(|url| Source::of_page(&url)) == Some(Source::Typewriter);
+                let is_shelf = Source::of_address(&url) == Some(Source::Typewriter);
                 let mut line = Line { title: text, url, is_shelf, ..Line::default() };
                 if heading == Some(GROUP) {
                     lines.extend(group.replace(line));

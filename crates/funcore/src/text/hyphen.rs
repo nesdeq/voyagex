@@ -1,4 +1,5 @@
 use alloc::collections::BTreeMap;
+use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -47,19 +48,21 @@ impl Patterns {
     /// The byte offsets in a word at which it may be broken with a hyphen.
     pub fn breaks(&self, word: &str) -> Vec<usize> {
         let lower = word.to_lowercase();
-        let letters: Vec<char> = [EDGE].into_iter().chain(lower.chars()).chain([EDGE]).collect();
-        let count = letters.len() - 2;
+        let count = lower.chars().count();
         if count < LEAST_BEFORE + LEAST_AFTER || !word.chars().all(char::is_alphabetic) || lower.len() != word.len() {
             return Vec::new();
         }
         if let Some(breaks) = self.exceptions.get(&lower) {
             return breaks.clone();
         }
-        let mut weights = vec![0u8; letters.len() + 1];
-        for start in 0..letters.len() {
-            for end in start + 1..=letters.len().min(start + self.longest) {
-                let run: String = letters[start..end].iter().collect();
-                for (place, weight) in self.weights.get(&run).into_iter().flatten().enumerate() {
+        let edged = format!("{EDGE}{lower}{EDGE}");
+        let places: Vec<usize> = edged.char_indices().map(|(place, _)| place).chain([edged.len()]).collect();
+        let letters = count + 2;
+        let mut weights = vec![0u8; letters + 1];
+        for start in 0..letters {
+            for end in start + 1..=letters.min(start + self.longest) {
+                let run = &edged[places[start]..places[end]];
+                for (place, weight) in self.weights.get(run).into_iter().flatten().enumerate() {
                     weights[start + place] = weights[start + place].max(*weight);
                 }
             }

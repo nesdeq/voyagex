@@ -4,15 +4,13 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustls::{ClientConfig, ClientConnection, RootCertStore, Stream};
-use voyagex_funcore::net::http::{self, Response, Url};
+use voyagex_funcore::net::http::{self, MOST, Response, Url};
 use voyagex_funcore::net::sntp;
 
 use crate::sys;
 
 /// A server that neither takes nor sends anything for this long is given up.
 pub const STALL: Duration = Duration::from_secs(30);
-/// An answer of this many bytes or more is no page and no picture: a fourteenth of the Kindle's free memory, for a link may lead to anything.
-const MOST: u64 = 32 << 20;
 
 /// What every HTTPS request of a fetch shares: the trust anchors and the ciphers.
 pub struct Client {
@@ -54,18 +52,18 @@ impl Client {
             let mut session = session.map_err(|error| unsent(io::Error::other(error)))?;
             let mut stream = Stream::new(&mut session, &mut socket);
             stream.write_all(&request).map_err(unsent)?;
-            match stream.take(MOST).read_to_end(&mut answer) {
+            match stream.take(MOST as u64).read_to_end(&mut answer) {
                 // Many servers close without the TLS farewell; what came is then the answer.
                 Err(error) if error.kind() == io::ErrorKind::UnexpectedEof && !answer.is_empty() => Ok(()),
                 read => read.map(drop),
             }
         } else {
             socket.write_all(&request).map_err(unsent)?;
-            socket.take(MOST).read_to_end(&mut answer).map(drop)
+            socket.take(MOST as u64).read_to_end(&mut answer).map(drop)
         };
         let unanswered = |error: io::Error| Lost::Unanswered(named("no answer", error));
         read.map_err(unanswered)?;
-        if answer.len() as u64 >= MOST {
+        if answer.len() >= MOST {
             return Err(unanswered(io::Error::other("the answer is too long")));
         }
         Response::parse(&answer).map_err(|_| unanswered(io::Error::other("the answer is no HTTP response")))

@@ -11,9 +11,10 @@ use crate::ui::look::{Chrome, Look, Type};
 
 /// Nothing that is tapped is smaller than this: 9 mm at 300 pixels an inch.
 pub const TARGET: i32 = 106;
-const HAIRLINE: i32 = 2;
+/// The thinnest line, and the room around and between what is painted.
+pub const HAIRLINE: i32 = 2;
+pub const PAD: i32 = 16;
 const RULE: i32 = 6;
-const PAD: i32 = 16;
 const ELLIPSIS: char = '\u{2026}';
 /// What stands between two facts of a line.
 pub const BETWEEN: &str = " \u{B7} ";
@@ -108,6 +109,11 @@ pub struct Frame<'a> {
     pub progress: Option<u8>,
 }
 
+/// The whole pixels that so many 64ths of one take.
+fn whole(width: i32) -> i32 {
+    (width + PIXEL - 1) / PIXEL
+}
+
 impl Canvas<'_> {
     pub fn area(&self) -> Rect {
         self.picture.area()
@@ -124,7 +130,7 @@ impl Canvas<'_> {
 
     /// The width of text in pixels.
     pub fn width(&self, kind: Type, text: &str) -> i32 {
-        (self.measure(kind, text) + PIXEL - 1) / PIXEL
+        whole(self.measure(kind, text))
     }
 
     /// From a baseline up to the top of the tallest letters, and from one baseline to the next: alike for every face, as the faces' own measures of them lie far apart.
@@ -137,10 +143,16 @@ impl Canvas<'_> {
         self.ascent(kind) * 5 / 4
     }
 
+    /// The baseline of text in the middle of an area, a little above it, as what hangs below a baseline weighs less; the first of several, the last of which lies `further` below it.
+    pub fn middle(&self, kind: Type, area: &Rect, further: i32) -> i32 {
+        let ascent = self.ascent(kind);
+        area.top + (area.height - further + ascent) / 2 - ascent / 6
+    }
+
     /// Sets text from a pixel on a baseline in a gray, and returns the pixel it ends at.
     pub fn text_in(&mut self, kind: Type, x: i32, baseline: i32, text: &str, gray: u8) -> i32 {
         match self.fonts.strike(kind.face, kind.em) {
-            Some(strike) => (strike.draw(self.picture, x * PIXEL, baseline, text, gray) + PIXEL - 1) / PIXEL,
+            Some(strike) => whole(strike.draw(self.picture, x * PIXEL, baseline, text, gray)),
             None => x,
         }
     }
@@ -189,26 +201,54 @@ impl Canvas<'_> {
         if self.width(kind, text) <= width {
             return text.into();
         }
-        let mut cut: String = text.into();
-        while cut.pop().is_some() {
-            let shown: String = cut.trim_end().chars().chain([ELLIPSIS]).collect();
-            if self.width(kind, &shown) <= width {
-                return shown;
+        let (Some(strike), Some((last, _))) = (self.strike(kind), text.char_indices().next_back()) else {
+            return String::new();
+        };
+        let (mut pen, mut before) = (0, None);
+        // Where the longest beginning ends that fits with the ellipsis after its last letter.
+        let mut end = (whole(strike.step(None, ELLIPSIS)) <= width).then_some(0);
+        for (at, character) in text[..last].char_indices() {
+            pen += strike.step(before.replace(character), character);
+            if !character.is_whitespace() && whole(pen + strike.step(before, ELLIPSIS)) <= width {
+                end = Some(at + character.len_utf8());
             }
         }
-        String::new()
+        end.map_or_else(String::new, |end| text[..end].chars().chain([ELLIPSIS]).collect())
+    }
+
+    /// Texts with what stands between two of them in lines of the width, the last of at most `most` lines holding all that are left; `first` sets the one a line begins with.
+    fn joined<'t>(
+        &self,
+        kind: Type,
+        texts: impl Iterator<Item = &'t str>,
+        between: &str,
+        (width, most): (i32, usize),
+        first: impl Fn(&'t str) -> String,
+    ) -> Vec<String> {
+        let strike = self.strike(kind);
+        let further =
+            |line: &str, text: &str| strike.as_ref().map_or(0, |strike| strike.further(line.chars().next_back(), text));
+        let (mut lines, mut pen): (Vec<String>, i32) = (Vec::new(), 0);
+        for text in texts {
+            let is_last = lines.len() == most;
+            if let Some(line) = lines.last_mut() {
+                let end = pen + further(line, between) + further(between, text);
+                if whole(end) <= width || is_last {
+                    line.extend([between, text]);
+                    pen = end;
+                    continue;
+                }
+            }
+            let line = first(text);
+            pen = further("", &line);
+            lines.push(line);
+        }
+        lines
     }
 
     /// The text in lines of the width, word by word, the last of at most `most` lines cut where it is too long.
     pub fn wrapped(&self, kind: Type, text: &str, width: i32, most: usize) -> Vec<String> {
-        let mut lines: Vec<String> = Vec::new();
-        for word in text.split_ascii_whitespace() {
-            let joined = lines.last().map(|line| [line.as_str(), " ", word].concat());
-            match joined.filter(|joined| self.width(kind, joined) <= width || lines.len() == most) {
-                Some(joined) => *lines.last_mut().expect("a line was joined to") = joined,
-                None => lines.push(word.into()),
-            }
-        }
+        let mut lines = self.joined(kind, text.split_ascii_whitespace(), " ", (width, most), String::from);
         if let Some(last) = lines.last_mut() {
             *last = self.fitted(kind, last, width);
         }
@@ -218,15 +258,8 @@ impl Canvas<'_> {
     /// Facts as lines of labels with dots between them, an empty one left out; a line ends between two facts, and a fact wider than a line is cut.
     pub fn facts(&self, facts: &[String], width: i32) -> Vec<String> {
         let label = self.look.label;
-        let mut lines: Vec<String> = Vec::new();
-        for fact in facts.iter().filter(|fact| !fact.is_empty()) {
-            let joined = lines.last().map(|line| [line.as_str(), BETWEEN, fact].concat());
-            match joined.filter(|joined| self.width(label, joined) <= width) {
-                Some(joined) => *lines.last_mut().expect("a line was joined to") = joined,
-                None => lines.push(self.fitted(label, fact, width)),
-            }
-        }
-        lines
+        let told = facts.iter().map(String::as_str).filter(|fact| !fact.is_empty());
+        self.joined(label, told, BETWEEN, (width, usize::MAX), |fact| self.fitted(label, fact, width))
     }
 
     pub fn fill(&mut self, area: &Rect, gray: u8) {
@@ -262,9 +295,27 @@ impl Canvas<'_> {
                 }
             }
         }
-        let baseline = inner.top + (inner.height + self.ascent(kind)) / 2 - self.ascent(kind) / 6;
         let left = inner.left + (inner.width - self.width(kind, word)) / 2;
-        self.text_in(kind, left, baseline, word, ink);
+        self.text_in(kind, left, self.middle(kind, &inner, 0), word, ink);
+    }
+
+    /// Paints a desktop of squares over the ground, and on it a window with its shadow.
+    pub fn desktop(&mut self, window: &Rect) {
+        let (look, area, square) = (self.look, self.area(), self.look.smear);
+        for top in [0, square] {
+            for left in (top..area.width).step_by(2 * square as usize) {
+                self.picture.fill(&Rect { left, top, width: square, height: square }, look.ink);
+            }
+        }
+        // Two lines of squares are the whole pattern.
+        let pattern = 2 * square as usize * self.picture.width();
+        let pixels = self.picture.pixels_mut();
+        for at in (pattern..pixels.len()).step_by(pattern) {
+            pixels.copy_within(..pattern.min(pixels.len() - at), at);
+        }
+        self.picture.fill(&Rect { left: window.left + 2 * square, top: window.top + 2 * square, ..*window }, look.ink);
+        self.picture.fill(window, look.ground);
+        self.picture.frame(window, square, look.ink);
     }
 
     /// Paints a row of state from a place on, as wide as it is told: what is the case, and at its right a button for what can be done about it. Returns the row, and where the button is tapped.
@@ -274,7 +325,7 @@ impl Canvas<'_> {
         let lines = self.wrapped(label, told, column.width - width - PAD, usize::MAX);
         let (line, count) = (self.line(label), lines.len() as i32);
         let row = Rect { height: TARGET.max(count * line + PAD), ..*column };
-        let first = row.top + (row.height - (count - 1) * line + self.ascent(label)) / 2 - self.ascent(label) / 6;
+        let first = self.middle(label, &row, (count - 1) * line);
         for (place, shown) in lines.iter().enumerate() {
             self.text(label, row.left, first + place as i32 * line, shown);
         }
@@ -314,7 +365,7 @@ impl Canvas<'_> {
         let (top, floor, bar, gray) = match look.chrome {
             Chrome::Bare => {
                 let top = TARGET + PAD;
-                let baseline = (top + self.ascent(face)) / 2 - self.ascent(face) / 6;
+                let baseline = self.middle(face, &Rect { height: top, ..area }, 0);
                 self.text(face, column.left, baseline, &title);
                 self.flush_right(label, column.right(), baseline, &note);
                 self.picture.fill(&Rect { top: top - HAIRLINE, height: HAIRLINE, ..column }, look.ink);
@@ -333,29 +384,18 @@ impl Canvas<'_> {
                 (top + PAD, floor, rule(floor.top), look.ink)
             }
             Chrome::Inverse => {
-                let top = TARGET;
-                self.picture.fill(&Rect { height: top, ..area }, look.ink);
-                let baseline = (top + self.ascent(face)) / 2 - self.ascent(face) / 6;
+                let band = Rect { height: TARGET, ..area };
+                self.picture.fill(&band, look.ink);
+                let baseline = self.middle(face, &band, 0);
                 self.text_in(face, look.margin, baseline, &title, look.ground);
                 let left = column.right() - self.width(label, &note);
                 self.text_in(label, left, baseline, &note, look.ground);
                 self.picture.fill(if names.is_empty() { &floor } else { &edge }, look.ink);
-                (top + PAD, floor, Rect { top: floor.top + HAIRLINE, height: RULE, ..column }, look.ground)
+                (TARGET + PAD, floor, Rect { top: floor.top + HAIRLINE, height: RULE, ..column }, look.ground)
             }
             Chrome::Windows => {
                 let square = look.smear;
-                for y in (0..area.height).step_by(square as usize) {
-                    for x in (((y / square) % 2) * square..area.width).step_by(2 * square as usize) {
-                        self.picture.fill(&Rect { left: x, top: y, width: square, height: square }, look.ink);
-                    }
-                }
                 let menu = Rect { height: self.line(look.title) + PAD, ..area };
-                self.picture.fill(&menu, look.ground);
-                self.picture.fill(&Rect { top: menu.bottom(), height: square, ..area }, look.ink);
-                let menu_baseline = menu.top + PAD / 2 + self.ascent(look.title);
-                self.text(look.title, look.margin, menu_baseline, "Voyagex");
-                self.flush_right(label, area.width - look.margin, menu_baseline, &note);
-
                 let inset = look.margin / 2;
                 let window = Rect {
                     left: inset,
@@ -363,10 +403,13 @@ impl Canvas<'_> {
                     width: area.width - 2 * inset,
                     height: area.height - menu.bottom() - square - 2 * inset,
                 };
-                self.picture
-                    .fill(&Rect { left: window.left + 2 * square, top: window.top + 2 * square, ..window }, look.ink);
-                self.picture.fill(&window, look.ground);
-                self.picture.frame(&window, square, look.ink);
+                self.desktop(&window);
+                self.picture.fill(&menu, look.ground);
+                self.picture.fill(&Rect { top: menu.bottom(), height: square, ..area }, look.ink);
+                let menu_baseline = menu.top + PAD / 2 + self.ascent(look.title);
+                self.text(look.title, look.margin, menu_baseline, "Voyagex");
+                self.flush_right(label, area.width - look.margin, menu_baseline, &note);
+
                 let bar = Rect { height: TARGET, ..window };
                 for y in (bar.top + 3 * square..bar.bottom() - 2 * square).step_by(2 * square as usize) {
                     let stripe =
@@ -383,8 +426,7 @@ impl Canvas<'_> {
                     height: bar.height - 2 * square,
                 };
                 self.picture.fill(&patch, look.ground);
-                let bar_baseline = bar.top + (bar.height + self.ascent(look.title)) / 2 - self.ascent(look.title) / 6;
-                self.centred(look.title, &bar, bar_baseline, &title);
+                self.centred(look.title, &bar, self.middle(look.title, &bar, 0), &title);
                 let bottom = window.bottom() - foot_height;
                 self.picture.fill(&Rect { top: bottom, height: square, ..window }, look.ink);
                 // The window's line over its foot is a square thick, of which the floor holds a hairline.
@@ -445,8 +487,7 @@ impl Canvas<'_> {
                     let (ink, ground) = if place == open { (look.ground, look.ink) } else { (look.ink, look.ground) };
                     self.picture.fill(&area, ground);
                     let lines = &names[place];
-                    let further = (lines.len() as i32 - 1) * label_line;
-                    let mut baseline = area.top + (area.height - further + label_ascent) / 2 - label_ascent / 6;
+                    let mut baseline = self.middle(label, &area, (lines.len() as i32 - 1) * label_line);
                     for line in lines {
                         self.text_in(label, area.left + (half - self.width(label, line)) / 2, baseline, line, ink);
                         baseline += label_line;

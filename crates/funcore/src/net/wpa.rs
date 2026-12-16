@@ -43,9 +43,15 @@ pub fn secrets(networks: &[Network]) -> String {
 }
 
 /// The networks with one added in place of any of its name.
-pub fn with(mut networks: Vec<Network>, added: Network) -> Vec<Network> {
-    networks.retain(|network| network.ssid != added.ssid);
+pub fn with(networks: Vec<Network>, added: Network) -> Vec<Network> {
+    let mut networks = without(networks, &added.ssid);
     networks.push(added);
+    networks
+}
+
+/// The networks but any of a name.
+pub fn without(mut networks: Vec<Network>, ssid: &str) -> Vec<Network> {
+    networks.retain(|network| network.ssid != ssid);
     networks
 }
 
@@ -120,6 +126,7 @@ mod tests {
             [cafe, changed],
             "a network added again takes its name's place"
         );
+        assert_eq!(without(networks(&text), "Cafe"), [home], "and one that is forgotten leaves the others");
     }
 
     #[test]

@@ -14,8 +14,6 @@ pub const TRIES: &str = "tries";
 pub const LOG: &str = "log";
 /// The name in `HOME` of the directory of the strikes.
 pub const FONTS: &str = "fonts";
-/// The path in `HOME` of the settings.
-pub const SETTINGS: &str = "state/settings";
 /// The name in `HOME` of the directory of the hyphenation patterns, and the names of the patterns and of their exceptions in it.
 pub const HYPHEN: &str = "hyphen";
 pub const PATTERNS: &str = "hyph-en-us.pat.txt";

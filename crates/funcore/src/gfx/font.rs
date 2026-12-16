@@ -147,7 +147,11 @@ impl<'a> Strike<'a> {
 
     /// The width of a run of text, in 64ths of a pixel.
     pub fn width(&self, text: &str) -> i32 {
-        let mut before = None;
+        self.further(None, text)
+    }
+
+    /// How far the pen moves over a run of text that follows a character, in 64ths of a pixel.
+    pub fn further(&self, mut before: Option<char>, text: &str) -> i32 {
         text.chars().map(|character| self.step(before.replace(character), character)).sum()
     }
 

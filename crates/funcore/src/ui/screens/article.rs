@@ -14,10 +14,9 @@ use crate::gfx::{WHITE, drawing};
 use crate::text::hyphen::Patterns;
 use crate::text::pages::{self, Row};
 use crate::text::set::{self, Column, Drop, Metrics, Run};
-use crate::ui::elements::{Canvas, Foot, Frame, Framed, Taps};
+use crate::ui::elements::{Canvas, Foot, Frame, Framed, PAD, Taps};
 use crate::ui::look::Type;
 
-const PAD: i32 = 16;
 const BULLET: &str = "\u{2022}";
 /// The lines an article's first letter stands high where the look sets one large.
 const CAPITAL_LINES: usize = 2;
@@ -50,6 +49,8 @@ struct Figure {
     inset: i32,
     width: i32,
     height: i32,
+    /// What the page shows of it, from the first time on that it does.
+    shown: Option<Picture>,
 }
 
 /// A line of the article, set.
@@ -149,11 +150,11 @@ impl Figure {
         let width = if tenths == 0 { widest } else { widest.min(i32::from(tenths) * em / 10) };
         let width = (width as f32).min(highest as f32 * wide / high) as i32;
         let height = ((high * width as f32 / wide) as i32).clamp(1, highest);
-        (width > 0).then_some(Self { block: 0, file, inset: 0, width, height })
+        (width > 0).then_some(Self { block: 0, file, inset: 0, width, height, shown: None })
     }
 
     /// The picture as the page shows it, the words of a drawing set in the text's face.
-    fn shown(&self, canvas: &Canvas, pictures: &Pictures) -> Option<Picture> {
+    fn made(&self, canvas: &Canvas, pictures: &Pictures) -> Option<Picture> {
         let (_, bytes) = pictures.get(self.file)?;
         let picture = match drawing_of(bytes) {
             Some(text) => {
@@ -267,8 +268,7 @@ impl Layout {
                 Kind::Item => (em, 0, look.leading / 4),
                 Kind::Fixed => (0, 0, look.leading / 2),
                 // Further lines of the same pictures stand as close as those beside each other.
-                Kind::Picture(_) if index > 0 && index == placed => (0, 0, PAD),
-                Kind::Picture(_) => (0, 0, look.leading),
+                Kind::Picture(_) => (0, 0, if index > 0 && index == placed { PAD } else { look.leading }),
             };
             let first = block
                 .text
@@ -396,7 +396,7 @@ impl Layout {
     }
 
     /// Paints a page with the pictures it names, and the word for what can be done at the right of its foot.
-    pub fn paint(&self, canvas: &mut Canvas, page: usize, action: &str, pictures: &Pictures) -> Painted {
+    pub fn paint(&mut self, canvas: &mut Canvas, page: usize, action: &str, pictures: &Pictures) -> Painted {
         let look = canvas.look;
         let page = page.min(self.pages.len() - 1);
         let turn = format!("{} / {}", page + 1, self.pages.len());
@@ -431,9 +431,12 @@ impl Layout {
                 y += row.gap;
             }
             if matches!(self.blocks[row.block].kind, Kind::Picture(_)) {
-                for figure in self.figures.iter().filter(|figure| figure.block == row.block) {
-                    if let Some(picture) = figure.shown(canvas, pictures) {
-                        canvas.picture.draw(content.left + figure.inset, y, &picture);
+                for figure in self.figures.iter_mut().filter(|figure| figure.block == row.block) {
+                    if figure.shown.is_none() {
+                        figure.shown = figure.made(canvas, pictures);
+                    }
+                    if let Some(picture) = &figure.shown {
+                        canvas.picture.draw(content.left + figure.inset, y, picture);
                     }
                 }
                 has_picture = true;

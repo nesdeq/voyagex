@@ -72,7 +72,7 @@ Everything voyagex keeps lies under `voyagex/` on the userstore, as files a pers
 | `library/SOURCE/DATE-SLUG.N.svg` | a diagram that its page draws, its words as Markdown |
 | `library/SOURCE/DATE-SLUG.brief.md` | its brief, once one was asked for |
 | `state/index` | one line per article: path, date, source, title, author, words, position, brief or not, publication, key, when it was last opened (seconds of UTC, 0 for never) |
-| `state/feeds` | per feed: `ETag`, `Last-Modified`, when it last answered, the `guid`s that are dealt with, its picks: the key of the article and that of the address the source gives for it |
+| `state/feeds` | per feed: `ETag`, `Last-Modified`, when it last answered, the `guid`s that are dealt with (of a feed those it still lists), its picks: the key of the article and that of the address the source gives for it |
 | `state/edition` | the last fetch that reached a network: when it began, the articles it kept, the requests that failed, the picks that are not readable |
 | `state/archive/NAME` | a list of an archive that was looked at: the moment it came, then a line each, with its group, title, author, address, `shelf` where it leads to a further list, date, length and description |
 | `state/settings` | key and value lines |
@@ -284,10 +284,10 @@ Wi-Fi comes up with the first thing that is asked of the network (a fetch, a bri
 
 - **Order:** one request at a time, and what was asked for last goes first (`job::Errands`): a tap waits for the request that is out and no more, then what ran before goes on. A fetch gives way to everything else, the edition also to an archive's list and text. A scan and the joining of a network have Wi-Fi to themselves; what they interrupt joins again after them. Without a network in reach everything that waits for one is told so.
 - **TLS:** rustls with the pure-Rust `rustls-rustcrypto` provider and the `webpki-roots` trust anchors, so that the build still needs no C toolchain. *Measured on the Kindle:* Wi-Fi up, the clock, ten requests over TLS and Wi-Fi down take about 9 s; an article's page and image, fetched, decoded and written, 2.7 s.
-- **HTTP:** funcore builds requests and reads responses (status, headers, chunked bodies, redirects); impshell owns the socket and the TLS session. HTTP/1.1, one connection per request. An address is followed through at most 5 redirects, and a server that neither takes nor sends anything for 30 s, or sends 32 MiB, is given up. An address a digest or an archive gives as `http` is asked for over HTTPS, but for those of textfiles.com, which answers on port 80 alone (*checked* 2026-12-16).
+- **HTTP:** funcore builds requests and reads responses (status, headers, chunked bodies, redirects); impshell owns the socket and the TLS session. HTTP/1.1, one connection per request. An address is followed through at most 5 redirects, and a server that neither takes nor sends anything for 30 s, or sends 32 MiB or what unpacks to more, is given up. An address a digest or an archive gives as `http` is asked for over HTTPS, but for those of textfiles.com, which answers on port 80 alone (*checked* 2026-12-16).
 - **Names:** the C library's resolver, by the address DHCP wrote.
 - **Bodies:** funcore's own inflate for gzip bodies and PNG, its own JPEG decoder (baseline and progressive, the gray alone), PNG decoder (every colour type and depth, interlaced or not) and WebP decoder (the lossy kind, RFC 6386, the gray alone), its own readers of RSS, HTML with MathML, JSON and plain text, and its own drawing of SVG as papers have it: paths, rectangles, clips, masks, pictures, named parts, words.
-- **Pictures:** a lead image is decoded once, when it is fetched: a JPEG at the smallest of an eighth, a quarter, a half or the whole of its size that is as wide as the panel, then scaled to the panel's width by the mean of the samples each pixel covers, and kept as a gray PNG beside the file it came from. An image of another kind is not kept; *seen:* of the first 239 articles two had one, both lossy WebP, one of them under a `.jpg` address. An article's first page scales the kept picture to its column, or to what the page leaves above the headline, and takes it to the panel's 16 grays by Bayer's ordered dither of 8 by 8. The pictures within a text are treated alike.
+- **Pictures:** a lead image is decoded once, when it is fetched: a JPEG at the smallest of an eighth, a quarter, a half or the whole of its size that is as wide as the panel, then scaled to the panel's width by the mean of the samples each pixel covers, and kept as a gray PNG beside the file it came from. An image of another kind is not kept, nor one of which a decoder would hold more than 128 MiB; *seen:* of the first 239 articles two had one, both lossy WebP, one of them under a `.jpg` address. An article's first page scales the kept picture to its column, or to what the page leaves above the headline, and takes it to the panel's 16 grays by Bayer's ordered dither of 8 by 8. The pictures within a text are treated alike.
 
 ## Power and time
 
@@ -324,6 +324,7 @@ funcore's modules stand in layers, each importing only lower ones:
 
 | Layer | Modules |
 |---|---|
+| `session` | the version, a session's endings, the names of what lies in the Kindle's home |
 | `base` | `lines` (key and value files), `text` (slugs, word counts), `time` (dates, the TZ rule) |
 | `codec` | `bytes`, `checksum` (CRC-32, Adler-32, `cksum`), `inflate`, `jpeg`, `png`, `webp`, `base64` |
 | `format` | `json`, `html`, `rss`, `markdown`, `plain` (files of plain text into Markdown), `formula` (MathML onto a line) |
@@ -333,13 +334,13 @@ funcore's modules stand in layers, each importing only lower ones:
 | `input` | `evdev`, `touch` (protocol B to taps and swipes), `keys` |
 | `domain` | `sources`, `reader` (the extractors, under it `paper`), `library` (article files, the index), `work` (the steps and outcomes of work on the network), `job` (what can be asked of the network, and the order it is done in), `archive` (the archives' lists, and under it a parser for each archive), `edition` (the fetch of every feed, of a list's articles or of one piece), `brief` (the prompt, the schema, the checks, a request, the models), `networks` (a scan, the joining of a network), `settings`, `power` |
 | `ui` | `look` and `themes/`, `elements`, `screens/`, `keyboard`, `pages` (the pages of rows: the front page, the archives' lists, the settings, what their rows ask for, and the row of state), `view` (composition) |
-| `console`, `session` | as now |
+| `console` | the lines of the serial console |
 
 The interface and each piece of work on the network are state machines in funcore that return their next step as an enum (`work::Step`: join, scan, sync the clock, get this URL, post this body, write this file, leave); impshell does the step and hands back its outcome. The interface asks for a `job::Job` (a fetch, a brief, a scan, a join, the models), which names the files its work begins with and makes that `work::Work`. `job::Errands` holds all that was asked for, chooses whose step is next and sends an unsent request once more. The interface is told `Told` when something came into the library, `Worked` when a job is over, and `Quiet` when nothing is left to do and Wi-Fi is down; only then may the Kindle suspend.
 
 impshell: `sys`; `display`, `input`, `power` (suspend, alarm, battery, frontlight, governor), `storage`; `wifi`, `net` (sockets, TLS); `console`; `app` (the main loop and its threads); `main`. Threads: the main loop with the interface; one per input device; the console; one worker that does all work on the network, so that the interface never waits for it.
 
-Tests: every funcore module below `ui` has host tests of its formats, decisions and state machines; each extractor has a fixture page reduced to the source's structure, with no article's text in it; the picture decoders read files written by `scripts/testpictures.py`, each beside the gray another decoder or the script's own arithmetic gives it. The interface is checked by rendering screens to PNG on the host (`cargo run -p voyagex-funcore --example shot`) and on the device with `vx shot`.
+Tests: every funcore module below `ui` has host tests of its formats, decisions and state machines; each extractor has a fixture page reduced to the source's structure, with no article's text in it; the picture decoders read files written by `scripts/testpictures.py`, each beside the gray another decoder or the script's own arithmetic gives it; impshell's console is tested over a pair of sockets. The interface is checked by rendering screens to PNG on the host (`cargo run -p voyagex-funcore --example shot`) and on the device with `vx shot`.
 
 ## Build order
 

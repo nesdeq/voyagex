@@ -1,4 +1,5 @@
 use alloc::boxed::Box;
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -9,9 +10,9 @@ use crate::codec::png;
 use crate::domain::archive::{self, Line, Shelf};
 use crate::domain::edition::{self, Edition, Feeds, Order};
 use crate::domain::job::Job;
-use crate::domain::library::{self, Entry, Index, Position, Progress, Section};
+use crate::domain::library::{self, Entry, File, Index, Position, Progress, Section};
 use crate::domain::power::{self, Supply};
-use crate::domain::settings::{Settings, Theme};
+use crate::domain::settings::{SETTINGS, Settings, Theme};
 use crate::domain::sources::Source;
 use crate::format::markdown;
 use crate::gfx::face::Fonts;
@@ -21,9 +22,8 @@ use crate::input::evdev::Event;
 use crate::input::keys::{Key, Stroke};
 use crate::input::touch::{Gesture, Tracker, Way};
 use crate::input::{Device, Input};
-use crate::net::http::Url;
 use crate::net::wpa::{self, Network, Seen};
-use crate::session::{self, Ending};
+use crate::session::Ending;
 use crate::text::hyphen::Patterns;
 use crate::ui::elements::{Canvas, Foot, Frame, TARGET, Taps, Touch};
 use crate::ui::keyboard::{self, Keyboard};
@@ -41,8 +41,6 @@ const MILLISECONDS: u64 = 1000;
 const FULL_EVERY: u32 = 6;
 /// The waveform of a partial page turn.
 const TURN: Waveform = Waveform::Reagl;
-/// The field of an article's front matter that names its lead image.
-const IMAGE: &str = "image";
 /// A wake this many seconds before the alarm's time is the alarm's: the clock that wakes the Kindle and the system's count whole seconds and stand up to one apart (measured: a wake in the second before).
 const ALARM_SLACK: i64 = 1;
 const BRIEF: &str = "Brief";
@@ -337,6 +335,19 @@ enum Awaiting {
     Brief,
 }
 
+/// How the Kindle rests under its sleep screen.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rest {
+    /// It does not: the screen is the reader's.
+    Awake,
+    /// It stays awake until the network is quiet.
+    Delivering,
+    /// It is suspended with this alarm set.
+    Asleep { alarm: i64 },
+    /// It stays awake since this moment, on the clock of `Now::up`, at which a suspend with this alarm was refused.
+    Dozing { alarm: i64, from: u64 },
+}
+
 /// The interface: what is on the screen, and what each happening makes of it.
 pub struct View {
     settings: Settings,
@@ -392,12 +403,7 @@ pub struct View {
     woke: Option<Stamp>,
     /// Whether the power key is down by a press that counts.
     is_power_down: bool,
-    /// The alarm the Kindle sleeps with.
-    alarm: Option<i64>,
-    /// Since when the Kindle keeps its sleep screen awake, a suspend having been refused; on the clock of `Now::up`.
-    dozing_from: Option<u64>,
-    /// Whether the Kindle keeps its sleep screen awake until the network is quiet.
-    is_delivering: bool,
+    rest: Rest,
 }
 
 impl View {
@@ -440,9 +446,7 @@ impl View {
             is_sleep_due: false,
             woke: None,
             is_power_down: false,
-            alarm: None,
-            dozing_from: None,
-            is_delivering: false,
+            rest: Rest::Awake,
         }
     }
 
@@ -452,8 +456,8 @@ impl View {
 
     /// The milliseconds from now after which the interface is to be told `Tick`: the idle time's end or the edition's time, or while it dozes the alarm or the next try to sleep.
     pub fn tick_in(&self, now: &Now) -> u64 {
-        let (from, at) = match (self.dozing_from, self.alarm) {
-            (Some(from), Some(alarm)) => (from, Some(alarm)),
+        let (from, at) = match self.rest {
+            Rest::Dozing { alarm, from } => (from, Some(alarm)),
             _ => (self.idle_from, self.edition_at),
         };
         let idle = (from + power::IDLE_SECONDS * MILLISECONDS).saturating_sub(now.up);
@@ -467,7 +471,7 @@ impl View {
 
     /// Whether the sleep screen is shown.
     fn is_resting(&self) -> bool {
-        self.dozing_from.is_some() || self.is_delivering
+        self.rest != Rest::Awake
     }
 
     /// Takes what happened, paints what it changes, and returns what the shell is to do.
@@ -540,28 +544,32 @@ impl View {
                 let due = self.due(now);
                 self.refresh(now, picture, fonts).into_iter().chain(due).collect()
             }
-            Happening::Tick => match (self.dozing_from, self.alarm) {
-                (Some(_), Some(alarm)) if now.wall.seconds >= alarm => self.deliver(),
-                (Some(_), _) => vec![Step::Suspend],
+            Happening::Tick => match self.rest {
+                Rest::Dozing { alarm, .. } if now.wall.seconds >= alarm => self.deliver(),
+                Rest::Dozing { .. } => vec![Step::Suspend],
                 // What runs on the network keeps the Kindle awake.
-                (None, _) if self.is_online => {
+                _ if self.is_online => {
                     self.idle_from = now.up;
                     Vec::new()
                 }
-                (None, _) => {
+                _ => {
                     self.is_sleep_due = true;
                     vec![Step::ReadSupply]
                 }
             },
             Happening::Woke => {
                 self.woke = Some(now.wall);
-                match self.alarm.is_some_and(|alarm| now.wall.seconds + ALARM_SLACK >= alarm) {
-                    true => self.deliver(),
-                    false => self.wake(now, picture, fonts),
+                match self.rest {
+                    Rest::Asleep { alarm } | Rest::Dozing { alarm, .. } if now.wall.seconds + ALARM_SLACK >= alarm => {
+                        self.deliver()
+                    }
+                    _ => self.wake(now, picture, fonts),
                 }
             }
             Happening::Refused => {
-                self.dozing_from = Some(now.up);
+                if let Rest::Asleep { alarm } | Rest::Dozing { alarm, .. } = self.rest {
+                    self.rest = Rest::Dozing { alarm, from: now.up };
+                }
                 vec![Step::Log("suspend refused".into())]
             }
             Happening::Leaving => self.kept(),
@@ -578,8 +586,8 @@ impl View {
             Happening::Quiet => {
                 // Work that was asked for since has not begun yet.
                 self.is_online = !self.running.is_empty();
-                match !self.is_online && mem::take(&mut self.is_delivering) {
-                    true => self.rest(now),
+                match !self.is_online && self.rest == Rest::Delivering {
+                    true => self.suspend(now),
                     false => self.refresh(now, picture, fonts),
                 }
             }
@@ -635,12 +643,12 @@ impl View {
                 if left > 1 { Vec::new() } else { self.indexed(now, picture, fonts) }
             }
             Awaiting::Article(at) => {
-                let (fields, body) = library::split(text).unwrap_or_default();
-                let lead = library::lead_path(path).filter(|_| fields.iter().any(|(key, _)| *key == IMAGE));
+                let file = File::parse(text).unwrap_or_default();
+                let lead = library::lead_path(path).filter(|_| !file.field(library::IMAGE).is_empty());
                 let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
-                let named = markdown::pictures(body).map(|name| format!("{folder}/{name}"));
+                let named = markdown::pictures(file.body).map(|name| format!("{folder}/{name}"));
                 let files: Vec<String> = lead.into_iter().chain(named).collect();
-                let text = Text { body: body.into(), ..Text::default() };
+                let text = Text { body: file.body.into(), ..Text::default() };
                 if files.is_empty() {
                     return self.open(at, text, now, picture, fonts);
                 }
@@ -689,11 +697,12 @@ impl View {
     /// The index is whole: marks the articles that have a brief and those that were picked, keeps it, and shows what it changed. The first time the front page is shown, and an edition that is due is fetched.
     fn indexed(&mut self, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
         self.awaiting = Awaiting::Nothing;
+        let (briefs, pickers) = (self.briefs.iter().collect::<BTreeSet<_>>(), self.feeds.pickers());
         for entry in &mut self.index.entries {
-            entry.has_brief = library::brief_path(&entry.path).is_some_and(|brief| self.briefs.contains(&brief));
-            entry.picked = self.feeds.pickers(&entry.key);
+            entry.has_brief = library::brief_path(&entry.path).is_some_and(|brief| briefs.contains(&brief));
+            entry.picked = pickers.get(entry.key.as_str()).cloned().unwrap_or_default();
         }
-        let mut steps = vec![Step::Write(library::INDEX.into(), self.index.write())];
+        let mut steps = vec![self.index_written()];
         if self.is_begun {
             steps.extend(self.refresh(now, picture, fonts));
             return steps;
@@ -791,8 +800,7 @@ impl View {
     /// Adds what came since to the open list for as long as that has room on its one page; what it shows stays where it is.
     fn admit(&mut self, now: &Now, picture: &mut Picture, fonts: &Fonts) {
         let Some(page) = self.screen.list().filter(|_| self.newer.is_none()) else { return };
-        let came = self.facts(0).openable(page);
-        for key in came.into_iter().filter(|key| !self.shown.contains(key)).collect::<Vec<_>>() {
+        for key in self.facts(0).unshown(page) {
             let pages = |view: &Self| if let Screen::Menu(menu) = &view.screen { menu.painted.pages } else { 0 };
             if pages(self) > 1 {
                 return;
@@ -1014,7 +1022,7 @@ impl View {
         vec![
             Step::Light(self.settings.light),
             Step::Show(Refresh { area: panel.light, waveform: Waveform::Du, is_full: false }),
-            Step::Write(session::SETTINGS.into(), self.settings.write()),
+            self.settings_written(),
         ]
     }
 
@@ -1037,7 +1045,7 @@ impl View {
             self.front_turns[place] = 0;
         } else {
             self.settings.section = Section::ALL[place];
-            steps.push(Step::Write(session::SETTINGS.into(), self.settings.write()));
+            steps.push(self.settings_written());
         }
         self.settle();
         self.paint(now, picture, fonts);
@@ -1171,7 +1179,7 @@ impl View {
         (self.shelf_at, self.shelf, self.newer) = (Some(url.clone()), shelf, None);
         self.settle();
         let is_new = self.shelf.fetched == 0 || archive::is_live(&url);
-        let source = Url::parse(&url).and_then(|url| Source::of_page(&url));
+        let source = Source::of_address(&url);
         let is_open = source.is_some_and(|source| self.shelf.open(source, &self.feeds).next().is_some());
         let mut steps = self.leave_lists();
         let started = if is_new || is_open { self.run(Job::Fetch(Order::List { url, is_new })) } else { None };
@@ -1235,7 +1243,7 @@ impl View {
                 return vec![self.full(picture)];
             }
             (Act::Forget(ssid), Screen::Menu(menu)) => {
-                self.networks.retain(|network| network.ssid != ssid);
+                self.networks = wpa::without(mem::take(&mut self.networks), &ssid);
                 steps.push(Step::Write(wpa::SECRETS.into(), wpa::secrets(&self.networks)));
                 **menu = Menu::at(Page::Wifi);
             }
@@ -1251,7 +1259,7 @@ impl View {
             _ => return steps,
         }
         if self.settings != before {
-            steps.push(Step::Write(session::SETTINGS.into(), self.settings.write()));
+            steps.push(self.settings_written());
         }
         self.paint(now, picture, fonts);
         steps.push(self.turn(picture));
@@ -1300,7 +1308,7 @@ impl View {
                 self.briefs.extend(library::brief_path(path));
                 let entries = self.index.entries.iter_mut();
                 entries.filter(|entry| entry.path == *path).for_each(|entry| entry.has_brief = true);
-                steps.push(Step::Write(library::INDEX.into(), self.index.write()));
+                steps.push(self.index_written());
             }
             _ => {}
         }
@@ -1328,7 +1336,8 @@ impl View {
         }
         match &self.screen {
             Screen::Awaited(awaited) => {
-                let at = self.facts(0).article_of(&awaited.line);
+                let facts = self.facts(0);
+                let at = facts.article_of(&awaited.line, &facts.places());
                 at.map_or_else(Vec::new, |at| self.ask_article(at))
             }
             Screen::Article(reading) => {
@@ -1371,10 +1380,18 @@ impl View {
         }
     }
 
+    fn index_written(&self) -> Step {
+        Step::Write(library::INDEX.into(), self.index.write())
+    }
+
+    fn settings_written(&self) -> Step {
+        Step::Write(SETTINGS.into(), self.settings.write())
+    }
+
     /// The step that keeps the index where an article is open, whose progress it holds.
     fn kept(&self) -> Vec<Step> {
         match self.screen {
-            Screen::Article(_) => vec![Step::Write(library::INDEX.into(), self.index.write())],
+            Screen::Article(_) => vec![self.index_written()],
             Screen::Menu(_) | Screen::Awaited(_) => Vec::new(),
         }
     }
@@ -1404,7 +1421,7 @@ impl View {
     fn restyle(&mut self) -> Vec<Step> {
         let (theme, size) = (self.settings.theme, self.settings.size);
         self.look = themes::look(theme, size);
-        vec![Step::Write(session::SETTINGS.into(), self.settings.write()), Step::LoadFonts(theme, size)]
+        vec![self.settings_written(), Step::LoadFonts(theme, size)]
     }
 
     /// Lays the open articles and their briefs out anew in the look.
@@ -1451,12 +1468,11 @@ impl View {
 
     /// Shows the screen the Kindle went to sleep on, a list with all that came since, and fetches where the edition's time has passed without a fetch.
     fn wake(&mut self, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
-        (self.dozing_from, self.is_delivering, self.alarm) = (None, false, None);
+        self.rest = Rest::Awake;
         (self.idle_from, self.edition_at) = (now.up, Some(self.next_edition(now)));
         self.tracker = Tracker::new(self.width);
         let due = self.due(now);
-        let came = self.screen.list().map_or_else(Vec::new, |page| self.facts(0).openable(page));
-        if came.iter().any(|key| !self.shown.contains(key)) {
+        if self.screen.list().is_some_and(|page| !self.facts(0).unshown(page).is_empty()) {
             self.show_new();
         }
         self.paint(now, picture, fonts);
@@ -1469,7 +1485,7 @@ impl View {
 
     /// The edition's time has come under the sleep screen: the screen stays, and the fetch's end sends the Kindle back to sleep.
     fn deliver(&mut self) -> Vec<Step> {
-        (self.dozing_from, self.is_delivering, self.alarm) = (None, true, None);
+        self.rest = Rest::Delivering;
         let mut steps = vec![Step::Log("edition due".into())];
         steps.extend(self.run(EDITION));
         steps
@@ -1488,18 +1504,18 @@ impl View {
         let lists: Vec<Order> = lists.collect();
         steps.extend(lists.into_iter().map(|order| self.stop(order)));
         steps.extend([self.full(picture), Step::Light(0)]);
-        steps.extend(self.rest(now));
+        steps.extend(self.suspend(now));
         steps
     }
 
     /// The steps that suspend the Kindle under its sleep screen with the alarm set for the next edition; what runs on the network is waited for.
-    fn rest(&mut self, now: &Now) -> Vec<Step> {
+    fn suspend(&mut self, now: &Now) -> Vec<Step> {
         if self.is_online {
-            self.is_delivering = true;
+            self.rest = Rest::Delivering;
             return vec![Step::Log("sleep once the network is quiet".into())];
         }
         let alarm = self.next_edition(now);
-        self.alarm = Some(alarm);
+        self.rest = Rest::Asleep { alarm };
         vec![Step::Log(format!("sleep, alarm {alarm}")), Step::Alarm(alarm), Step::Suspend]
     }
 }
@@ -1837,7 +1853,7 @@ mod tests {
         (0..2).for_each(|_| drop(bench.key(Key::Next)));
         let switched = bench.tap(RIGHT);
         assert!(
-            matches!(&switched[1], Step::Write(path, file) if path == session::SETTINGS && file.contains("section Aggregators & Archives\n"))
+            matches!(&switched[1], Step::Write(path, file) if path == SETTINGS && file.contains("section Aggregators & Archives\n"))
         );
         assert_eq!(switched[2], whole(&bench.picture, Waveform::Reagl, false), "without a flash");
         let state = |bench: &Bench| (bench.view.settings.section, bench.view.front_turns);
@@ -2084,6 +2100,27 @@ mod tests {
     }
 
     #[test]
+    fn picture_within_a_text_is_shown_alike_each_time() {
+        let figure = "library/aeon/2026-12-14-a.1.png";
+        let (mut bench, file) = Bench::with_article("");
+        let file = file.replacen("---\n\n", "---\n\n![](2026-12-14-a.1.png)\n\n", 1);
+        bench.choose(&Act::Read(0));
+        assert_eq!(bench.loaded(PATH, &file), [Step::Read(figure.into())], "its file is asked for with the text");
+        bench.feed(Happening::Loaded { path: figure, bytes: &png::encode(8, 4, &[0; 32]) }, EVENING, 0);
+        let shown = bench.picture.clone();
+        let black = shown.pixels().iter().filter(|pixel| **pixel == 0).count();
+        assert!(black > 800 * 400, "as wide as the panel: {black} black pixels");
+        bench.menu();
+        bench.tap((500, 1000));
+        assert!(bench.picture == shown, "after the menu lay over it");
+        bench.key(Key::Next);
+        bench.key(Key::Previous);
+        assert!(bench.picture == shown, "after its page was left");
+        bench.feed(Happening::FontsLoaded, EVENING, 0);
+        assert!(bench.picture == shown, "and after the text was laid out anew");
+    }
+
+    #[test]
     fn sixth_turn_is_a_full_refresh() {
         let mut bench = Bench::reading();
         let shows: Vec<Step> = (0..6).map(|_| bench.tap((900, 700)).remove(1)).collect();
@@ -2104,7 +2141,7 @@ mod tests {
             let step = (band.left + (2 * place as i32 + 1) * band.width / 10, band.top + band.height / 2);
             let asked = bench.tap(step);
             let size = format!("size {}\n", SIZE_NAMES[place]);
-            assert!(matches!(&asked[1], Step::Write(path, file) if path == session::SETTINGS && file.contains(&size)));
+            assert!(matches!(&asked[1], Step::Write(path, file) if path == SETTINGS && file.contains(&size)));
             assert_eq!(asked[2], Step::LoadFonts(Theme::Book, place), "a size's strikes are asked for");
             let shown = bench.feed(Happening::FontsLoaded, EVENING, 0);
             assert_eq!(shown, [whole(&bench.picture, Waveform::Gc16, true)], "and the page shown once they are there");
@@ -2416,9 +2453,7 @@ mod tests {
         let mut bench = Bench::in_settings();
         bench.choose(&Act::Open(Page::Theme));
         let chosen = bench.choose(&Act::Theme(Theme::Terminal));
-        assert!(
-            matches!(&chosen[1], Step::Write(path, file) if path == session::SETTINGS && file.contains("terminal"))
-        );
+        assert!(matches!(&chosen[1], Step::Write(path, file) if path == SETTINGS && file.contains("terminal")));
         assert_eq!(chosen[2], Step::LoadFonts(Theme::Terminal, 2), "a theme's strikes are loaded before it is shown");
         let shown = bench.feed(Happening::FontsLoaded, EVENING, 0);
         assert_eq!(shown, [whole(&bench.picture, Waveform::Gc16, true)]);
@@ -2522,9 +2557,7 @@ mod tests {
         let slider = panel.light;
         let set = bench.tap((slider.left + slider.width / 2, slider.top + 50));
         assert_eq!(set[1], Step::Light(1023), "half the way is a quarter of the light");
-        assert!(
-            matches!(&set[3], Step::Write(path, file) if path == session::SETTINGS && file.contains("light 1023\n"))
-        );
+        assert!(matches!(&set[3], Step::Write(path, file) if path == SETTINGS && file.contains("light 1023\n")));
         let dragged = bench.swipe((slider.left, slider.top + 50), (1071, panel.size.top + 20));
         assert_eq!(
             dragged[1],

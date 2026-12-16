@@ -1,10 +1,10 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::codec::Flaw;
 use crate::codec::bytes::be32;
 use crate::codec::checksum::{adler32, crc32};
 use crate::codec::inflate::unzlib;
+use crate::codec::{Flaw, HELD_MOST};
 
 const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 const BITS_PER_SAMPLE: u8 = 8;
@@ -121,6 +121,7 @@ pub fn decode(file: &[u8]) -> Result<(usize, usize, Vec<u8>), Flaw> {
     let header = header.ok_or(Flaw)?;
     let &[_, _, _, _, _, _, _, _, depth, kind, 0, 0, interlace] = header else { return Err(Flaw) };
     let (width, height) = (be32(header, 0).ok_or(Flaw)? as usize, be32(header, 4).ok_or(Flaw)? as usize);
+    let count = width.checked_mul(height).filter(|count| (1..=HELD_MOST).contains(count)).ok_or(Flaw)?;
     let depth = usize::from(depth);
     let samples = match (kind, depth) {
         (GRAYSCALE, 1 | 2 | 4 | 8 | 16) | (PALETTE, 1 | 2 | 4 | 8) => 1,
@@ -139,7 +140,7 @@ pub fn decode(file: &[u8]) -> Result<(usize, usize, Vec<u8>), Flaw> {
         let (wide, high) = (width.saturating_sub(left).div_ceil(across), height.saturating_sub(top).div_ceil(down));
         (wide, high, (wide as u64 * (samples * depth) as u64).div_ceil(8))
     };
-    let rows = unzlib(&data)?;
+    let rows = unzlib(&data, HELD_MOST)?;
     let needed: u64 = passes
         .iter()
         .map(|pass| extent(*pass))
@@ -147,7 +148,7 @@ pub fn decode(file: &[u8]) -> Result<(usize, usize, Vec<u8>), Flaw> {
         .map(|(_, high, bytes)| high as u64 * (1 + bytes))
         .sum();
     // A header may claim any size: the rows it claims are all there, or it is no picture.
-    if width == 0 || height == 0 || (rows.len() as u64) < needed {
+    if (rows.len() as u64) < needed {
         return Err(Flaw);
     }
     // One sample of a row, by its place among the row's samples; of 16 bits the higher eight.
@@ -173,7 +174,7 @@ pub fn decode(file: &[u8]) -> Result<(usize, usize, Vec<u8>), Flaw> {
             _ => on_white(luma(at(0), at(1), at(2)), at(3)),
         }
     };
-    let mut pixels = vec![0; width.checked_mul(height).ok_or(Flaw)?];
+    let mut pixels = vec![0; count];
     let step = (samples * depth).div_ceil(8);
     let mut coded = rows.as_slice();
     for pass in passes {
@@ -209,7 +210,7 @@ mod tests {
         assert_eq!(be32(&file, 29), Some(crc32(&file[12..29])), "a chunk's sum covers its kind and body");
         let length = be32(&file, 33).expect("the data chunk's length") as usize;
         assert_eq!(&file[37..41], b"IDAT", "the data chunk follows");
-        let rows = unzlib(&file[41..41 + length]).expect("a zlib stream");
+        let rows = unzlib(&file[41..41 + length], HELD_MOST).expect("a zlib stream");
         assert_eq!(rows, [0, 0, 40, 80, 0, 120, 160, 200], "each row behind its filter byte");
         assert_eq!(&file[file.len() - 8..file.len() - 4], b"IEND", "the end chunk closes the file");
     }
@@ -219,7 +220,7 @@ mod tests {
         let pixels = alloc::vec![7u8; 300 * 300];
         let file = encode(300, 300, &pixels);
         let length = be32(&file, 33).expect("the data chunk's length") as usize;
-        let rows = unzlib(&file[41..41 + length]).expect("a zlib stream of two stored blocks");
+        let rows = unzlib(&file[41..41 + length], HELD_MOST).expect("a zlib stream of two stored blocks");
         assert_eq!(rows.len(), 301 * 300, "every row with its filter byte");
         assert_eq!(decode(&file), Ok((300, 300, pixels)), "and the picture reads back");
     }
@@ -257,6 +258,8 @@ mod tests {
         assert_eq!(decode(&file[..file.len() / 2]), Err(Flaw), "a file cut short");
         let mut vast = file.to_vec();
         vast[16..24].fill(0x7F);
+        assert_eq!(decode(&vast), Err(Flaw), "a header that claims more pixels than are held");
+        vast[16..24].copy_from_slice(&[0, 0, 0, 9, 0, 0, 0, 8]);
         assert_eq!(decode(&vast), Err(Flaw), "a header that claims more rows than the file holds");
         for (_, file, _) in PICTURES {
             let mut bent = file.to_vec();

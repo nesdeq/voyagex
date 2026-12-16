@@ -1,3 +1,4 @@
+use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -28,6 +29,13 @@ const OWN: [(&str, &str); 5] = [
 ];
 /// The statuses that send the client to another address.
 const REDIRECTS: [u16; 5] = [301, 302, 303, 307, 308];
+/// An answer of this many bytes or more, as it is sent or unpacked, is no page and no picture: a fourteenth of the Kindle's free memory, for a link may lead to anything.
+pub const MOST: usize = 32 << 20;
+
+/// A host's name without its `www.`.
+pub fn site(host: &str) -> &str {
+    host.strip_prefix("www.").unwrap_or(host)
+}
 
 /// Where a request goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,9 +93,8 @@ impl Url {
         if self.port == PLAIN_PORT { Self { is_secure: true, port: SECURE_PORT, ..self } } else { self }
     }
 
-    /// The host's name without its `www.`.
     pub fn site(&self) -> &str {
-        self.host.strip_prefix("www.").unwrap_or(&self.host)
+        site(&self.host)
     }
 
     /// What tells the page from every other: its address without the scheme, the `www.`, a closing slash and the trackers.
@@ -149,14 +156,15 @@ impl Response {
         let sent = &bytes[end + 4..];
         let is = |name: &str, value: &str| response.header(name).is_some_and(|given| given.eq_ignore_ascii_case(value));
         let body = if is("Transfer-Encoding", "chunked") {
-            unchunk(sent)?
+            Cow::Owned(unchunk(sent)?)
         } else {
-            match response.header("Content-Length").map(|length| length.parse::<usize>()) {
-                Some(length) => sent.get(..length.map_err(|_| Flaw)?).ok_or(Flaw)?.to_vec(),
-                None => sent.to_vec(),
-            }
+            Cow::Borrowed(match response.header("Content-Length").map(|length| length.parse::<usize>()) {
+                Some(length) => sent.get(..length.map_err(|_| Flaw)?).ok_or(Flaw)?,
+                None => sent,
+            })
         };
-        response.body = if is("Content-Encoding", "gzip") && !body.is_empty() { gunzip(&body)? } else { body };
+        let is_packed = is("Content-Encoding", "gzip") && !body.is_empty();
+        response.body = if is_packed { gunzip(&body, MOST)? } else { body.into_owned() };
         Ok(response)
     }
 

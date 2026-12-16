@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 use std::{env, fs};
 
 use voyagex_funcore::codec::png;
-use voyagex_funcore::domain::library::{self, INDEX, LIBRARY};
-use voyagex_funcore::domain::settings::{SIZE_NAMES, Theme};
+use voyagex_funcore::domain::edition::Edition;
+use voyagex_funcore::domain::library::{self, INDEX, LEAD, LIBRARY};
+use voyagex_funcore::domain::settings::{SIZE_NAMES, Settings, Theme};
 use voyagex_funcore::gfx::WHITE;
 use voyagex_funcore::gfx::face::{Fonts, MEDIUM, file_name};
 use voyagex_funcore::gfx::picture::Picture;
@@ -22,8 +23,7 @@ const WIDTH: usize = 1072;
 const HEIGHT: usize = 1448;
 const FIXTURES: &str = "fixtures";
 const STRIKES: &str = "fonts/strikes";
-/// The endings of a lead picture's file and of the fixture image it is made from.
-const LEAD: &str = ".lead.png";
+/// The ending of the fixture image a lead picture is made from.
 const IMAGE: &str = ".jpg";
 /// 2026-12-15 16:41:01 UTC.
 const MOMENT: i64 = 1_797_352_861;
@@ -236,8 +236,9 @@ fn main() {
     assert_eq!(FONTS, "fonts", "the strikes lie in the workspace as on the Kindle");
     for theme in Theme::ALL {
         println!("{}", theme.name());
-        let settings = format!("theme {}\nsize {name}\nzone CET-1CEST,M3.5.0,M10.5.0/3\n", theme.name());
-        let edition = format!("fetched {MOMENT}\nkept 6\nfailed 0\nclosed 2\n");
+        let zone_rule = "CET-1CEST,M3.5.0,M10.5.0/3".into();
+        let settings = Settings { theme, size, zone_rule, ..Settings::default() }.write();
+        let edition = Edition { fetched: MOMENT, kept: 6, failed: 0, closed: 2 }.write();
         let setup = Setup {
             settings: &settings,
             index: &index,
