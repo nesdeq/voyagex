@@ -14,7 +14,8 @@ It is also **a base to fork**: a working architecture for your own software on a
 
 - **A daily fetch.** At 06:30 the Kindle wakes itself, fetches what is new, and sleeps again. It keeps the whole article with its lead image, not the RSS excerpt.
 - **Magazines & Digests come to you.** Quanta Magazine, Nautilus, Noema, Aeon and n+1, and what [3 Quarks Daily](https://3quarksdaily.com) and [Arts & Letters Daily](https://www.aldaily.com) pick from the rest of the web, the newest first. An article that several of them name is kept once.
-- **Aggregators & Archives are there to browse.** The stories and threads of [Hacker News](https://news.ycombinator.com), the great essays of [The Electric Typewriter](https://tetw.org) and the bulletin board texts of [textfiles.com](http://textfiles.com), each fetched with a tap and kept like any other article.
+- **Aggregators & Archives are there to browse.** The stories and threads of [Hacker News](https://news.ycombinator.com), the great essays of [The Electric Typewriter](https://tetw.org) and the bulletin board texts of [textfiles.com](http://textfiles.com). Open a list and it fills with the articles that can be read, each kept like any other.
+- **Whole arXiv papers.** A link to a paper brings its full text with formulas, tables, figures and references, set for the e-ink page instead of shrunk from a PDF.
 - **An offline library.** Articles are Markdown files on the Kindle. Every list shows what is unread, how far an article is read and what is finished, and the one you were reading stands first. Nothing is deleted, and the library copies to a computer over USB.
 - **Book typography on e-paper.** Knuth and Plass line breaking, TeX hyphenation, five text sizes that the whole interface follows, 16-gray pictures.
 - **Four themes.** Book, Newspaper, Terminal and Classic Mac.
@@ -85,18 +86,20 @@ The first fetch takes everything the feeds list, about 230 articles in 12 minute
 
 ## Use
 
-Every screen says at the top where you are and has what it does at the foot.
+Every screen says at the top where you are. The row under that says what is happening, with one button for it.
 
 | Input | Does |
 |---|---|
-| tap the top, or swipe down from the top edge | the menu: light, text size, clock, battery, Wi-Fi, `Settings` |
+| tap the top, or swipe down from the top edge | the menu: `Fetch now`, light, text size, clock, battery, Wi-Fi, `Settings` |
+| tap the button in the row under the top | what it says: `Fetch now`, `Stop`, `Show`, `Refresh`, `Write brief`, `Try again`, `Join another` |
 | tap a section's name at the foot of the front page | switches to it; to its first page where it is open |
 | tap an article | opens it where you left it |
 | tap the right two thirds of an article, the left third | next, previous page |
 | squeeze the right side, the left side | next, previous page |
 | swipe left, swipe right | next, previous page |
 | tap `Back` at the left of the foot | what you came from |
-| tap the word at the right of the foot | what it says: `Brief`, `Write brief`, `Refresh`, `Lists`, `Fetch now`, `Join another` |
+| tap `Home` next to it | the front page |
+| tap the word at the right of the foot | `Brief`: the article's brief; `Lists`: the other lists of Hacker News |
 | power key | sleep, wake |
 
 | Command | Does |
@@ -113,6 +116,7 @@ All commands: [architecture.md](architecture.md#flash-and-control).
 
 - The USB console is a root shell for whoever holds the cable. Wi-Fi passphrases and the OpenAI key lie on the Kindle as plain files.
 - Wi-Fi is on only for a fetch, a brief, an archive, a scan, joining a network or listing the models.
+- An open list of Hacker News or The Electric Typewriter downloads the pages it links to, so their sites see a request from you. `Stop` or leaving the list ends that.
 - textfiles.com has no HTTPS, so its lists and texts come in the clear. Everything else comes over HTTPS.
 - An article's text goes to OpenAI only when you tap `Write brief`, with `store` set to `false`.
 
@@ -147,6 +151,8 @@ Voyagex is groundwork: an architecture that works, and one use case on top of it
 **Can it read other magazines, blogs or RSS feeds?** Yes, with a small change: a source is its name, its kind and the address of its feed. The article is found on most pages without a rule of its own.
 
 **Does it read articles behind a paywall?** No. A page that refuses the Kindle or gives only a teaser is skipped, and `Settings`, `Sources` counts it as not readable.
+
+**Does it read arXiv papers?** Yes, from arXiv's web version of a paper, not from the PDF. A paper that has no web version does not appear.
 
 **Does it open EPUB or PDF ebooks?** Not as it is. Its pages are set from Markdown, so a fork would add a parser for the format. A ready ebook reader for jailbroken Kindles is [KOReader](https://github.com/koreader/koreader).
 

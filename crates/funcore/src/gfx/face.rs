@@ -18,6 +18,11 @@ pub const fn pixels(points: u32) -> u16 {
 pub const TEXT_POINTS: [u32; 5] = [7, 8, 9, 10, 11];
 pub const MEDIUM: usize = 2;
 
+/// How raised and lowered text is set, by the MATH table of STIX Two Math: its size in hundredths of the text's (ScriptPercentScaleDown), and how far it stands over and under the line in thousandths of the em (SuperscriptShiftUp, SubscriptShiftDown).
+pub const SCRIPT_PERCENT: u16 = 70;
+pub const RAISE: i32 = 360;
+pub const LOWER: i32 = 210;
+
 /// A typeface in one style.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Face {
@@ -36,10 +41,12 @@ pub enum Face {
     ArkPixel12,
     ArkPixelMono12,
     Jersey10,
+    /// The signs of formulas, which the other faces take from it where they lack them.
+    Math,
 }
 
 impl Face {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Literata,
         Self::LiterataItalic,
         Self::LiterataBold,
@@ -55,6 +62,7 @@ impl Face {
         Self::ArkPixel12,
         Self::ArkPixelMono12,
         Self::Jersey10,
+        Self::Math,
     ];
 
     /// The name the face's strike files begin with.
@@ -75,7 +83,13 @@ impl Face {
             Self::ArkPixel12 => "arkpixel12",
             Self::ArkPixelMono12 => "arkpixel-mono12",
             Self::Jersey10 => "jersey10",
+            Self::Math => "stixmath",
         }
+    }
+
+    /// The characters the face's strikes hold where it has them.
+    pub fn repertoire(self) -> &'static [RangeInclusive<u32>] {
+        if self == Self::Math { &FORMULAS } else { &REPERTOIRE }
     }
 
     /// For a face drawn on squares, how many of them its em is high, as a fraction.
@@ -102,8 +116,23 @@ pub fn parse_file_name(name: &str) -> Option<(Face, u16)> {
     Some((Face::ALL.into_iter().find(|candidate| candidate.name() == face)?, em.parse().ok()?))
 }
 
-/// The characters a strike holds where its face has them: Latin with its accents, the modifier letters, Greek, the typographic punctuation, raised and lowered figures, arrows, the signs of formulas, box lines and blocks, the f-ligatures.
-pub const REPERTOIRE: [RangeInclusive<u32>; 17] = [
+/// Accents set over a letter, Greek, the punctuation, raised and lowered figures, letter-like signs, arrows, operators, brackets and shapes, and the letters of formulas in their styles.
+const FORMULAS: [RangeInclusive<u32>; 12] = [
+    0x0300..=0x036F,
+    0x0370..=0x03FF,
+    0x2010..=0x205F,
+    0x2070..=0x209C,
+    0x20D0..=0x20EF,
+    0x2100..=0x214F,
+    0x2190..=0x23FF,
+    0x25A0..=0x25FF,
+    0x2605..=0x2606,
+    0x27C0..=0x27FF,
+    0x2900..=0x2AFF,
+    0x1D400..=0x1D7FF,
+];
+/// Latin with its accents, the modifier letters, Greek, the typographic punctuation, raised and lowered figures, arrows, the signs of formulas, box lines and blocks, the f-ligatures.
+const REPERTOIRE: [RangeInclusive<u32>; 17] = [
     0x0020..=0x007E,
     0x00A0..=0x00FF,
     0x0100..=0x017F,
@@ -135,8 +164,10 @@ impl Fonts {
     }
 
     pub fn strike(&self, face: Face, em: u16) -> Option<Strike<'_>> {
-        let (_, _, file) = self.strikes.iter().find(|(held, size, _)| (*held, *size) == (face, em))?;
-        Strike::read(file)
+        let file = |face: Face| {
+            self.strikes.iter().find(|(held, size, _)| (*held, *size) == (face, em)).map(|(_, _, file)| file.as_slice())
+        };
+        Some(Strike::read(file(face)?)?.with_spare(file(Face::Math)))
     }
 }
 

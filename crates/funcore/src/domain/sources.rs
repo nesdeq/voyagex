@@ -170,9 +170,32 @@ impl Source {
     }
 }
 
-/// An address in the form it is asked for: over HTTPS, but for textfiles.com, which answers in the clear alone.
+/// The site that has papers, the folders in which it has a paper's abstract, its print and its text, and the ending its prints may have.
+const PAPERS: &str = "arxiv.org";
+const FOLDERS: [&str; 3] = ["/abs/", "/pdf/", "/html/"];
+const TEXT_FOLDER: &str = "/html/";
+const PRINT: &str = ".pdf";
+
+/// The number of the paper an address leads to, without the version it may name.
+fn paper(url: &Url) -> Option<&str> {
+    let path = url.path.split('?').next()?;
+    let number = FOLDERS.iter().find_map(|folder| path.strip_prefix(folder)).filter(|_| url.site() == PAPERS)?;
+    let number = number.strip_suffix(PRINT).unwrap_or(number).trim_end_matches('/');
+    let is_version = |version: &str| !version.is_empty() && version.bytes().all(|digit| digit.is_ascii_digit());
+    let number =
+        number.rsplit_once('v').filter(|(_, version)| is_version(version)).map_or(number, |(number, _)| number);
+    (!number.is_empty()).then_some(number)
+}
+
+pub fn is_paper(url: &Url) -> bool {
+    paper(url).is_some()
+}
+
+/// An address in the form it is asked for: over HTTPS, but for textfiles.com, which answers in the clear alone; a paper's as that of its text, whichever of its pages is named.
 pub fn reached(url: Url) -> Url {
-    if Source::of_page(&url) == Some(Source::TextFiles) { url } else { url.secured() }
+    let path = paper(&url).map(|number| [TEXT_FOLDER, number].concat());
+    let url = if Source::of_page(&url) == Some(Source::TextFiles) { url } else { url.secured() };
+    Url { path: path.unwrap_or_else(|| url.path.clone()), ..url }
 }
 
 /// Who wrote what a digest quotes, and where it appeared, where the first paragraph of its item says so: `A. Writer in Time:`.
@@ -214,6 +237,22 @@ mod tests {
         }
         let plain = Url::parse("http://example.org/a").expect("an address");
         assert!(reached(plain).is_secure, "any other page is asked over HTTPS");
+    }
+
+    #[test]
+    fn papers_are_asked_for_whole() {
+        let asked = |address: &str| reached(Url::parse(address).expect("an address")).key();
+        for address in [
+            "https://arxiv.org/abs/2612.23815",
+            "http://www.arxiv.org/pdf/2612.23815v2.pdf",
+            "https://arxiv.org/pdf/2612.23815?download=1",
+            "https://arxiv.org/html/2612.23815v1",
+        ] {
+            assert_eq!(asked(address), "arxiv.org/html/2612.23815", "{address}");
+        }
+        assert_eq!(asked("https://arxiv.org/abs/cs/0112017"), "arxiv.org/html/cs/0112017");
+        assert_eq!(asked("https://arxiv.org/list/cs.OS"), "arxiv.org/list/cs.OS", "another page of the site");
+        assert_eq!(asked("https://example.org/abs/1v2"), "example.org/abs/1v2", "or of another");
     }
 
     #[test]

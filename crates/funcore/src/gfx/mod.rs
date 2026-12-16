@@ -1,6 +1,8 @@
 pub mod dither;
+pub mod drawing;
 pub mod face;
 pub mod font;
+pub mod outline;
 pub mod picture;
 pub mod scale;
 
@@ -74,6 +76,14 @@ impl Rect {
 
     pub fn is_empty(&self) -> bool {
         self.width <= 0 || self.height <= 0
+    }
+
+    pub fn columns(&self) -> Range<i32> {
+        self.left..self.right()
+    }
+
+    pub fn rows(&self) -> Range<i32> {
+        self.top..self.bottom()
     }
 
     /// The pixels both hold.

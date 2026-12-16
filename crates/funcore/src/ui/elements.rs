@@ -3,9 +3,10 @@ use alloc::vec::Vec;
 
 use crate::format::markdown::Style;
 use crate::gfx::Rect;
-use crate::gfx::face::{Face, Fonts};
+use crate::gfx::face::{Face, Fonts, LOWER, RAISE};
 use crate::gfx::font::{PIXEL, Strike};
 use crate::gfx::picture::Picture;
+use crate::input::touch::Point;
 use crate::ui::look::{Chrome, Look, Type};
 
 /// Nothing that is tapped is smaller than this: 9 mm at 300 pixels an inch.
@@ -16,9 +17,10 @@ const PAD: i32 = 16;
 const ELLIPSIS: char = '\u{2026}';
 /// What stands between two facts of a line.
 pub const BETWEEN: &str = " \u{B7} ";
-/// What a tap on the top band of every screen opens, and what one at the left of its foot does.
+/// What a tap on the top band of every screen opens, and what those at the left of its foot do.
 const MENU: &str = "Menu";
 const BACK: &str = "Back";
+const HOME: &str = "Home";
 /// The most lines the name of a section takes in its half of the foot.
 const SECTION_LINES: usize = 2;
 
@@ -29,17 +31,59 @@ pub struct Canvas<'a> {
     pub look: &'a Look,
 }
 
-/// What a screen's chrome leaves for its content, between its margins and as wide as the chrome lets anything be, and where the left and the right of its foot are tapped; what is not there is empty.
+/// What a screen's chrome leaves for its content, between its margins and as wide as the chrome lets anything be, and where the chrome is tapped.
 pub struct Framed {
     pub content: Rect,
     pub wide: Rect,
-    pub foot: [Rect; 2],
+    pub taps: Taps,
+}
+
+/// What of a screen's chrome a finger meets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Touch {
+    Menu,
+    /// What the row of state offers to do.
+    Status,
+    Back,
+    Home,
+    /// What the screen does, at the right of its foot.
+    Action,
+    /// The section at this place.
+    Section(usize),
+}
+
+/// Where a screen's chrome is tapped; what is not there is empty.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Taps {
+    /// Above this lies the top band.
+    pub top: i32,
+    pub status: Rect,
+    pub back: Rect,
+    pub home: Rect,
+    pub action: Rect,
+    pub sections: [Rect; 2],
+}
+
+impl Taps {
+    pub fn at(&self, at: Point) -> Option<Touch> {
+        let [first, second] = self.sections;
+        let areas = [
+            (self.status, Touch::Status),
+            (self.back, Touch::Back),
+            (self.home, Touch::Home),
+            (self.action, Touch::Action),
+            (first, Touch::Section(0)),
+            (second, Touch::Section(1)),
+        ];
+        let touched = areas.into_iter().find(|(area, _)| at.is_in(area)).map(|(_, touch)| touch);
+        touched.or((at.y < self.top).then_some(Touch::Menu))
+    }
 }
 
 /// What stands at a screen's foot.
 #[derive(Clone, Copy, Debug)]
 pub enum Foot<'a> {
-    /// The way back, the page that is shown, and what the screen does.
+    /// The ways back and home, the page that is shown, and what the screen does.
     Back { turn: &'a str, action: &'a str },
     /// The front page's two sections, the one at this place open.
     Sections([&'a str; 2], usize),
@@ -57,6 +101,8 @@ pub struct Frame<'a> {
     pub title: &'a str,
     /// What stands before the menu's name in the top band.
     pub note: &'a str,
+    /// The row under the top band: what is the case, and the word for what can be done about it.
+    pub status: Option<(&'a str, &'a str)>,
     pub foot: Foot<'a>,
     /// How far the text it shows is read, in hundredths, which its foot's rule shows.
     pub progress: Option<u8>,
@@ -115,6 +161,12 @@ impl Canvas<'_> {
     pub fn run(&mut self, style: Style, x: i32, baseline: i32, text: &str, is_hyphenated: bool) {
         let (kind, look) = (self.look.of(style), self.look);
         let Some(strike) = self.fonts.strike(kind.face, kind.em) else { return };
+        let em = i32::from(look.regular.em);
+        let baseline = match style {
+            Style::Raised => baseline - em * RAISE / 1000,
+            Style::Lowered => baseline + em * LOWER / 1000,
+            _ => baseline,
+        };
         let mut end = strike.draw(self.picture, x, baseline, text, look.ink);
         if is_hyphenated {
             end = strike.draw(self.picture, end, baseline, "-", look.ink);
@@ -213,6 +265,26 @@ impl Canvas<'_> {
         let baseline = inner.top + (inner.height + self.ascent(kind)) / 2 - self.ascent(kind) / 6;
         let left = inner.left + (inner.width - self.width(kind, word)) / 2;
         self.text_in(kind, left, baseline, word, ink);
+    }
+
+    /// Paints a row of state from a place on, as wide as it is told: what is the case, and at its right a button for what can be done about it. Returns the row, and where the button is tapped.
+    pub fn status(&mut self, column: &Rect, (told, action): (&str, &str)) -> (Rect, Rect) {
+        let label = self.look.label;
+        let width = if action.is_empty() { 0 } else { (self.width(label, action) + 4 * PAD).max(TARGET) };
+        let lines = self.wrapped(label, told, column.width - width - PAD, usize::MAX);
+        let (line, count) = (self.line(label), lines.len() as i32);
+        let row = Rect { height: TARGET.max(count * line + PAD), ..*column };
+        let first = row.top + (row.height - (count - 1) * line + self.ascent(label)) / 2 - self.ascent(label) / 6;
+        for (place, shown) in lines.iter().enumerate() {
+            self.text(label, row.left, first + place as i32 * line, shown);
+        }
+        if action.is_empty() {
+            return (row, Rect::default());
+        }
+        let top = row.top + (row.height - TARGET) / 2;
+        let button = Rect { left: row.right() - width + PAD / 2, top, width, height: TARGET };
+        self.button(&button, label, action);
+        (row, button)
     }
 
     /// Paints a screen's chrome over the whole picture, and returns what it leaves for the content.
@@ -331,46 +403,70 @@ impl Canvas<'_> {
         } else {
             column
         };
-        let foot = match frame.foot {
+        let mut taps = Taps { top, ..Taps::default() };
+        match frame.foot {
             Foot::Back { turn, action } => {
                 let baseline = bottom + PAD + label_ascent;
                 let ink = if look.chrome == Chrome::Inverse { look.ground } else { look.ink };
-                // At the column's left edge, in its middle and at its right edge, none over another; a finger has the margin's width on either side.
-                let side = (inner.width - self.width(label, turn)) / 2 - PAD;
-                let words = [self.fitted(label, BACK, side), turn.into(), self.fitted(label, action, side)];
-                let areas = [0, 1, 2].map(|slot| {
-                    let word = &words[slot];
-                    let width = self.width(label, word);
-                    let left = inner.left + (inner.width - width) * slot as i32 / 2;
+                // The ways back and home at the column's left edge, the page in its middle, what the screen does at its right edge.
+                let action = self.fitted(label, action, (inner.width - self.width(label, turn)) / 2 - PAD);
+                let [back, home, middle, last] = [BACK, HOME, turn, &action].map(|word| self.width(label, word));
+                let home_left = inner.left + back + TARGET / 2;
+                let words = [
+                    (BACK, inner.left),
+                    (HOME, home_left),
+                    (turn, inner.left + (inner.width - middle) / 2),
+                    (&action, inner.right() - last),
+                ];
+                for (word, left) in words {
                     self.text_in(label, left, baseline, word, ink);
-                    let (top, width) = (area.height - TARGET, width + 2 * look.margin);
-                    let reach = Rect { left: left - look.margin, top, width, height: TARGET };
-                    if word.is_empty() { Rect::default() } else { reach }
-                });
-                [areas[0], areas[2]]
-            }
-            Foot::Sections(_, open) => [0, 1].map(|place| {
-                let half = floor.width / 2;
-                // The rule over the foot stays.
-                let top = floor.top + HAIRLINE;
-                let area =
-                    Rect { left: floor.left + place as i32 * half, top, width: half, height: floor.bottom() - top };
-                let (ink, ground) = if place == open { (look.ground, look.ink) } else { (look.ink, look.ground) };
-                self.picture.fill(&area, ground);
-                let lines = &names[place];
-                let further = (lines.len() as i32 - 1) * label_line;
-                let mut baseline = area.top + (area.height - further + label_ascent) / 2 - label_ascent / 6;
-                for line in lines {
-                    self.text_in(label, area.left + (half - self.width(label, line)) / 2, baseline, line, ink);
-                    baseline += label_line;
                 }
-                Rect { height: foot_height.max(TARGET), ..area }
-            }),
-        };
-        let content = Rect { left: inner.left, top, width: inner.width, height: bottom - PAD - top };
+                // A finger has as much on either side of a word as lies between it and the next, at the edges all there is.
+                let reach = |left: i32, right: i32| Rect {
+                    left,
+                    top: area.height - TARGET,
+                    width: right - left,
+                    height: TARGET,
+                };
+                let between = home_left - TARGET / 4;
+                taps.back = reach(area.left, between);
+                taps.home = reach(between, (home_left + home + TARGET / 4).max(between + TARGET));
+                if !action.is_empty() {
+                    taps.action = reach(inner.right() - last - TARGET / 2, area.right());
+                }
+            }
+            Foot::Sections(_, open) => {
+                taps.sections = [0, 1].map(|place| {
+                    let half = floor.width / 2;
+                    // The rule over the foot stays.
+                    let top = floor.top + HAIRLINE;
+                    let area =
+                        Rect { left: floor.left + place as i32 * half, top, width: half, height: floor.bottom() - top };
+                    let (ink, ground) = if place == open { (look.ground, look.ink) } else { (look.ink, look.ground) };
+                    self.picture.fill(&area, ground);
+                    let lines = &names[place];
+                    let further = (lines.len() as i32 - 1) * label_line;
+                    let mut baseline = area.top + (area.height - further + label_ascent) / 2 - label_ascent / 6;
+                    for line in lines {
+                        self.text_in(label, area.left + (half - self.width(label, line)) / 2, baseline, line, ink);
+                        baseline += label_line;
+                    }
+                    Rect { height: foot_height.max(TARGET), ..area }
+                })
+            }
+        }
+        let mut content = Rect { left: inner.left, top, width: inner.width, height: bottom - PAD - top };
+        if let Some(status) = frame.status {
+            // The row begins at the top band's edge, and a rule as thin as those between rows ends it.
+            let (row, button) = self.status(&Rect { top: top - PAD, ..content }, status);
+            self.picture.fill(&Rect { top: row.bottom(), height: HAIRLINE, ..row }, look.ink);
+            taps.status = button;
+            let below = row.bottom() + HAIRLINE + PAD;
+            content = Rect { top: below, height: content.bottom() - below, ..content };
+        }
         // A window stands in from the panel's edge by half a margin.
         let edge = if look.chrome == Chrome::Windows { look.margin / 2 + PAD } else { PAD };
-        Framed { content, wide: Rect { left: edge, width: area.width - 2 * edge, ..content }, foot }
+        Framed { content, wide: Rect { left: edge, width: area.width - 2 * edge, ..content }, taps }
     }
 }
 
@@ -404,18 +500,36 @@ mod tests {
                 (Picture::new(1072, 1448, WHITE), Fonts::default(), themes::look(theme, MEDIUM));
             let mut canvas = Canvas { picture: &mut picture, fonts: &fonts, look: &look };
             let front = canvas.frame(&Frame { foot: Foot::Sections(names, 1), ..Frame::default() });
-            let [left, right] = front.foot;
+            let [left, right] = front.taps.sections;
             assert!(left.width == right.width && left.width >= 4 * TARGET && left.height >= TARGET, "{left:?}");
             assert!(left.right() <= right.left && front.content.bottom() < left.top, "halves under the content");
             let dark = |canvas: &Canvas, area: &Rect| {
                 canvas.picture.pixels()[(area.top as usize + 20) * 1072 + area.left as usize + 20]
             };
             assert_eq!((dark(&canvas, &left), dark(&canvas, &right)), (WHITE, 0), "the open one is inverted");
-            let [back, action] = canvas.frame(&Frame::default()).foot;
-            assert!(
-                back.width >= TARGET / 2 && back.height >= TARGET && action.is_empty(),
-                "no action, nothing to tap"
-            );
+            let Taps { back, home, action, .. } = canvas.frame(&Frame::default()).taps;
+            assert!(action.is_empty() && home.width >= TARGET && home.height >= TARGET, "{home:?}");
+            assert!(back.right() <= home.left && home.right() < 1072 / 2, "the way home stands next to the way back");
+        }
+    }
+
+    #[test]
+    fn row_of_state_stands_under_the_top_band() {
+        for theme in Theme::ALL {
+            let (mut picture, fonts, look) =
+                (Picture::new(1072, 1448, WHITE), Fonts::default(), themes::look(theme, MEDIUM));
+            let mut canvas = Canvas { picture: &mut picture, fonts: &fonts, look: &look };
+            let bare = canvas.frame(&Frame::default());
+            let told = canvas.frame(&Frame { status: Some(("No articles yet", "Fetch now")), ..Frame::default() });
+            let button = told.taps.status;
+            assert!(button.width >= TARGET && button.height >= TARGET, "{button:?}");
+            assert!(button.top >= bare.taps.top - PAD && button.bottom() <= told.content.top, "over the content");
+            assert_eq!((told.taps.top, told.content.bottom()), (bare.taps.top, bare.content.bottom()));
+            let touched = |x: i32, y: i32| told.taps.at(Point { x, y });
+            assert_eq!(touched(button.left + 1, button.top + 1), Some(Touch::Status));
+            assert_eq!((touched(500, 20), touched(500, 700)), (Some(Touch::Menu), None));
+            let quiet = canvas.frame(&Frame { status: Some(("Writing the brief", "")), ..Frame::default() });
+            assert!(quiet.taps.status.is_empty() && quiet.content == told.content, "with nothing to do about it");
         }
     }
 }

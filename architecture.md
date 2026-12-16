@@ -102,7 +102,7 @@ The USB port is a CDC ACM serial port (`g_serial`, `/dev/ttyGS0` on the Kindle, 
 | `sh COMMAND` | each line the command prints as `\|LINE`, then `ok` for status 0, `failed STATUS` otherwise |
 | `restart`, `reboot`, `poweroff`, `stock` | `ok`, then the session ends with that ending |
 | `tap X Y`, `swipe X1 Y1 X2 Y2`, `key next\|previous\|power` | `ok`, once the interface has taken the input as from the panel or a key and the panel shows what it changed; before the suspend, where the input puts the Kindle to sleep |
-| `fetch` | `ok`, and an edition's fetch starts on a thread of its own, unless one runs |
+| `fetch` | `ok`, and the worker is asked for an edition's fetch, unless one runs |
 | anything else | `unknown command` |
 
 A thread of the binary answers the port and runs shell commands itself, so a busy main loop does not stop the console. It opens the port anew when the host leaves; the console comes back after a replug and after a suspend. After a request to end the session it answers nothing more, so that no answer of an ending session is taken for the next one's. A request sent while no session runs is lost, so `vx` probes with `sh echo TOKEN` until a session answers.
@@ -114,7 +114,7 @@ The console is a root shell for whoever holds the cable.
 ```
 crates/funcore    decisions and formats; tested on the host
 crates/funcore/assets/pictures  the pictures the decoders' tests read, written by scripts/testpictures.py
-crates/impshell   the voyagex binary: sys (ioctl, programs), display, input, power, storage, wifi, net (sockets, TLS), worker (the thread of a job on the network), console, app (the main loop), main
+crates/impshell   the voyagex binary: sys (ioctl, programs), display, input, power, storage, wifi, net (sockets, TLS), worker (the thread that does all work on the network), console, app (the main loop), main
 crates/flasher    vx: port (serial console), push (file transfer), fonts (the strikes' baker), setup (networks, the clock, the API key), main (commands)
 device/           voyagex.conf (the upstart job), start.sh, dhcp.sh (run by the DHCP client), install.sh, uninstall.sh
 tools/rustc-remap the compiler wrapper that keeps this computer's paths out of what is built
@@ -128,7 +128,7 @@ fixtures/         articles of filler text in the library's form, one with a draw
 docs/screenshots  the README's pictures: the front page, an archive, the menu and the settings from `vx shot`, the rest from the host renderer
 ```
 
-On the Kindle's userstore, in `voyagex/`: `voyagex` (the binary), `start.sh`, `dhcp.sh`, `voyagex.conf` (the job as installed), `boot` (the flag), `tries` (the count), `log` and `log.1` (this boot's sessions and the boot's before), `fonts/` (the strikes), `hyphen/` (the patterns), `library/` (the articles, their lead images and their briefs), `state/` (`settings`, `index`, `feeds`, `edition`, `archive/` with the archives' lists that were looked at), `secrets/` (`networks`: the Wi-Fi networks' names and passphrases; `openai`: the API key; both in the clear). On its root filesystem: `/etc/upstart/voyagex.conf`, nothing else.
+On the Kindle's userstore, in `voyagex/`: `voyagex` (the binary), `start.sh`, `dhcp.sh`, `voyagex.conf` (the job as installed), `boot` (the flag), `tries` (the count), `log` and `log.1` (this boot's sessions and the boot's before), `fonts/` (the strikes), `hyphen/` (the patterns), `library/` (the articles, their pictures and their briefs), `state/` (`settings`, `index`, `feeds`, `edition`, `archive/` with the archives' lists that were looked at), `secrets/` (`networks`: the Wi-Fi networks' names and passphrases; `openai`: the API key; both in the clear). On its root filesystem: `/etc/upstart/voyagex.conf`, nothing else.
 
 ## Build
 
@@ -138,7 +138,7 @@ Any macOS or Linux with rustup builds everything; `rust-toolchain.toml` pins Rus
 cargo build --release -p voyagex-impshell --target armv7-unknown-linux-musleabihf
 ```
 
-The result is one static ELF of about 2.3 MB, three quarters of it TLS, at `target/armv7-unknown-linux-musleabihf/release/voyagex`. It is built for the Cortex-A9 and optimized as one program at link time, which takes 8 % off its size and 3 % off its computing time. NEON is off: measured on the Kindle, it takes 15 % off decryption, adds 4 % to page layout and gains nothing over all.
+The result is one static ELF of about 2.5 MB, most of it TLS, at `target/armv7-unknown-linux-musleabihf/release/voyagex`. It is built for the Cortex-A9 and optimized as one program at link time, which takes 8 % off its size and 3 % off its computing time. NEON is off: measured on the Kindle, it takes 15 % off decryption, adds 4 % to page layout and gains nothing over all.
 
 The strikes are built once and after a change to a look's faces or sizes: `scripts/fetchfonts.sh`, then `cargo vx fonts`. The patterns are fetched once: `scripts/fetchhyphen.sh`.
 
@@ -151,7 +151,7 @@ The strikes are built once and after a change to a look's faces or sizes: `scrip
 | Command | Does |
 |---|---|
 | `vx flash` | builds, pushes the binary and `start.sh` over the console, makes the Kindle's `fonts/` and `hyphen/` hold the baked strikes and the fetched patterns and no others, restarts the session; about 2 s with all of it up to date |
-| `vx fonts` | bakes every face at the sizes the looks set it at from `fonts/src` into `fonts/strikes`; about 15 s |
+| `vx fonts` | bakes every face at the sizes the looks set it at from `fonts/src` into `fonts/strikes`; about 23 s |
 | `vx shot FILE.png` | reads the framebuffer and writes what the screen shows as a PNG; about 2 s |
 | `vx sh COMMAND...` | runs a command line in the Kindle's shell and exits with its status |
 | `vx push FILE PATH` | writes a file to a path on the Kindle |
@@ -180,7 +180,7 @@ A push sends the file as base64 in `sh` requests to a `.new` file beside its pla
 | the binary crashes or does not start | the rescue, at once | `vx flash` |
 | the binary hangs, its console dead | nothing, until the Kindle is restarted by force three times; then the rescue | `vx flash` |
 | a command run over the console hangs | the console is dead and the interface goes on | hold the power key for 12 s; the Kindle boots into voyagex |
-| the Wi-Fi driver's load or unload hangs | the job on the network never ends: no other runs, and the Kindle stays awake under its sleep screen | hold the power key for 12 s |
+| the Wi-Fi driver's load or unload hangs | the worker never goes on: nothing is fetched, and the Kindle stays awake under its sleep screen | hold the power key for 12 s |
 | `start.sh` is broken or missing | the task ends, Amazon's interface boots | `vx install` on the USB drive, restart |
 | the kernel hangs | the hardware watchdog resets the Kindle | |
 

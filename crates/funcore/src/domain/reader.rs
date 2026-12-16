@@ -1,3 +1,5 @@
+mod paper;
+
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -5,7 +7,7 @@ use crate::base::{text, time};
 use crate::domain::sources::Source;
 use crate::format::html::{self, Token};
 use crate::format::json::{self, Value};
-use crate::format::markdown::{self, Kind};
+use crate::format::markdown::{self, Kind, LOWERED, RAISED, Style};
 use crate::format::plain;
 
 /// The elements that never hold an article's own text: pictures with their captions, asides, forms, and what is no text at all.
@@ -89,6 +91,15 @@ fn layout(source: Source) -> Option<(&'static str, &'static [&'static str])> {
     }
 }
 
+/// A picture within a text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Figure {
+    /// One that lies at this address.
+    At(String),
+    /// One that the page itself draws: its file.
+    Drawn(String),
+}
+
 /// What a page gives of its article; what it does not tell is empty.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Extract {
@@ -101,6 +112,8 @@ pub struct Extract {
     pub address: String,
     /// The address of the lead image.
     pub image: Option<String>,
+    /// The pictures within the text, which names each by its place among them, from 1 on.
+    pub pictures: Vec<Figure>,
     /// The article's text as Markdown.
     pub markdown: String,
     pub words: usize,
@@ -211,6 +224,9 @@ pub fn extract(source: Option<Source>, page: &str) -> Result<Extract, &'static s
     let tokens = html::tokens(page);
     if source == Some(Source::HackerNews) {
         return thread(&tokens);
+    }
+    if let Some(paper) = paper::extract(&tokens) {
+        return Ok(paper);
     }
     let known = source.and_then(layout);
     let (class, dropped) = known.map_or((None, &FOREIGN[..]), |(class, dropped)| (Some(class), dropped));
@@ -464,9 +480,20 @@ struct Writer {
     quotes: usize,
     emphasis: usize,
     strong: usize,
-    /// The marks that are open in the block's text: emphasis, strong.
-    marked: (bool, bool),
+    /// Whether what follows stands over or under the line.
+    moved: Option<Style>,
+    /// The marks that are open in the block's text: emphasis, strong, and what is raised or lowered.
+    marked: (bool, bool, Option<Style>),
     is_space_due: bool,
+}
+
+/// The tags around text of a style that stands over or under the line.
+fn tags(style: Option<Style>) -> (&'static str, &'static str) {
+    match style {
+        Some(Style::Raised) => RAISED,
+        Some(Style::Lowered) => LOWERED,
+        _ => ("", ""),
+    }
 }
 
 impl Writer {
@@ -515,9 +542,11 @@ impl Writer {
     }
 
     /// Sets the marks of the text that follows: those that end close first, then the space that is due, then those that begin.
-    fn mark(&mut self, wanted: (bool, bool)) {
+    fn mark(&mut self, wanted: (bool, bool, Option<Style>)) {
         let Some((_, text)) = self.block.as_mut().filter(|(kind, _)| *kind != Kind::Fixed) else { return };
         let (open, was) = (wanted, self.marked);
+        let is_moved = was.2 != open.2;
+        text.push_str(if is_moved { tags(was.2).1 } else { "" });
         if was.0 && !open.0 {
             text.push('*');
         }
@@ -533,6 +562,7 @@ impl Writer {
         if open.0 && !was.0 {
             text.push('*');
         }
+        text.push_str(if is_moved { tags(open.2).0 } else { "" });
         self.marked = wanted;
     }
 
@@ -551,7 +581,7 @@ impl Writer {
         if words.peek().is_none() || self.block.is_none() {
             return;
         }
-        self.mark((self.emphasis > 0, self.strong > 0));
+        self.mark((self.emphasis > 0, self.strong > 0, self.moved));
         let Some((_, written)) = &mut self.block else { return };
         for (place, word) in words.enumerate() {
             if place > 0 {
@@ -565,7 +595,7 @@ impl Writer {
     /// Ends the block that is being written and takes it into the article where it holds anything.
     fn end(&mut self) {
         self.is_space_due = false;
-        self.mark((false, false));
+        self.mark((false, false, None));
         let Some((kind, text)) = self.block.take() else { return };
         self.is_space_due = false;
         let text = if kind == Kind::Fixed { text.trim_matches('\n').trim_end() } else { &text };

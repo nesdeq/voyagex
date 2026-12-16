@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use crate::gfx::Rect;
-use crate::ui::elements::{Canvas, Foot, Frame, TARGET};
+use crate::ui::elements::{Canvas, Foot, Frame, TARGET, Taps};
 
 const PAD: i32 = 16;
 const LINE: i32 = 2;
@@ -62,14 +62,12 @@ struct Set<'a> {
     height: i32,
 }
 
-/// Where a painted list can be tapped: its rows, each with its place among all rows, and its foot.
+/// Where a painted list can be tapped: its rows, each with its place among all rows, and what stands around them.
 #[derive(Default)]
 pub struct Menu {
     pub rows: Vec<(Rect, usize)>,
     pub pages: usize,
-    /// Above this lies the top band.
-    pub top: i32,
-    pub foot: [Rect; 2],
+    pub taps: Taps,
 }
 
 /// The rows of each page, from the height each takes within a page and at the top of one.
@@ -191,7 +189,7 @@ pub fn paint(canvas: &mut Canvas, frame: &Frame, said: &str, rows: &[Row], page:
     if let (Foot::Sections(..), Some(baseline)) = (foot, named) {
         canvas.flush_right(look.label, content.right(), baseline, &turn);
     }
-    Menu { rows: painted, pages: pages.len(), top: content.top, foot: framed.foot }
+    Menu { rows: painted, pages: pages.len(), taps: framed.taps }
 }
 
 #[cfg(test)]
@@ -227,7 +225,7 @@ mod tests {
         let (first, _, look) = shown("", &rows, 0);
         assert!(first.pages > 1 && first.rows.len() * first.pages >= 30, "as many rows a page as the room takes");
         assert!(first.rows.iter().all(|(area, _)| area.height >= TARGET), "each row large enough for a finger");
-        assert!(first.rows[0].0.top >= first.top, "the rows lie under the top band");
+        assert!(first.rows[0].0.top >= first.taps.top, "the rows lie under the top band");
         let (last, ..) = shown("", &rows, 99);
         assert_eq!(last.rows.last().map(|(_, at)| *at), Some(29), "a page past the last is the last");
         let (told, ..) = shown("Something to say.", &rows, 0);
@@ -240,7 +238,10 @@ mod tests {
         let rows = [Row::new("One", "").under_group("Group"), Row::new("Two", ""), written];
         let (menu, ..) = shown("", &rows, 0);
         let [(one, _), (two, _), (piece, _)] = menu.rows[..] else { panic!("three rows") };
-        assert!(one.top > menu.top && two.top == one.bottom(), "the group's name takes room over its first row alone");
+        assert!(
+            one.top > menu.taps.top && two.top == one.bottom(),
+            "the group's name takes room over its first row alone"
+        );
         assert_eq!((one.height, two.height), (TARGET, TARGET), "and is no part of what is tapped");
         assert!(piece.height >= two.height, "a row with something beneath its label is no lower");
         let mut many: Vec<Row> = (0..30).map(|_| Row::new("Row", "")).collect();

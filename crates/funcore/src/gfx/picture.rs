@@ -76,6 +76,19 @@ impl Picture {
         }
     }
 
+    /// The smallest area that holds every pixel in which the picture differs from another of its size.
+    pub fn changed(&self, before: &Self) -> Rect {
+        let mut changed = Rect::default();
+        let rows = self.pixels.chunks_exact(self.width.max(1)).zip(before.pixels.chunks_exact(self.width.max(1)));
+        for (top, (now, then)) in rows.enumerate().filter(|(_, (now, then))| now != then) {
+            let differs = |x: &usize| now[*x] != then[*x];
+            let (first, last) = ((0..self.width).find(differs), (0..self.width).rev().find(differs));
+            let (left, right) = (first.unwrap_or(0) as i32, last.unwrap_or(0) as i32 + 1);
+            changed = changed.join(&Rect { left, top: top as i32, width: right - left, height: 1 });
+        }
+        changed
+    }
+
     /// The rows of the part of the area that lies in the picture, each with the place of its first pixel.
     pub fn rows(&self, area: &Rect) -> impl Iterator<Item = (usize, usize, &[u8])> {
         let area = area.meet(&self.area());
@@ -164,6 +177,16 @@ mod tests {
         assert_eq!(picture.pixels(), [0, 255, 170], "full cover is ink, none leaves the ground, a third is a third");
         picture.cover(2, 0, &shape, BLACK);
         assert_eq!(picture.pixels()[2], 0, "a shape that leaves the picture is cut, not wrapped");
+    }
+
+    #[test]
+    fn what_changed_between_two_pictures() {
+        let before = Picture::new(6, 5, WHITE);
+        let mut picture = before.clone();
+        assert!(picture.changed(&before).is_empty(), "nothing");
+        picture.fill(&Rect { left: 1, top: 1, width: 1, height: 1 }, BLACK);
+        picture.fill(&Rect { left: 3, top: 3, width: 2, height: 1 }, BLACK);
+        assert_eq!(picture.changed(&before), Rect { left: 1, top: 1, width: 4, height: 3 }, "the box around it all");
     }
 
     #[test]

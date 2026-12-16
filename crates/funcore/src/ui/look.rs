@@ -29,6 +29,8 @@ pub struct Look {
     pub regular: Type,
     pub emphasis: Type,
     pub strong: Type,
+    /// What stands over or under the line.
+    pub script: Type,
     /// What is kept in the lines it was written in, where the widest of them has up to 80, 64 and 48 columns.
     pub fixed: [Type; 3],
     /// For a face with one cut alone, the pixels by which strong text is set a second time and emphasis is underlined; 0 where the cuts are real.
@@ -57,12 +59,15 @@ impl Look {
             Style::Regular => self.regular,
             Style::Emphasis => self.emphasis,
             Style::Strong => self.strong,
+            Style::Raised | Style::Lowered => self.script,
         }
     }
 
-    /// Every face and size the look sets something in.
+    /// Every face and size the look sets something in, with the signs of formulas at the sizes an article's text is set in.
     pub fn types(&self) -> impl Iterator<Item = Type> {
-        let fixed = [self.regular, self.emphasis, self.strong, self.headline, self.title, self.label, self.masthead];
-        fixed.into_iter().chain(self.fixed).chain(self.capital)
+        let around = [self.headline, self.title, self.label, self.masthead];
+        let text = [self.regular, self.emphasis, self.strong, self.script].into_iter().chain(self.fixed);
+        let signs = text.clone().map(|kind| Type { face: Face::Math, ..kind });
+        text.chain(signs).chain(around).chain(self.capital)
     }
 }

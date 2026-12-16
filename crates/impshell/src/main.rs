@@ -12,10 +12,10 @@ mod worker;
 use std::process::ExitCode;
 use std::sync::mpsc::Sender;
 
+use voyagex_funcore::domain::job::Job;
 use voyagex_funcore::input::Input;
 use voyagex_funcore::input::evdev::Event;
 use voyagex_funcore::session::Ending;
-use voyagex_funcore::ui::job::Job;
 
 /// What a thread hands the main loop.
 enum Message {
@@ -27,8 +27,12 @@ enum Message {
     Request,
     /// The console was asked for a fetch.
     Fetch,
-    /// The worker's job is over, with what it brought or why it failed.
+    /// The worker put something into the library.
+    Told,
+    /// A job of the worker's is over, with what it brought or why it failed.
     Worked(Job, Result<String, String>),
+    /// The worker has nothing left to do, and Wi-Fi is down.
+    Quiet,
     /// The console was asked to end the session.
     End(Ending),
 }

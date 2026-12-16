@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 use crate::base::text;
 use crate::codec::{jpeg, png, webp};
 use crate::domain::sources::{Kind, Source};
+use crate::gfx::drawing;
 use crate::gfx::picture::Picture;
 use crate::gfx::scale::scale;
 use crate::net::http::Url;
@@ -97,6 +98,11 @@ pub fn lead_path(article: &str) -> Option<String> {
     Some([article.strip_suffix(ARTICLE)?, LEAD].concat())
 }
 
+/// Whether a file of the library is a lead image as it is kept ready.
+pub fn is_lead(path: &str) -> bool {
+    path.ends_with(LEAD)
+}
+
 /// The path an article's brief is kept at, from the article's path.
 pub fn brief_path(article: &str) -> Option<String> {
     Some([article.strip_suffix(ARTICLE)?, BRIEF].concat())
@@ -124,6 +130,14 @@ pub fn lead(image: &[u8], width: usize) -> Option<Vec<u8>> {
     let picture = Picture::of(wide, high, pixels);
     let picture = if wide > width { scale(&picture, width, (high * width / wide).max(1)) } else { picture };
     Some(png::encode(picture.width(), picture.height(), picture.pixels()))
+}
+
+/// A picture within a text as it was fetched, made ready in the same way; a drawing is drawn at the panel's width.
+pub fn figure(file: &[u8], width: usize) -> Option<Vec<u8>> {
+    lead(file, width).or_else(|| {
+        let picture = drawing::paint(core::str::from_utf8(file).ok()?, width, &|_, _, _| None)?;
+        Some(png::encode(picture.width(), picture.height(), picture.pixels()))
+    })
 }
 
 /// An article file's front matter as keys and values, and its body.

@@ -55,7 +55,7 @@ pub fn encode(width: usize, height: usize, pixels: &[u8]) -> Vec<u8> {
 }
 
 /// The light of a colour: the weights of JPEG's own (ITU-R BT.601), so that a picture is as gray from either kind of file.
-fn luma(red: u8, green: u8, blue: u8) -> u8 {
+pub fn luma(red: u8, green: u8, blue: u8) -> u8 {
     ((77 * u32::from(red) + 150 * u32::from(green) + 29 * u32::from(blue)) >> 8) as u8
 }
 
@@ -94,6 +94,11 @@ fn unfilter(filter: u8, row: &mut [u8], above: &[u8], step: usize) -> Result<(),
         row[at] = row[at].wrapping_add(foretold);
     }
     Ok(())
+}
+
+/// The width and height a PNG file's header tells.
+pub fn size(file: &[u8]) -> Option<(usize, usize)> {
+    file.starts_with(&SIGNATURE).then_some((be32(file, 16)? as usize, be32(file, 20)? as usize))
 }
 
 /// A PNG file's picture in gray: its width, its height and its pixels, a byte each, black at 0, what is clear set on white.
@@ -200,7 +205,7 @@ mod tests {
         let file = encode(3, 2, &pixels);
         assert_eq!(file[..8], SIGNATURE, "the signature every PNG opens with");
         assert_eq!((be32(&file, 8), &file[12..16]), (Some(13), &b"IHDR"[..]), "the header chunk comes first");
-        assert_eq!((be32(&file, 16), be32(&file, 20)), (Some(3), Some(2)), "width and height");
+        assert_eq!((size(&file), size(b"GIF89a")), (Some((3, 2)), None), "width and height");
         assert_eq!(be32(&file, 29), Some(crc32(&file[12..29])), "a chunk's sum covers its kind and body");
         let length = be32(&file, 33).expect("the data chunk's length") as usize;
         assert_eq!(&file[37..41], b"IDAT", "the data chunk follows");

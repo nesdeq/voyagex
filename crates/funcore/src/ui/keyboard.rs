@@ -2,7 +2,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::gfx::Rect;
-use crate::ui::elements::{Canvas, Frame, TARGET};
+use crate::ui::elements::{Canvas, Frame, TARGET, Taps};
 
 const PAD: i32 = 16;
 const LINE: i32 = 2;
@@ -39,9 +39,7 @@ pub struct Keyboard {
 /// Where a painted keyboard can be tapped.
 #[derive(Default)]
 pub struct Painted {
-    /// Above this lies the top band.
-    pub top: i32,
-    pub back: Rect,
+    pub taps: Taps,
     pub keys: Vec<(Rect, Key)>,
     /// What a key's tap changes: the line of what was typed, and the keys.
     pub field: Rect,
@@ -83,7 +81,7 @@ impl Keyboard {
         let unit = area.width / ACROSS;
         let key_height = TARGET + PAD;
         let board = Rect { left: 0, top: content.bottom() - 4 * key_height, width: area.width, height: 4 * key_height };
-        let mut painted = Painted { top: content.top, back: framed.foot[0], keys: Vec::new(), field, board };
+        let mut painted = Painted { taps: framed.taps, keys: Vec::new(), field, board };
         canvas.fill(&board, look.ground);
         self.paint_field(canvas, &painted);
         let rows = LAYERS[self.layer()];

@@ -2,11 +2,13 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::domain::edition::Order;
+use crate::domain::job::Job;
 use crate::net::http::{Response, Url};
 use crate::net::wpa::Network;
 
 /// Why work that a reader waits for brought nothing.
-pub const NO_NETWORK: &str = "No known Wi-Fi network took the Kindle in.";
+pub const NO_NETWORK: &str = "No Wi-Fi network in reach.";
 
 /// What a piece of work on the network has the shell do next.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,10 +29,19 @@ pub enum Step {
     Post { url: Url, headers: Vec<(String, String)>, kind: &'static str, body: Vec<u8>, patience: u64 },
     /// Write a file at this path from the home.
     Write { path: String, bytes: Vec<u8> },
-    /// Take Wi-Fi down; the outcome is `Left`.
+    /// Tell the interface that the library has changed.
+    Tell,
+    /// Take Wi-Fi down.
     Leave,
-    /// The work is over: with what it brought the interface, or with why it failed.
-    Done(Result<String, String>),
+    /// Tell the interface that a job is over: with what it brought, or with why it failed.
+    Over(Job, Result<String, String>),
+}
+
+impl Step {
+    /// Whether the shell answers it with an outcome.
+    pub fn has_outcome(&self) -> bool {
+        !matches!(self, Self::Log(_) | Self::Write { .. } | Self::Tell | Self::Leave | Self::Over(..))
+    }
 }
 
 /// How the step before went.
@@ -50,96 +61,32 @@ pub enum Outcome<'a> {
     Got(Option<&'a Response>),
     /// The request never reached its server: the connection failed before the request was sent whole.
     Unsent,
-    /// Wi-Fi is down, at this second of UTC.
-    Left {
-        now: i64,
-    },
 }
 
-/// Work on the network: a state machine that asks for one effect at a time.
+/// Work on the network: a state machine that asks for one effect at a time, and is over once it asks for none.
 pub trait Work {
-    /// Takes how the last step went and gives the steps that follow, the last of them the one whose outcome comes next.
+    /// Takes how the last step went and gives the steps that follow, of which the last alone may have an outcome.
     fn step(&mut self, outcome: Outcome) -> Vec<Step>;
+
+    /// Takes an order into the work, with the file of the list it names; false where it is none that fetches.
+    fn take(&mut self, _order: &Order, _list: &str) -> bool {
+        false
+    }
+
+    /// Gives up what is still to come of an order.
+    fn stop(&mut self, _order: &Order) {}
 }
 
 impl<W: Work + ?Sized> Work for Box<W> {
     fn step(&mut self, outcome: Outcome) -> Vec<Step> {
         (**self).step(outcome)
     }
-}
 
-const AGAIN: &str = "request not sent: sending it once more";
-
-/// A piece of work whose requests are sent once more where they never reached their server, as the first after joining a network may not.
-pub struct Twice<W> {
-    work: W,
-    /// The request whose outcome comes next, and whether it is its second sending.
-    last: Option<Step>,
-    is_again: bool,
-}
-
-impl<W> Twice<W> {
-    pub fn new(work: W) -> Self {
-        Self { work, last: None, is_again: false }
-    }
-}
-
-impl<W: Work> Work for Twice<W> {
-    fn step(&mut self, outcome: Outcome) -> Vec<Step> {
-        let outcome = match (outcome, &self.last) {
-            (Outcome::Unsent, Some(request)) if !core::mem::replace(&mut self.is_again, true) => {
-                return Vec::from([Step::Log(AGAIN.into()), request.clone()]);
-            }
-            (Outcome::Unsent, _) => Outcome::Got(None),
-            (outcome, _) => outcome,
-        };
-        let steps = self.work.step(outcome);
-        let request = steps.iter().rev().find(|step| matches!(step, Step::Get { .. } | Step::Post { .. }));
-        (self.last, self.is_again) = (request.cloned(), false);
-        steps
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Work that gets one address after the other and tells what came of each.
-    struct Gets(Vec<&'static str>);
-
-    impl Work for Gets {
-        fn step(&mut self, outcome: Outcome) -> Vec<Step> {
-            let told = match outcome {
-                Outcome::Got(Some(_)) => "answered",
-                Outcome::Got(None) => "no answer",
-                _ => "begun",
-            };
-            let next = self.0.pop().and_then(Url::parse).map(|url| Step::Get { url, headers: Vec::new() });
-            [Step::Log(told.into())].into_iter().chain(next).collect()
-        }
+    fn take(&mut self, order: &Order, list: &str) -> bool {
+        (**self).take(order, list)
     }
 
-    #[test]
-    fn unsent_request_is_sent_once_more() {
-        let mut work = Twice::new(Gets(Vec::from(["https://example.org/b", "https://example.org/a"])));
-        let first = work.step(Outcome::Begun);
-        let get = |path: &str| Step::Get { url: Url::parse(path).expect("an address"), headers: Vec::new() };
-        assert_eq!(first, [Step::Log("begun".into()), get("https://example.org/a")]);
-        let again = |path: &str| [Step::Log(AGAIN.into()), get(path)];
-        assert_eq!(work.step(Outcome::Unsent), again("https://example.org/a"), "the same request again");
-        let given_up = work.step(Outcome::Unsent);
-        assert_eq!(
-            given_up,
-            [Step::Log("no answer".into()), get("https://example.org/b")],
-            "a second failure is the work's to take, and it goes on"
-        );
-        assert_eq!(
-            work.step(Outcome::Unsent),
-            again("https://example.org/b"),
-            "the next request has its own second try"
-        );
-        let response = Response { status: 200, headers: Vec::new(), body: Vec::new() };
-        assert_eq!(work.step(Outcome::Got(Some(&response))), [Step::Log("answered".into())]);
-        assert_eq!(work.step(Outcome::Unsent), [Step::Log("no answer".into())], "with no request out, nothing is sent");
+    fn stop(&mut self, order: &Order) {
+        (**self).stop(order);
     }
 }

@@ -4,13 +4,12 @@ mod typewriter;
 
 use alloc::format;
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::base::text;
-use crate::domain::sources::Source;
-use crate::domain::work::{NO_NETWORK, Outcome, Step, Work};
-use crate::net::http::{Response, Url};
+use crate::domain::edition::Feeds;
+use crate::domain::sources::{self, Source};
+use crate::net::http::Url;
 
 /// The directory in the home that keeps the shelves that were looked at.
 pub const DIRECTORY: &str = "state/archive";
@@ -23,8 +22,6 @@ const PAGE: &str = ".html";
 /// What a line's file says of one that leads to a further shelf.
 const SHELF: &str = "shelf";
 const FIELD: char = '\t';
-const OK: u16 = 200;
-const NO_LIST: &str = "The archive\u{2019}s page holds no list.";
 
 /// A line of a shelf: a piece, or a further shelf.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -44,9 +41,20 @@ pub struct Line {
 }
 
 impl Line {
-    /// The key of its address.
+    /// The key of the address its piece is asked for at.
     pub fn key(&self) -> String {
-        Url::parse(&self.url).map(|url| url.key()).unwrap_or_default()
+        Url::parse(&self.url).map(|url| sources::reached(url).key()).unwrap_or_default()
+    }
+
+    /// Whether it is a piece of somebody else's, of which only its page tells whether it can be read; a text and a thread of the archive's own can.
+    pub fn is_story(&self) -> bool {
+        let owner = Url::parse(&self.url).and_then(|url| Source::of_page(&url));
+        !self.is_shelf && !matches!(owner, Some(Source::TextFiles | Source::HackerNews))
+    }
+
+    /// What is told of its piece over its title and beneath it, before it is here.
+    pub fn facts(&self) -> ([String; 2], [String; 2]) {
+        ([self.place(), self.published.clone()], [self.author.clone(), self.length.clone()])
     }
 
     /// Where its piece appeared, as a reader is told it: the source whose page it is, or else the site.
@@ -71,8 +79,11 @@ impl Line {
     }
 }
 
-/// Whether an address leads to a page or a text rather than to another file; the address of a whole site ends in no file's name.
+/// Whether an address leads to a page or a text rather than to another file; the address of a whole site ends in no file's name, and the print of a paper stands for its text.
 fn is_readable(url: &str) -> bool {
+    if Url::parse(url).is_some_and(|url| sources::is_paper(&url)) {
+        return true;
+    }
     let path = url.split_once("://").map_or(url, |(_, rest)| rest.split_once('/').map_or("", |(_, path)| path));
     let is_whole = url.contains("://");
     let path = path.split(['?', '#']).next().unwrap_or_default().to_ascii_lowercase();
@@ -82,33 +93,41 @@ fn is_readable(url: &str) -> bool {
 /// A list of an archive.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Shelf {
+    /// When the archive was asked for it, in seconds of UTC; 0 where that is not known.
+    pub fetched: i64,
     pub lines: Vec<Line>,
 }
 
 impl Shelf {
-    /// The list of an archive's page, from its address.
-    fn of_page(url: &Url, page: &str) -> Self {
+    /// The list of an archive's page, from its address and the moment it came.
+    pub fn of_page(url: &Url, page: &str, fetched: i64) -> Self {
         let lines = match Source::of_page(url) {
             Some(Source::TextFiles) => textfiles::lines(url, page),
             Some(Source::HackerNews) => hackernews::lines(url, page),
             _ => typewriter::lines(page),
         };
-        Self { lines }
+        Self { fetched, lines }
     }
 
     /// The list of an address that no page holds but the archive's own order gives; none where its page does.
     pub fn known(url: &str) -> Option<Self> {
-        (url == Source::HackerNews.feed()).then(|| Self { lines: hackernews::lists() })
+        (url == Source::HackerNews.feed()).then(|| Self { fetched: 0, lines: hackernews::lists() })
+    }
+
+    /// The stories that are not dealt with yet, for the source whose list it is.
+    pub fn open<'a>(&'a self, source: Source, feeds: &'a Feeds) -> impl Iterator<Item = &'a Line> {
+        self.lines.iter().filter(move |line| line.is_story() && !feeds.is_settled(source, line))
     }
 
     /// Reads a shelf's file; a line that is not one of it is left out.
     pub fn parse(file: &str) -> Self {
-        Self { lines: file.lines().filter_map(Line::parse).collect() }
+        let fetched = file.lines().next().and_then(|line| line.parse().ok()).unwrap_or(0);
+        Self { fetched, lines: file.lines().filter_map(Line::parse).collect() }
     }
 
-    /// The shelf's file: a line each, the fields between tabs.
+    /// The shelf's file: the moment it came, then a line each, the fields between tabs.
     pub fn write(&self) -> String {
-        self.lines.iter().map(Line::write).collect()
+        [format!("{}\n", self.fetched)].into_iter().chain(self.lines.iter().map(Line::write)).collect()
     }
 }
 
@@ -135,60 +154,9 @@ pub fn title(line: &Line) -> String {
     path.split(['/', '_']).filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
-/// A shelf being asked for: a state machine that asks for one effect at a time.
-pub struct Look {
-    url: String,
-    /// The shelf's file, or why there is none.
-    found: Result<String, String>,
-}
-
-impl Look {
-    pub fn new(url: &str) -> Self {
-        Self { url: url.into(), found: Err(NO_NETWORK.into()) }
-    }
-
-    fn read(&self, response: Option<&Response>) -> Result<String, String> {
-        let url = Url::parse(&self.url);
-        let archive = url.as_ref().and_then(Source::of_page).map_or("The archive", Source::title);
-        match (response, url) {
-            (Some(response), Some(url)) if response.status == OK => {
-                let shelf = Shelf::of_page(&url, &text::decode(&response.body));
-                if shelf.lines.is_empty() { Err(NO_LIST.into()) } else { Ok(shelf.write()) }
-            }
-            (Some(response), _) => Err(format!("{archive} answered {}.", response.status)),
-            (None, _) => Err(format!("{archive} did not answer.")),
-        }
-    }
-}
-
-impl Work for Look {
-    fn step(&mut self, outcome: Outcome) -> Vec<Step> {
-        match (outcome, Url::parse(&self.url)) {
-            (Outcome::Begun, _) => vec![Step::Log(format!("archive: {}", self.url)), Step::Join],
-            (Outcome::Joined(true), Some(url)) => vec![Step::Get { url, headers: Vec::new() }],
-            (Outcome::Got(response), _) => {
-                self.found = self.read(response);
-                let kept =
-                    self.found.iter().map(|file| Step::Write { path: path(&self.url), bytes: file.clone().into() });
-                kept.chain([Step::Leave]).collect()
-            }
-            (Outcome::Unsent, _) => self.step(Outcome::Got(None)),
-            (Outcome::Left { .. }, _) => {
-                let found = core::mem::replace(&mut self.found, Err(NO_NETWORK.into()));
-                let told =
-                    found.as_ref().map_or_else(|cause| cause.clone(), |file| format!("{} lines", file.lines().count()));
-                vec![Step::Log(format!("archive: {told}")), Step::Done(found)]
-            }
-            _ => vec![Step::Leave],
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const PAGE: &str = "<div id=\"containerone\"><h4><a href=\"https://aeon.co/essays/a\">The Long Second<br>by A. Writer</a></h4><h3><a href=\"https://tetw.org/Life\">Life</a></h3></div>";
 
     #[test]
     fn file_round_trip() {
@@ -204,8 +172,9 @@ mod tests {
         };
         let further =
             Line { title: "More".into(), url: "https://tetw.org/More".into(), is_shelf: true, ..Line::default() };
-        let shelf = Shelf { lines: vec![line.clone(), further] };
+        let shelf = Shelf { fetched: 1_797_352_861, lines: vec![line.clone(), further] };
         let read = Shelf::parse(&shelf.write());
+        assert_eq!(read.fetched, shelf.fetched);
         assert_eq!(read.lines[0], Line { said: "One of many.".into(), ..line.clone() }, "a tab would part fields");
         assert_eq!(read.lines[1], shelf.lines[1]);
         assert_eq!(Shelf::parse("not a line\n"), Shelf::default(), "another line is none");
@@ -234,7 +203,8 @@ mod tests {
 
     #[test]
     fn files_that_are_read() {
-        for url in ["https://example.org", "https://example.com", "https://a.org/b.html", "story.txt", "wrt", "a.hum"] {
+        let texts = ["https://example.org", "https://example.com", "https://a.org/b.html", "story.txt", "wrt", "a.hum"];
+        for url in texts.into_iter().chain(["https://arxiv.org/pdf/2612.23815v2.pdf"]) {
             assert!(is_readable(url), "{url}");
         }
         for url in ["https://a.org/b.PDF?x=1", "disclaimer.html", "list.zip", "a.gif"] {
@@ -243,32 +213,11 @@ mod tests {
     }
 
     #[test]
-    fn shelf_is_asked_for_and_kept() {
-        let mut look = Look::new("https://tetw.org/Clocks");
-        assert_eq!(look.step(Outcome::Begun).last(), Some(&Step::Join));
-        let asked = look.step(Outcome::Joined(true));
-        assert!(matches!(asked.as_slice(), [Step::Get { url, .. }] if url.path == "/Clocks"), "{asked:?}");
-        let answered = Response { status: 200, headers: Vec::new(), body: PAGE.into() };
-        let steps = look.step(Outcome::Got(Some(&answered)));
-        let file = Shelf { lines: typewriter::lines(PAGE) }.write();
-        assert_eq!(file.lines().count(), 2);
-        let kept = Step::Write { path: "state/archive/tetw-org-clocks".into(), bytes: file.clone().into_bytes() };
-        assert_eq!(steps, [kept, Step::Leave]);
-        assert_eq!(look.step(Outcome::Left { now: 0 }).last(), Some(&Step::Done(Ok(file))), "the list itself");
-    }
-
-    #[test]
-    fn why_there_is_no_shelf() {
-        let ended = |outcomes: &[Outcome]| {
-            let mut look = Look::new("http://textfiles.com/humor/");
-            outcomes.iter().for_each(|outcome| drop(look.step(*outcome)));
-            look.step(Outcome::Left { now: 0 }).pop()
-        };
-        let why = |cause: &str| Some(Step::Done(Err(cause.into())));
-        let answer = |status: u16| Response { status, headers: Vec::new(), body: b"<p>Nothing.</p>".to_vec() };
-        assert_eq!(ended(&[Outcome::Joined(false)]), why(NO_NETWORK));
-        assert_eq!(ended(&[Outcome::Got(Some(&answer(200)))]), why(NO_LIST), "a page of another form");
-        assert_eq!(ended(&[Outcome::Got(Some(&answer(404)))]), why("textfiles.com answered 404."));
-        assert_eq!(ended(&[Outcome::Unsent]), why("textfiles.com did not answer."));
+    fn stories_are_what_their_pages_tell_of() {
+        let line = |url: &str| Line { url: url.into(), is_shelf: url.contains("tetw.org"), ..Line::default() };
+        assert!(line("https://example.org/a").is_story());
+        for url in ["http://textfiles.com/a.txt", "https://news.ycombinator.com/item?id=1", "https://tetw.org/Life"] {
+            assert!(!line(url).is_story(), "{url} is known to open");
+        }
     }
 }

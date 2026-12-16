@@ -10,35 +10,40 @@ const PAD: i32 = 16;
 const LINE: i32 = 2;
 const EDGE: i32 = 6;
 
-/// Where the menu lies, and in it the bands that set the light and the text size, and the button that opens the settings.
+/// Where the menu lies, and in it the button of the row of state, the bands that set the light and the text size, and the button that opens the settings.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Panel {
     pub area: Rect,
+    pub status: Rect,
     pub light: Rect,
     pub size: Rect,
     pub settings: Rect,
 }
 
-/// Paints the menu over the top of what is shown: the light, the text size, the Kindle's state, and the way to the settings.
-pub fn paint(canvas: &mut Canvas, light: u16, size: usize, state: &[String]) -> Panel {
+/// Paints the menu over the top of what is shown: what the network does, the light, the text size, the Kindle's state, and the way to the settings.
+pub fn paint(canvas: &mut Canvas, status: (&str, &str), light: u16, size: usize, state: &[String]) -> Panel {
     let (look, whole) = (canvas.look, canvas.area());
     let column = Rect { left: look.margin, top: PAD, width: whole.width - 2 * look.margin, height: TARGET };
-    let sizes = Rect { top: column.bottom() + PAD, ..column };
     let state = canvas.facts(state, column.width);
     let line = canvas.line(look.label);
+    let (row, button) = canvas.status(&column, status);
+    let light_band = Rect { top: row.bottom() + PAD, ..column };
+    let sizes = Rect { top: light_band.bottom() + PAD, ..column };
     let told = sizes.bottom() + PAD;
     let settings = Rect { top: told + state.len() as i32 * line + PAD, height: TARGET + PAD, ..column };
     let area = Rect { height: settings.bottom() + PAD + EDGE, ..whole };
+    // The words of the row make the menu's height, so they are set once to know it and once more on its ground.
     canvas.fill(&area, look.ground);
+    canvas.status(&column, status);
     canvas.fill(&Rect { top: area.bottom() - EDGE, height: EDGE, ..area }, look.ink);
     for (place, shown) in state.iter().enumerate() {
         canvas.text(look.label, column.left, told + place as i32 * line + canvas.ascent(look.label), shown);
     }
-    paint_light(canvas, &column, light);
+    paint_light(canvas, &light_band, light);
     let name = format!("Text size: {}", SIZE_NAMES[size]);
     paint_bar(canvas, &sizes, &name, SIZES as i32, (size as i32 + 1) * column.width / SIZES as i32);
     canvas.button(&settings, look.title, "Settings");
-    Panel { area, light: column, size: sizes, settings }
+    Panel { area, status: button, light: light_band, size: sizes, settings }
 }
 
 /// Paints the band of the light, filled as far as the level's place on it.

@@ -1,3 +1,4 @@
+use crate::gfx::Rect;
 use crate::input::evdev::Event;
 
 const EV_SYN: u16 = 0x00;
@@ -17,6 +18,12 @@ const EDGE: i32 = 16;
 pub struct Point {
     pub x: i32,
     pub y: i32,
+}
+
+impl Point {
+    pub fn is_in(&self, area: &Rect) -> bool {
+        (area.left..area.right()).contains(&self.x) && (area.top..area.bottom()).contains(&self.y)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

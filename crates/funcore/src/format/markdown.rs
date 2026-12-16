@@ -10,6 +10,11 @@ const MARK: char = '*';
 const ESCAPE: char = '\\';
 /// The line before and after text that is kept in its own lines.
 const FENCE: &str = "```";
+/// What stands before a picture's width, between that and the name of its file, and after it.
+const PICTURE: [&str; 3] = ["![", "](", ")"];
+/// The tags around raised and lowered text, which Markdown has no marks for.
+pub const RAISED: (&str, &str) = ("<sup>", "</sup>");
+pub const LOWERED: (&str, &str) = ("<sub>", "</sub>");
 
 /// What a block of an article is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,6 +25,8 @@ pub enum Kind {
     Item,
     /// Text whose lines and spaces are its form, as a table's, a poem's or a program's.
     Fixed,
+    /// A picture, by the name of its file beside the article's, as wide as so many tenths of the text's em; 0 where that is not told.
+    Picture(u16),
 }
 
 /// How a stretch of text is set.
@@ -28,6 +35,9 @@ pub enum Style {
     Regular,
     Emphasis,
     Strong,
+    /// Small and over the line, as an exponent or the mark of a note, or under it, as an index.
+    Raised,
+    Lowered,
 }
 
 /// A block of an article: its text without the marks, and where each style ends in it.
@@ -46,11 +56,18 @@ impl Block {
     }
 }
 
+/// The tag a text begins with, and the style it sets or ends.
+fn tag(text: &str) -> Option<(&'static str, Option<Style>)> {
+    let tags =
+        [(RAISED.0, Some(Style::Raised)), (LOWERED.0, Some(Style::Lowered)), (RAISED.1, None), (LOWERED.1, None)];
+    tags.into_iter().find(|(tag, _)| text.starts_with(tag))
+}
+
 /// Text with a backslash before each character that would be read as a mark.
 pub fn escape(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
-    for character in text.chars() {
-        if matches!(character, MARK | ESCAPE) {
+    for (at, character) in text.char_indices() {
+        if matches!(character, MARK | ESCAPE) || tag(&text[at..]).is_some() {
             escaped.push(ESCAPE);
         }
         escaped.push(character);
@@ -61,7 +78,7 @@ pub fn escape(text: &str) -> String {
 /// A block as it is written, from its text with its marks; that of a fixed one is taken as it is.
 pub fn write(kind: Kind, text: &str) -> String {
     match kind {
-        Kind::Paragraph if [HEADING, QUOTE, ITEM, FENCE].iter().any(|mark| text.starts_with(mark)) => {
+        Kind::Paragraph if [HEADING, QUOTE, ITEM, FENCE, PICTURE[0]].iter().any(|mark| text.starts_with(mark)) => {
             format!("{ESCAPE}{text}")
         }
         Kind::Paragraph => text.into(),
@@ -69,11 +86,27 @@ pub fn write(kind: Kind, text: &str) -> String {
         Kind::Quote => format!("{QUOTE}{text}"),
         Kind::Item => format!("{ITEM}{text}"),
         Kind::Fixed => format!("{FENCE}\n{}\n{FENCE}", text.replace(FENCE, "'''")),
+        Kind::Picture(width) => {
+            let width = if width == 0 { String::new() } else { format!("{width}") };
+            [PICTURE[0], &width, PICTURE[1], text, PICTURE[2]].concat()
+        }
     }
 }
 
-/// The blocks of an article's body: paragraphs apart by empty lines, `##` headings, `>` quotes, `-` items, lines kept as they are between fences, `*emphasis*`, `**strong**`.
+/// The width of the picture that a line is, as its kind has it, and the name of its file.
+pub fn picture(line: &str) -> Option<(u16, &str)> {
+    let (width, name) = line.strip_prefix(PICTURE[0])?.strip_suffix(PICTURE[2])?.split_once(PICTURE[1])?;
+    Some((if width.is_empty() { 0 } else { width.parse().ok()? }, name))
+}
+
+/// The names of the files of an article's pictures.
+pub fn pictures(markdown: &str) -> impl Iterator<Item = &str> {
+    markdown.lines().filter_map(picture).map(|(_, name)| name)
+}
+
+/// The blocks of an article's body: paragraphs apart by empty lines, `##` headings, `>` quotes, `-` items, lines kept as they are between fences, pictures by their files, `*emphasis*`, `**strong**`, `<sup>raised</sup>`, `<sub>lowered</sub>`.
 pub fn parse(markdown: &str) -> Vec<Block> {
+    let whole = |kind: Kind, text: String| Block { kind, spans: vec![(text.len(), Style::Regular)], text };
     let mut blocks = Vec::new();
     let mut lines: Vec<&str> = Vec::new();
     let mut fixed: Option<Vec<&str>> = None;
@@ -83,20 +116,21 @@ pub fn parse(markdown: &str) -> Vec<Block> {
                 kept.push(line);
                 continue;
             }
-            let text = kept.join("\n");
-            blocks.push(Block { kind: Kind::Fixed, spans: vec![(text.len(), Style::Regular)], text });
+            blocks.push(whole(Kind::Fixed, kept.join("\n")));
             fixed = None;
             continue;
         }
         let line = line.trim();
-        let is_fence = line == FENCE;
+        let (is_fence, picture) = (line == FENCE, picture(line));
         let starts_item = line.starts_with(ITEM) && !lines.is_empty();
-        if (line.is_empty() || starts_item || is_fence) && !lines.is_empty() {
+        if (line.is_empty() || starts_item || is_fence || picture.is_some()) && !lines.is_empty() {
             blocks.push(block(&lines));
             lines.clear();
         }
         if is_fence {
             fixed = Some(Vec::new());
+        } else if let Some((width, name)) = picture {
+            blocks.push(whole(Kind::Picture(width), name.into()));
         } else if !line.is_empty() {
             lines.push(line);
         }
@@ -109,32 +143,43 @@ fn block(lines: &[&str]) -> Block {
     let (prefix, kind) =
         kinds.into_iter().find(|(prefix, _)| lines[0].starts_with(prefix)).unwrap_or(("", Kind::Paragraph));
     let mut block = Block { kind, text: String::new(), spans: Vec::new() };
-    let (mut is_emphasis, mut is_strong) = (false, false);
-    let style = |is_emphasis, is_strong| match (is_strong, is_emphasis) {
-        (true, _) => Style::Strong,
-        (false, true) => Style::Emphasis,
-        (false, false) => Style::Regular,
+    let (mut is_emphasis, mut is_strong, mut moved) = (false, false, None);
+    let style = |is_emphasis, is_strong, moved: Option<Style>| match (moved, is_strong, is_emphasis) {
+        (Some(moved), _, _) => moved,
+        (None, true, _) => Style::Strong,
+        (None, false, true) => Style::Emphasis,
+        (None, false, false) => Style::Regular,
     };
     for (index, line) in lines.iter().enumerate() {
         if index > 0 {
             block.text.push(' ');
         }
-        let mut characters = line.strip_prefix(prefix).unwrap_or(line).chars().peekable();
-        while let Some(character) = characters.next() {
-            match character {
-                ESCAPE => block.text.extend(characters.next()),
-                MARK => {
-                    block.spans.push((block.text.len(), style(is_emphasis, is_strong)));
-                    match characters.next_if_eq(&MARK) {
-                        Some(_) => is_strong = !is_strong,
-                        None => is_emphasis = !is_emphasis,
-                    }
+        let mut rest = line.strip_prefix(prefix).unwrap_or(line);
+        while let Some(character) = rest.chars().next() {
+            let tag = tag(rest);
+            let read = match (character, tag) {
+                (_, Some((tag, _))) => tag.len(),
+                (MARK, _) if rest[1..].starts_with(MARK) => 2,
+                (character, _) => character.len_utf8(),
+            };
+            if tag.is_some() || character == MARK {
+                block.spans.push((block.text.len(), style(is_emphasis, is_strong, moved)));
+            }
+            rest = &rest[read..];
+            match (character, tag) {
+                (_, Some((_, style))) => moved = style,
+                (MARK, _) if read > 1 => is_strong = !is_strong,
+                (MARK, _) => is_emphasis = !is_emphasis,
+                (ESCAPE, _) => {
+                    let escaped = rest.chars().next();
+                    block.text.extend(escaped);
+                    rest = &rest[escaped.map_or(0, char::len_utf8)..];
                 }
-                character => block.text.push(character),
+                (character, _) => block.text.push(character),
             }
         }
     }
-    block.spans.push((block.text.len(), style(is_emphasis, is_strong)));
+    block.spans.push((block.text.len(), style(is_emphasis, is_strong, moved)));
     block.spans.dedup_by_key(|(end, _)| *end);
     block
 }
@@ -163,14 +208,30 @@ mod tests {
             write(Kind::Paragraph, &escape("- 2 * 3 \\ 4")),
             write(Kind::Fixed, table),
             write(Kind::Quote, "Said."),
+            write(Kind::Picture(0), "a.1.png"),
+            write(Kind::Picture(105), "a.2.svg"),
+            write(Kind::Paragraph, "![](b.png)"),
             write(Kind::Item, "one"),
         ];
         let blocks = parse(&written.join("\n\n"));
         let read: Vec<(Kind, &str)> = blocks.iter().map(|block| (block.kind, block.text.as_str())).collect();
-        let expected =
-            [(Kind::Paragraph, "- 2 * 3 \\ 4"), (Kind::Fixed, table), (Kind::Quote, "Said."), (Kind::Item, "one")];
+        let expected = [
+            (Kind::Paragraph, "- 2 * 3 \\ 4"),
+            (Kind::Fixed, table),
+            (Kind::Quote, "Said."),
+            (Kind::Picture(0), "a.1.png"),
+            (Kind::Picture(105), "a.2.svg"),
+            (Kind::Paragraph, "![](b.png)"),
+            (Kind::Item, "one"),
+        ];
         assert_eq!(read, expected, "what is fixed keeps its spaces, its empty lines and its marks");
         assert_eq!(parse("One.\n```\nx\n```\nTwo.").len(), 3, "a fence ends the paragraph before it");
+        assert_eq!(parse("One.\n![](a.png)\nTwo.").len(), 3, "as does a picture");
+        assert_eq!(
+            pictures(&written.join("\n\n")).collect::<Vec<_>>(),
+            ["a.1.png", "a.2.svg"],
+            "and text that looks like one is none"
+        );
     }
 
     #[test]
@@ -188,5 +249,15 @@ mod tests {
         assert_eq!(block.spans, spans, "each stretch ends where its mark stood");
         assert_eq!(block.style_at(8), Style::Emphasis, "a byte inside the slanted word");
         assert_eq!(block.style_at(31), Style::Regular, "the last byte");
+    }
+
+    #[test]
+    fn text_over_and_under_the_line() {
+        let block = &parse("*x*<sub>i</sub><sup>2</sup> < 3")[0];
+        assert_eq!(block.text, "xi2 < 3");
+        let styles = [Style::Emphasis, Style::Lowered, Style::Raised, Style::Regular];
+        assert_eq!([0, 1, 2, 3].map(|at| block.style_at(at)), styles);
+        let told = "a <sup> tag </sup>";
+        assert_eq!(parse(&escape(told))[0].text, told, "a tag that is told of is none");
     }
 }

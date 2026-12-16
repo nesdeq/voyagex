@@ -4,3 +4,13 @@ pick example.org/a-catalogue-of-unsent-postcards example.org/a-catalogue-of-unse
 feed https://www.aldaily.com/feed/
 fetched 1797352200
 pick example.org/the-patience-of-rivers example.org/the-patience-of-rivers
+feed https://news.ycombinator.com/
+guid https://example.org/how-bees-count-to-four
+guid https://example.org/the-patience-of-rivers
+guid https://example.org/notes-on-borrowed-ink
+feed https://tetw.org/menu
+guid https://example.org/a-short-history-of-the-second
+guid https://example.org/town-clock
+guid https://example.org/the-harbour-that-moved-inland
+guid https://example.org/tide-tables
+guid https://example.org/calendar-of-rain

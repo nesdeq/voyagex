@@ -3,7 +3,7 @@ mod art;
 use alloc::vec::Vec;
 
 use crate::domain::settings::{SIZES, Theme};
-use crate::gfx::face::{Face, MEDIUM, TEXT_POINTS, pixels};
+use crate::gfx::face::{Face, MEDIUM, SCRIPT_PERCENT, TEXT_POINTS, pixels};
 use crate::gfx::{BLACK, WHITE};
 use crate::ui::look::{Chrome, Look, Type};
 
@@ -34,6 +34,7 @@ pub fn look(theme: Theme, size: usize) -> Look {
     let size = size.min(SIZES - 1);
     let em = pixels(TEXT_POINTS[size]);
     let text = |face| Type { face, em };
+    let script = |face| Type { face, em: em * SCRIPT_PERCENT / 100 };
     let line = |twentieths: i32| i32::from(em) * twentieths / 20;
     // A face at these points where the text is medium, and in proportion elsewhere.
     let scaled = |face, points: u32| {
@@ -51,6 +52,7 @@ pub fn look(theme: Theme, size: usize) -> Look {
             regular: text(Face::Literata),
             emphasis: text(Face::LiterataItalic),
             strong: text(Face::LiterataBold),
+            script: script(Face::Literata),
             fixed,
             smear: 0,
             leading: line(29),
@@ -72,6 +74,7 @@ pub fn look(theme: Theme, size: usize) -> Look {
             regular: text(Face::Newsreader),
             emphasis: text(Face::NewsreaderItalic),
             strong: text(Face::NewsreaderBold),
+            script: script(Face::Newsreader),
             fixed,
             smear: 0,
             leading: line(27),
@@ -93,6 +96,7 @@ pub fn look(theme: Theme, size: usize) -> Look {
             regular: text(Face::PlexMono),
             emphasis: text(Face::PlexMonoItalic),
             strong: text(Face::PlexMonoBold),
+            script: script(Face::PlexMono),
             fixed,
             smear: 0,
             leading: line(28),
@@ -118,6 +122,8 @@ pub fn look(theme: Theme, size: usize) -> Look {
                 regular: text,
                 emphasis: text,
                 strong: text,
+                // Squares of whole pixels leave no size between this and the text's.
+                script: label,
                 fixed: [mono(2), mono(2), mono(3)],
                 smear: square,
                 leading,

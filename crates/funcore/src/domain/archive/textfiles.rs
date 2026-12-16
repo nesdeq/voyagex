@@ -95,9 +95,9 @@ pub fn lines(at: &Url, page: &str) -> Vec<Line> {
     entries.into_iter().filter_map(|entry| line(at, entry)).collect()
 }
 
-/// Whether a link of a list leads further into the archive: not to another site, the top of another section, a picture or a packed file.
+/// Whether a link of a list leads further into the archive: not to the list itself, another site, the top of another section, a picture or a packed file.
 fn is_listed(href: &str) -> bool {
-    !href.contains(':') && !href.starts_with(['/', '#', '.']) && is_readable(href)
+    !href.trim().is_empty() && !href.contains(':') && !href.starts_with(['/', '#', '.']) && is_readable(href)
 }
 
 fn line(at: &Url, entry: Entry) -> Option<Line> {
@@ -173,7 +173,7 @@ mod tests {
     use super::*;
 
     const DIRECTORY: &str = "<A HREF=\"filestats.html\">File Statistics</A> for it<TABLE WIDTH=700><TR><TD><B><A HREF=\"anarchy\">Anarchy</A></B><BR><I>Files that <B>YOU SHOULD NOT FOLLOW</B></I><BR><TD><B><A HREF=\"apple\">Apple II's</A></B><BR><I>Apple II Lore</I><BR></TABLE><A HREF=\"mailto:a@example.org\">a</A>";
-    const SECTION: &str = "<H1>Stories</H1>See the <A HREF=\"/etext\">Electronic Text</A> section.<TABLE WIDTH=100%><TR VALIGN=TOP><TD VALIGN=TOP><B><A HREF=\"SRE\">SRE</A></B><TAB TO=T><TD WIDTH=20></TD><TD><B>The Solar Realms</B></TD></TR><TR><TD>&nbsp;</TD></TR><TR VALIGN=TOP><TD ALIGN=TOP><A HREF=\"100west.txt\">100west.txt</A>  <tab to=T><TD> 20839<BR><TD> Going 100 West by 53 North by J. Writer (1990)\n<TR VALIGN=TOP><TD ALIGN=TOP><A HREF=\"z.txt\">z.txt</A>  <tab to=T><TD> 616<BR><TD> Zombies by S. Other (A Spoof)\n<TR><TD><A HREF=\"bare\">bare</A>  <tab to=T><TD> 12<BR><TD>\n<TR><TD><A HREF=\"list.zip\">list.zip</A>  <tab to=T><TD> 3968<BR><TD> Packed</TABLE><A HREF=\"http://archives.example.org/stories.zip\">all</A>";
+    const SECTION: &str = "<H1>Stories</H1>See the <A HREF=\"/etext\">Electronic Text</A> section.<TABLE WIDTH=100%><TR VALIGN=TOP><TD VALIGN=TOP><B><A HREF=\"SRE\">SRE</A></B><TAB TO=T><TD WIDTH=20></TD><TD><B>The Solar Realms</B></TD></TR><TR><TD>&nbsp;</TD></TR><TR VALIGN=TOP><TD ALIGN=TOP><A HREF=\"100west.txt\">100west.txt</A>  <tab to=T><TD> 20839<BR><TD> Going 100 West by 53 North by J. Writer (1990)\n<TR VALIGN=TOP><TD ALIGN=TOP><A HREF=\"z.txt\">z.txt</A>  <tab to=T><TD> 616<BR><TD> Zombies by S. Other (A Spoof)\n<TR><TD><A HREF=\"bare\">bare</A>  <tab to=T><TD> 12<BR><TD>\n<TR><TD><A HREF=\"\r\">\r</A>  <tab to=T><TD> 2<BR><TD>\n<TR><TD><A HREF=\"list.zip\">list.zip</A>  <tab to=T><TD> 3968<BR><TD> Packed</TABLE><A HREF=\"http://archives.example.org/stories.zip\">all</A>";
 
     fn at(path: &str) -> Url {
         Url::parse(&format!("http://textfiles.com{path}")).expect("an address")

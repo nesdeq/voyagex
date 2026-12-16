@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 
 use crate::base::text;
 use crate::domain::archive::{Line, is_readable};
-use crate::domain::sources::Source;
+use crate::domain::sources::{self, Source};
 use crate::format::html::{self, Token};
 use crate::net::http::Url;
 
@@ -16,7 +16,7 @@ const LISTS: [(&str, &str, &str); 5] = [
     ("show", "Show HN", "What readers have made"),
 ];
 
-/// What a title ends with whose link leads to no text.
+/// What a title ends with whose link leads to no text, but for a paper's.
 const MEDIA: [&str; 2] = ["[video]", "[pdf]"];
 
 /// What of a story the text that follows is.
@@ -87,7 +87,8 @@ pub fn lines(at: &Url, page: &str) -> Vec<Line> {
     }
     // An advertisement for a job has no points.
     lines.retain(|line| {
-        let is_text = !MEDIA.iter().any(|mark| line.title.ends_with(mark)) && is_readable(&line.url);
+        let is_paper = Url::parse(&line.url).is_some_and(|url| sources::is_paper(&url));
+        let is_text = is_paper || !MEDIA.iter().any(|mark| line.title.ends_with(mark)) && is_readable(&line.url);
         is_text && !line.title.is_empty() && !line.length.is_empty()
     });
     lines
@@ -125,6 +126,9 @@ mod tests {
             },
         ];
         assert_eq!(lines(&at, PAGE), expected, "who posted a link is not its author; no file, no film, no job");
+        let print =
+            PAGE.replace("https://example.org/w\">A Film [video]", "https://arxiv.org/pdf/2612.23815\">A Paper [pdf]");
+        assert_eq!(lines(&at, &print).len(), 3, "a paper's print stands for its text");
     }
 
     #[test]

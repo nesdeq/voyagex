@@ -1,6 +1,7 @@
 pub mod archive;
 pub mod brief;
 pub mod edition;
+pub mod job;
 pub mod library;
 pub mod networks;
 pub mod power;

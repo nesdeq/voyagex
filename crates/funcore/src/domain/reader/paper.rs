@@ -1,0 +1,743 @@
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::ops::Range;
+
+use super::{Extract, Figure, Writer, is_among, is_void};
+use crate::base::{text, time};
+use crate::format::formula;
+use crate::format::html::{self, Token};
+use crate::format::markdown::{self, Kind, Style};
+
+/// The class of the element that holds a paper in a page that LaTeXML wrote, as arXiv's are.
+const DOCUMENT: &str = "ltx_document";
+/// The elements of such a page that hold none of its text, which it adds for a browser.
+const UNREAD: [&str; 6] = ["script", "style", "button", "form", "nav", "dialog"];
+/// The pixels LaTeXML makes of the em of a paper's text: ten points, of which an inch has 72.27, at 100 pixels an inch.
+const EM: f32 = POINTS * 100.0 / 72.27;
+const POINTS: f32 = 10.0;
+/// The element of a drawing that holds text, and the class of a whole piece of text, which every one of them holds in a drawing that is but a frame.
+const BOX: &str = "foreignObject";
+const PIECE: &str = "ltx_minipage";
+/// The signs for a mark that is drawn: filled, empty, and in halves.
+const MARKS: [char; 3] = ['\u{25CF}', '\u{25CB}', '\u{25D0}'];
+/// The classes of what is told twice or only to a browser: where a reference is cited, the thanks beside the title, the numbers of notes and of a program's lines, files to load, what LaTeXML did not understand.
+const SECOND: [&str; 7] = [
+    "ltx_bib_cited",
+    "ltx_pubnotes",
+    "ltx_tag_note",
+    "ltx_tag_listingline",
+    "ltx_listing_data",
+    "ltx_pagination",
+    "ltx_ERROR",
+];
+const HEADINGS: [&str; 6] = ["h1", "h2", "h3", "h4", "h5", "h6"];
+/// What the line begins with by which arXiv marks a paper, which ends with its date.
+const STAMP: &str = "arXiv:";
+const PUBLICATION: &str = "arXiv";
+/// The columns that the smallest of the fixed faces fits the panel in, which a table is kept within.
+const COLUMNS: usize = 80;
+const BETWEEN: &str = "  ";
+
+/// A paper being read: its page's tokens, the next of them, and what was found before.
+struct Paper<'a> {
+    tokens: &'a [Token<'a>],
+    at: usize,
+    writer: Writer,
+    /// The notes whose marks stand in the block that is being written.
+    notes: Vec<String>,
+    title: String,
+    authors: Vec<String>,
+    pictures: Vec<Figure>,
+    /// How many figures are open.
+    figures: usize,
+}
+
+/// The paper a page holds; none where it is no page of one.
+pub fn extract(tokens: &[Token]) -> Option<Extract> {
+    let is_document = |token: &Token| matches!(token, Token::Open { attributes, .. } if has(attributes, DOCUMENT));
+    let start = tokens.iter().position(is_document)?;
+    let mut paper = Paper {
+        tokens,
+        at: start + 1,
+        writer: Writer::default(),
+        notes: Vec::new(),
+        title: String::new(),
+        authors: Vec::new(),
+        pictures: Vec::new(),
+        figures: 0,
+    };
+    let Token::Open { name, .. } = tokens[start] else { return None };
+    paper.within(name);
+    let stamp = tokens.iter().find_map(|token| match token {
+        Token::Text(text) => text.trim().strip_prefix(STAMP)?.rsplit_once(']').map(|(_, date)| date.trim()),
+        _ => None,
+    });
+    let markdown = paper.writer.finish();
+    let words = text::words(&markdown);
+    (words > 0).then(|| Extract {
+        title: paper.title,
+        author: paper.authors.join(", "),
+        publication: if stamp.is_some() { PUBLICATION.into() } else { String::new() },
+        published: stamp.and_then(time::feed_date).unwrap_or_default(),
+        pictures: paper.pictures,
+        markdown,
+        words,
+        ..Extract::default()
+    })
+}
+
+/// Whether an element is of a class.
+fn has(attributes: &str, class: &str) -> bool {
+    html::attribute(attributes, "class").is_some_and(|classes| classes.split_whitespace().any(|word| word == class))
+}
+
+impl Paper<'_> {
+    /// Reads what the open element of this name holds, up to its closing tag.
+    fn within(&mut self, name: &str) {
+        while let Some(token) = self.tokens.get(self.at).copied() {
+            self.at += 1;
+            match token {
+                Token::Open { name, attributes } => self.element(name, attributes),
+                Token::Close(closed) if closed.eq_ignore_ascii_case(name) => return,
+                Token::Text(text) => self.writer.text(&html::decode(text)),
+                Token::Raw(text) => self.writer.text(text),
+                Token::Close(_) | Token::Code(_) => {}
+            }
+        }
+    }
+
+    /// The tokens within the open element of this name, which are passed.
+    fn pass(&mut self, name: &str) -> Range<usize> {
+        let (start, mut depth) = (self.at, 1);
+        while let Some(token) = self.tokens.get(self.at) {
+            self.at += 1;
+            match token {
+                Token::Open { name: opened, .. } if opened.eq_ignore_ascii_case(name) => depth += 1,
+                Token::Close(closed) if closed.eq_ignore_ascii_case(name) => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                return start..self.at - 1;
+            }
+        }
+        start..self.at
+    }
+
+    /// The words of a stretch of tokens, formulas on their line, marks that are drawn as signs, without notes.
+    fn words(&self, range: Range<usize>) -> String {
+        let mut part = Paper { at: range.start, ..self.over(range.end) };
+        let mut words = String::new();
+        while let Some(token) = part.tokens.get(part.at).copied() {
+            part.at += 1;
+            match token {
+                Token::Open { name, .. } if name.eq_ignore_ascii_case("math") => {
+                    let formula = part.pass(name);
+                    words += &formula::plain(&formula::runs(&part.tokens[formula]));
+                }
+                Token::Open { name, attributes } if name.eq_ignore_ascii_case("svg") => {
+                    let drawing = part.pass(name);
+                    words.extend(mark(attributes, &part.tokens[drawing.clone()]));
+                    for text in part.boxes(drawing) {
+                        words += &[" ", &part.words(text)].concat();
+                    }
+                }
+                Token::Open { name, attributes }
+                    if is_among(name, &UNREAD) || has(attributes, "ltx_note") || is_second(attributes) =>
+                {
+                    part.pass(name);
+                }
+                Token::Open { name, .. } | Token::Close(name) if !html::is_inline(name) => words.push(' '),
+                Token::Text(text) => words += &html::decode(text),
+                _ => {}
+            }
+        }
+        words.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// A paper of the same tokens up to this one, with nothing read.
+    fn over(&self, end: usize) -> Paper<'_> {
+        Paper {
+            tokens: &self.tokens[..end],
+            at: 0,
+            writer: Writer::default(),
+            notes: Vec::new(),
+            title: String::new(),
+            authors: Vec::new(),
+            pictures: Vec::new(),
+            figures: 0,
+        }
+    }
+
+    /// Writes a block of a kind from what the open element of this name holds, and the notes of it after it.
+    fn block(&mut self, kind: Kind, name: &str) {
+        self.writer.begin(kind);
+        self.within(name);
+        self.end_block();
+    }
+
+    fn end_block(&mut self) {
+        self.writer.end();
+        for note in core::mem::take(&mut self.notes) {
+            self.whole(Kind::Quote, note);
+        }
+    }
+
+    fn whole(&mut self, kind: Kind, text: String) {
+        self.writer.end();
+        self.writer.block = Some((kind, text));
+        self.writer.end();
+    }
+
+    /// Reads an element whose opening tag has been read.
+    fn element(&mut self, name: &str, attributes: &str) {
+        let is = |known: &str| name.eq_ignore_ascii_case(known);
+        let of = |class: &str| has(attributes, class);
+        if is("img") {
+            self.picture(attributes);
+        } else if is_void(name) {
+            self.writer.open(name);
+        } else if is("object") {
+            self.pass(name);
+            self.picture(attributes);
+        } else if is("svg") {
+            self.drawing(name, attributes);
+        } else if is_among(name, &UNREAD) || is_second(attributes) {
+            self.pass(name);
+        } else if is("math") {
+            let formula = self.pass(name);
+            self.formula(&formula::runs(&self.tokens[formula]));
+        } else if of("ltx_title_document") {
+            let title = self.pass(name);
+            self.title = self.words(title);
+        } else if of("ltx_authors") {
+            self.name_authors(name);
+        } else if of("ltx_note") {
+            self.note(name);
+        } else if of("ltx_tabular") {
+            self.table(name);
+        } else if of("ltx_listing") {
+            self.listing(name);
+        } else if of("ltx_eqn_row") || is("figcaption") {
+            self.block(Kind::Quote, name);
+        } else if is_among(name, &HEADINGS) {
+            self.block(Kind::Heading, name);
+        } else if is("figure") {
+            self.figures += 1;
+            self.within(name);
+            self.figures -= 1;
+        } else if of("ltx_tag_item") {
+            let mark = self.pass(name);
+            let mark = self.words(mark);
+            // A list's own dot stands for a mark that is no letter and no number.
+            if mark.contains(char::is_alphanumeric) {
+                self.writer.text(&[mark.as_str(), " "].concat());
+            }
+        } else if is("dt") {
+            // What a name is told to mean goes on in its line.
+            self.writer.begin(Kind::Item);
+            self.writer.strong += 1;
+            self.within(name);
+            self.writer.strong -= 1;
+            self.writer.is_space_due = true;
+        } else if is("p") || is("li") || is("blockquote") || is("pre") || of("ltx_p") {
+            let written = if of("ltx_p") { "p" } else { name };
+            self.writer.open(written);
+            self.within(name);
+            self.writer.close(written);
+            if self.writer.block.is_none() {
+                self.end_block();
+            }
+        } else {
+            self.styled(name, attributes);
+        }
+    }
+
+    /// Reads an element that stands within a line, in the style it sets.
+    fn styled(&mut self, name: &str, attributes: &str) {
+        let is = |known: &[&str]| is_among(name, known);
+        let emphasis = usize::from(is(&["em", "i"]) || has(attributes, "ltx_font_italic"));
+        let strong = usize::from(is(&["strong", "b"]) || has(attributes, "ltx_font_bold"));
+        let moved = match name {
+            _ if is(&["sup"]) => Some(Style::Raised),
+            _ if is(&["sub"]) => Some(Style::Lowered),
+            _ => self.writer.moved,
+        };
+        if !html::is_inline(name) {
+            self.writer.is_space_due = true;
+        }
+        let before = core::mem::replace(&mut self.writer.moved, moved);
+        self.writer.emphasis += emphasis;
+        self.writer.strong += strong;
+        self.within(name);
+        self.writer.emphasis -= emphasis;
+        self.writer.strong -= strong;
+        self.writer.moved = before;
+    }
+
+    fn formula(&mut self, runs: &[(String, Style)]) {
+        for (text, style) in runs {
+            let slanted = usize::from(*style == Style::Emphasis);
+            let moved = Some(*style).filter(|style| matches!(style, Style::Raised | Style::Lowered));
+            let before = core::mem::replace(&mut self.writer.moved, moved);
+            self.writer.emphasis += slanted;
+            self.writer.text(text);
+            self.writer.emphasis -= slanted;
+            self.writer.moved = before;
+        }
+    }
+
+    /// Takes the names of the authors, each up to what is said of the person.
+    fn name_authors(&mut self, name: &str) {
+        let end = self.pass(name).end;
+        let start = self.tokens[..end]
+            .iter()
+            .rposition(|token| matches!(token, Token::Open { attributes, .. } if has(attributes, "ltx_authors")));
+        let mut part = self.over(end);
+        part.at = start.unwrap_or(end);
+        let mut authors = Vec::new();
+        while let Some(token) = part.tokens.get(part.at).copied() {
+            part.at += 1;
+            let Token::Open { name, attributes } = token else { continue };
+            if !has(attributes, "ltx_personname") {
+                continue;
+            }
+            let whole = part.pass(name);
+            // Names may stand in a table, each cell of a person with a mark after the name.
+            let cells = whole.clone().filter(|at| opens(&part.tokens[*at], "ltx_td")).map(|at| at + 1);
+            let ends =
+                |start: &usize| part.tokens[*start..whole.end].iter().position(is_after_name).map(|at| start + at);
+            let is_marked = |start: &usize| {
+                ends(start)
+                    .is_some_and(|end| matches!(part.tokens[end], Token::Open { name, .. } if is_among(name, &["sup"])))
+            };
+            let mut starts: Vec<usize> = cells.filter(is_marked).collect();
+            if starts.is_empty() {
+                starts.push(whole.start);
+            }
+            for start in starts {
+                let name = part.words(start..ends(&start).unwrap_or(whole.end));
+                authors.extend((!name.is_empty()).then_some(name));
+            }
+        }
+        self.authors.extend(authors);
+    }
+
+    /// Sets a note's mark in the line, and keeps the note for the end of the block.
+    fn note(&mut self, name: &str) {
+        let range = self.pass(name);
+        let next = core::mem::replace(&mut self.at, range.start);
+        let (outer, mut mark) = (core::mem::take(&mut self.writer), String::new());
+        self.writer.begin(Kind::Paragraph);
+        while self.at < range.end {
+            let token = self.tokens[self.at];
+            self.at += 1;
+            match token {
+                Token::Open { name, attributes } if has(attributes, "ltx_note_mark") => {
+                    let told = self.pass(name);
+                    mark = self.words(told);
+                }
+                Token::Open { attributes, .. }
+                    if has(attributes, "ltx_note_outer") || has(attributes, "ltx_note_content") => {}
+                Token::Open { name, attributes } => self.element(name, attributes),
+                Token::Text(text) => self.writer.text(&html::decode(text)),
+                _ => {}
+            }
+        }
+        let note = core::mem::replace(&mut self.writer, outer).finish();
+        self.at = next;
+        self.formula(&[(mark.clone(), Style::Raised)]);
+        self.notes.push(format!("<sup>{mark}</sup> {}", note.split_whitespace().collect::<Vec<_>>().join(" ")));
+    }
+
+    /// Takes a picture's address, and its place in the text where it is a figure or stands by itself.
+    fn picture(&mut self, attributes: &str) {
+        let is_within = self.figures == 0 && self.writer.block.as_ref().is_some_and(|(_, text)| !text.is_empty());
+        let address = html::attribute(attributes, "src").or_else(|| html::attribute(attributes, "data"));
+        let Some(address) = address.filter(|_| !is_within) else { return };
+        self.figure(Figure::At(address), attributes);
+    }
+
+    /// Keeps a picture, and its place in the text with its width there.
+    fn figure(&mut self, figure: Figure, attributes: &str) {
+        let width = html::attribute(attributes, "width").and_then(|width| width.parse::<f32>().ok()).unwrap_or(0.0);
+        self.pictures.push(figure);
+        self.whole(Kind::Picture((width * 10.0 / EM) as u16), self.pictures.len().to_string());
+    }
+
+    /// The stretches of text within a drawing.
+    fn boxes(&self, drawing: Range<usize>) -> Vec<Range<usize>> {
+        let mut part = self.over(drawing.end);
+        let mut boxes = Vec::new();
+        for at in drawing {
+            if at >= part.at
+                && let Token::Open { name: name @ BOX, .. } = self.tokens[at]
+            {
+                part.at = at + 1;
+                boxes.push(part.pass(name));
+            }
+        }
+        boxes
+    }
+
+    /// Takes a drawing: a mark within a line as its sign, what is but a frame around whole pieces of text as these, any other as a picture, after those that stand in it.
+    fn drawing(&mut self, name: &str, attributes: &str) {
+        let range = self.pass(name);
+        if self.writer.block.as_ref().is_some_and(|(_, text)| !text.is_empty()) {
+            let sign = mark(attributes, &self.tokens[range]);
+            return sign.into_iter().for_each(|sign| self.writer.text(sign.encode_utf8(&mut [0; 4])));
+        }
+        let boxes = self.boxes(range.clone());
+        // The element of a box may be the piece itself.
+        let is_piece =
+            |text: &Range<usize>| self.tokens[text.start - 1..text.end].iter().any(|token| opens(token, PIECE));
+        if boxes.is_empty() || !boxes.iter().all(is_piece) {
+            self.pictures_in(range.clone());
+            let file = self.drawn(attributes, range);
+            return self.figure(Figure::Drawn(file), attributes);
+        }
+        let next = self.at;
+        for text in boxes {
+            self.at = text.start;
+            self.within(BOX);
+        }
+        self.at = next;
+    }
+
+    /// Takes the pictures that stand in a stretch of tokens.
+    fn pictures_in(&mut self, range: Range<usize>) {
+        for token in &self.tokens[range] {
+            if let Token::Open { name, attributes } = token
+                && is_among(name, &["img", "object"])
+            {
+                self.picture(attributes);
+            }
+        }
+    }
+
+    /// The file of a drawing: as the page has it, but its texts as Markdown, a line each where they have several, with the size they are set in.
+    fn drawn(&self, attributes: &str, range: Range<usize>) -> String {
+        let mut file = format!("<svg {attributes}>");
+        let mut part = self.over(range.end);
+        part.at = range.start;
+        while let Some(token) = part.tokens.get(part.at).copied() {
+            part.at += 1;
+            match token {
+                Token::Open { name: name @ BOX, attributes } => {
+                    let text = part.pass(name);
+                    let em = font_size(attributes, "pt").map_or(EM, |points| points * EM / POINTS);
+                    // The sides of a whole piece of text are told in ems.
+                    let side = |name: &str| {
+                        let side = html::attribute(attributes, name).unwrap_or_default();
+                        let ems = side.strip_suffix("em").and_then(|ems| ems.parse::<f32>().ok());
+                        ems.map_or(side, |ems| (ems * em).to_string())
+                    };
+                    let sides = format!("width=\"{}\" height=\"{}\"", side("width"), side("height"));
+                    let smaller = part.tokens[text.clone()].iter().find_map(|token| match token {
+                        Token::Open { attributes, .. } => font_size(attributes, "%"),
+                        _ => None,
+                    });
+                    let em = em * smaller.unwrap_or(100.0) / 100.0;
+                    let words = part.lines(text).join("\n").replace('&', "&amp;").replace('<', "&lt;");
+                    file += &format!("<{name} {sides} font-size=\"{em}\" {attributes}>{words}</{name}>");
+                }
+                Token::Open { name, attributes } => file += &format!("<{name} {attributes}>"),
+                Token::Close(name) => file += &format!("</{name}>"),
+                _ => {}
+            }
+        }
+        file + "</svg>"
+    }
+
+    /// The text of a stretch of tokens as Markdown, on one line.
+    fn marked(&self, range: Range<usize>) -> String {
+        let mut part = Paper { at: range.start, ..self.over(range.end) };
+        part.writer.begin(Kind::Paragraph);
+        while let Some(token) = part.tokens.get(part.at).copied() {
+            part.at += 1;
+            match token {
+                Token::Open { name, attributes } => part.element(name, attributes),
+                Token::Text(text) => part.writer.text(&html::decode(text)),
+                _ => {}
+            }
+        }
+        let text = part.writer.finish();
+        let lines = text.lines().filter(|line| !line.is_empty() && markdown::picture(line).is_none());
+        lines.collect::<Vec<_>>().join(" ")
+    }
+
+    /// The text of a stretch of tokens in the lines it is set in.
+    fn lines(&self, range: Range<usize>) -> Vec<String> {
+        let is_break = |token: &Token| {
+            matches!(token, Token::Open { name: "br", .. })
+                || ["ltx_p", "ltx_tr"].iter().any(|class| opens(token, class))
+        };
+        let starts = range.clone().filter(|at| is_break(&self.tokens[*at]));
+        let mut ends: Vec<usize> = starts.collect();
+        ends.push(range.end);
+        let mut start = range.start;
+        let lines = ends.into_iter().map(|end| self.marked(core::mem::replace(&mut start, end)..end));
+        lines.filter(|line| !line.is_empty()).collect()
+    }
+
+    /// Sets a table in columns, under the pictures that stand in it.
+    fn table(&mut self, name: &str) {
+        let range = self.pass(name);
+        let next = core::mem::replace(&mut self.at, range.start);
+        let mut grid: Vec<Vec<String>> = Vec::new();
+        while self.at < range.end {
+            let token = self.tokens[self.at];
+            self.at += 1;
+            let Token::Open { name, attributes } = token else { continue };
+            if has(attributes, "ltx_tr") {
+                grid.push(Vec::new());
+            } else if has(attributes, "ltx_td") {
+                let cell = self.pass(name);
+                self.pictures_in(cell.clone());
+                let text = self.words(cell);
+                let across = html::attribute(attributes, "colspan").and_then(|count| count.parse().ok()).unwrap_or(1);
+                if let Some(row) = grid.last_mut() {
+                    row.push(text);
+                    row.extend((1..across).map(|_| String::new()));
+                }
+            }
+        }
+        self.at = next;
+        if grid.iter().flatten().any(|cell| !cell.is_empty()) {
+            self.whole(Kind::Fixed, columns(&grid));
+        }
+    }
+
+    /// Keeps a program in its lines.
+    fn listing(&mut self, name: &str) {
+        let range = self.pass(name);
+        let next = core::mem::replace(&mut self.at, range.start);
+        let mut lines = Vec::new();
+        while self.at < range.end {
+            let token = self.tokens[self.at];
+            self.at += 1;
+            let Token::Open { name, attributes } = token else { continue };
+            if has(attributes, "ltx_listingline") {
+                let line = self.pass(name);
+                let mut text = String::new();
+                let mut part = self.over(line.end);
+                part.at = line.start;
+                while let Some(token) = part.tokens.get(part.at).copied() {
+                    part.at += 1;
+                    match token {
+                        Token::Open { name, attributes } if is_second(attributes) => drop(part.pass(name)),
+                        Token::Open { name, .. } if name.eq_ignore_ascii_case("math") => {
+                            let formula = part.pass(name);
+                            text += &formula::plain(&formula::runs(&part.tokens[formula]));
+                        }
+                        Token::Text(written) => text += &html::decode(written).replace('\n', ""),
+                        _ => {}
+                    }
+                }
+                lines.push(text);
+            }
+        }
+        self.at = next;
+        self.whole(Kind::Fixed, lines.join("\n"));
+    }
+}
+
+fn opens(token: &Token, class: &str) -> bool {
+    matches!(token, Token::Open { attributes, .. } if has(attributes, class))
+}
+
+/// The size of its letters that an element's style tells in a unit.
+fn font_size(attributes: &str, unit: &str) -> Option<f32> {
+    let style = html::attribute(attributes, "style")?;
+    let sizes = style.split(';').filter_map(|rule| rule.split_once(':')).filter(|(key, _)| key.trim() == "font-size");
+    sizes.filter_map(|(_, size)| size.trim().strip_suffix(unit)?.parse().ok()).next()
+}
+
+/// The sign for a drawing that is a mark: one that holds no text and is no larger than a letter.
+fn mark(attributes: &str, tokens: &[Token]) -> Option<char> {
+    let side = |name: &str| html::attribute(attributes, name)?.parse::<f32>().ok();
+    let is_small = side("width")? <= EM && side("height")? <= EM;
+    let is_text = |token: &Token| matches!(token, Token::Open { name: BOX, .. });
+    if !is_small || tokens.iter().any(is_text) {
+        return None;
+    }
+    let paths = tokens.iter().filter_map(|token| match token {
+        Token::Open { name: "path", attributes } => Some(html::attribute(attributes, "style").unwrap_or_default()),
+        _ => None,
+    });
+    let empty: Vec<bool> = paths.map(|style| style.contains("fill:none")).collect();
+    Some(match (empty.contains(&false), empty.contains(&true)) {
+        (true, false) => MARKS[0],
+        (false, _) => MARKS[1],
+        (true, true) => MARKS[2],
+    })
+}
+
+/// Whether a token begins what is said of a person after the name.
+fn is_after_name(token: &Token) -> bool {
+    let is_mark = matches!(token, Token::Open { name, .. } if is_among(name, &["br", "sup"]));
+    is_mark || ["ltx_note", "ltx_contact", "ltx_td"].iter().any(|class| opens(token, class))
+}
+
+fn is_second(attributes: &str) -> bool {
+    SECOND.iter().any(|class| has(attributes, class))
+}
+
+/// A table's rows as lines of columns, the widest columns broken into lines where all of them are wider than the panel.
+fn columns(grid: &[Vec<String>]) -> String {
+    let count = grid.iter().map(Vec::len).max().unwrap_or(0);
+    let wide = |text: &str| text.chars().count();
+    let mut widths = vec![0; count];
+    for (place, cell) in grid.iter().flat_map(|row| row.iter().enumerate()) {
+        widths[place] = widths[place].max(wide(cell));
+    }
+    while widths.iter().sum::<usize>() + BETWEEN.len() * count.saturating_sub(1) > COLUMNS {
+        let Some(widest) = widths.iter_mut().max().filter(|width| **width > 1) else { break };
+        *widest -= 1;
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for row in grid {
+        let cells: Vec<Vec<String>> = row.iter().zip(&widths).map(|(cell, width)| broken(cell, *width)).collect();
+        for at in 0..cells.iter().map(Vec::len).max().unwrap_or(0) {
+            let mut line = String::new();
+            for (cell, width) in cells.iter().zip(&widths) {
+                let part = cell.get(at).map_or("", String::as_str);
+                line += part;
+                line.extend((wide(part)..width + BETWEEN.len()).map(|_| ' '));
+            }
+            lines.push(line.trim_end().into());
+        }
+    }
+    lines.join("\n")
+}
+
+/// A cell's text in lines no wider than its column, broken between words, and within one that is wider.
+fn broken(text: &str, width: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        let letters: Vec<char> = word.chars().collect();
+        for part in letters.chunks(width.max(1)) {
+            let joined = lines.last().filter(|_| part.len() == letters.len());
+            match joined.filter(|line| line.chars().count() + 1 + part.len() <= width) {
+                Some(_) => lines.iter_mut().last().into_iter().for_each(|line| {
+                    line.push(' ');
+                    line.extend(part);
+                }),
+                None => lines.push(part.iter().collect()),
+            }
+        }
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(body: &str) -> Extract {
+        let page = [
+            "<html><body><nav><p>Menu</p></nav><div class=\"ltx_page_content\"><article class=\"ltx_document\">",
+            body,
+            "</article></div><div id=\"stamp\">arXiv:2612.00001v2 [cs.OS] 15 Dec 2026</div></body></html>",
+        ];
+        extract(&html::tokens(&page.concat())).expect("a paper")
+    }
+
+    #[test]
+    fn paper_with_its_head_sections_and_references() {
+        let paper = read(
+            "<h1 class=\"ltx_title ltx_title_document\">On Clocks</h1><div class=\"ltx_authors\"><span class=\"ltx_creator\"><span class=\"ltx_personname\">A. Writer<sup>1</sup><br>Some Place</span></span><span class=\"ltx_personname\">B. Other </span></div><div class=\"ltx_abstract\"><h6 class=\"ltx_title\">Abstract</h6><p class=\"ltx_p\">In short.</p></div><section><h2 class=\"ltx_title\"><span class=\"ltx_tag\">1 </span>Opening</h2><div class=\"ltx_para\"><p class=\"ltx_p\">A <span class=\"ltx_text ltx_font_italic\">slanted</span> word <cite>[<a href=\"#1\">7</a>]</cite>.</p></div><ul><li class=\"ltx_item\"><span class=\"ltx_tag ltx_tag_item\">•</span><div><p class=\"ltx_p\">One.</p></div></li></ul></section><section class=\"ltx_bibliography\"><h2>References</h2><ul><li class=\"ltx_bibitem\"><span class=\"ltx_tag\">[7]</span> <span class=\"ltx_bibblock\">C. Third.</span> <span class=\"ltx_bibblock ltx_bib_cited\">Cited by: 1.</span></li></ul></section>",
+        );
+        assert_eq!(
+            [&paper.title, &paper.author, &paper.publication, &paper.published],
+            ["On Clocks", "A. Writer, B. Other", "arXiv", "2026-12-15"]
+        );
+        assert_eq!(
+            paper.markdown,
+            "## Abstract\n\nIn short.\n\n## 1 Opening\n\nA *slanted* word [7].\n\n- One.\n\n## References\n\n- [7] C. Third.\n"
+        );
+        assert!(extract(&html::tokens("<article><p>Another page.</p></article>")).is_none());
+    }
+
+    #[test]
+    fn formulas_stand_in_their_text_or_by_themselves() {
+        let math = "<math><msup><mi>x</mi><mn>2</mn></msup></math>";
+        let body = format!(
+            "<p class=\"ltx_p\">Let {math}, so</p><table class=\"ltx_equation ltx_eqn_table\"><tbody><tr class=\"ltx_equation ltx_eqn_row\"><td></td><td>{math}</td><td><span class=\"ltx_tag ltx_tag_equation\">(3)</span></td></tr></tbody></table><p class=\"ltx_p\">holds.</p>"
+        );
+        assert_eq!(read(&body).markdown, "Let *x*<sup>2</sup>, so\n\n> *x*<sup>2</sup> (3)\n\nholds.\n");
+    }
+
+    #[test]
+    fn notes_stand_after_their_paragraph() {
+        let body = "<p class=\"ltx_p\">Said<span class=\"ltx_note ltx_role_footnote\"><sup class=\"ltx_note_mark\">1</sup><span class=\"ltx_note_outer\"><span class=\"ltx_note_content\"><sup class=\"ltx_note_mark\">1</sup><span class=\"ltx_tag ltx_tag_note\">1</span>Not quite.</span></span></span> so.</p><p class=\"ltx_p\">Next.</p>";
+        assert_eq!(read(body).markdown, "Said<sup>1</sup> so.\n\n> <sup>1</sup> Not quite.\n\nNext.\n");
+    }
+
+    #[test]
+    fn figures_and_tables_keep_their_places() {
+        let body = "<p class=\"ltx_p\">One.</p><figure class=\"ltx_figure\"><img src=\"1v1/a.png\" class=\"ltx_graphics\"><figcaption><span>Figure 1: </span>A clock.</figcaption></figure><figure class=\"ltx_table\"><table class=\"ltx_tabular\"><tr class=\"ltx_tr\"><th class=\"ltx_td\" colspan=\"2\">Both</th><th class=\"ltx_td\">C</th></tr><tr class=\"ltx_tr\"><td class=\"ltx_td\">1</td><td class=\"ltx_td\">22</td><td class=\"ltx_td\">3</td></tr></table></figure><p class=\"ltx_p\">With <img src=\"icon.png\"> an icon.</p>";
+        let paper = read(body);
+        assert_eq!(
+            paper.markdown,
+            "One.\n\n![](1)\n\n> Figure 1: A clock.\n\n```\nBoth      C\n1     22  3\n```\n\nWith an icon.\n"
+        );
+        assert_eq!(paper.pictures, [Figure::At("1v1/a.png".into())], "what stands within a line is no figure");
+        let half = "<figure><img src=\"a.png\" width=\"69\"></figure>";
+        assert_eq!(read(half).markdown, "![49](1)\n", "a width is told in the paper's own ems");
+    }
+
+    #[test]
+    fn drawings_are_marks_frames_or_figures() {
+        let dot = |style: &str| {
+            format!("<svg width=\"5\" height=\"5\"><g><path style=\"{style}\" d=\"M 0 0\"></path></g></svg>")
+        };
+        let (full, none) = (dot("stroke:none"), dot("fill:none"));
+        let cell = |content: &str| format!("<td class=\"ltx_td\">{content}</td>");
+        let half = full.replace("</g>", "<path style=\"fill:none\" d=\"M 0 0\"></path></g>");
+        let body = format!(
+            "<p class=\"ltx_p\">Here {full} is yes.</p><table class=\"ltx_tabular\"><tr class=\"ltx_tr\">{}{}</tr></table>",
+            cell(&none),
+            cell(&half)
+        );
+        assert_eq!(read(&body).markdown, "Here \u{25CF} is yes.\n\n```\n\u{25CB}  \u{25D0}\n```\n");
+
+        let text = |style: &str, content: &str| {
+            format!(
+                "<g><foreignObject style=\"{style}\" width=\"27.68\" height=\"9\"><span>{content}</span></foreignObject></g>"
+            )
+        };
+        let framed = text("", "<span class=\"ltx_minipage\"><span class=\"ltx_p\">Framed.</span></span>");
+        let framed = read(&format!("<svg width=\"400\" height=\"99\"><path d=\"M 0 0\"></path>{framed}</svg>"));
+        assert_eq!((framed.markdown.as_str(), framed.pictures.len()), ("Framed.\n", 0), "a frame leaves its text");
+
+        let label = "<math><mi>a</mi><mo>&lt;</mo><mi>b</mi></math><br><span style=\"font-size:50%;\">c</span>";
+        let label = text("--ltx-fo-width:2em;font-size:7.227pt", label).replace("\"9\"", "\"2em\"");
+        let paper =
+            read(&format!("<figure><svg width=\"138.4\" height=\"9\"><path d=\"M 0 0\"></path>{label}</svg></figure>"));
+        assert_eq!(paper.markdown, "![100](1)\n");
+        let [Figure::Drawn(file)] = paper.pictures.as_slice() else { panic!("a drawing: {:?}", paper.pictures) };
+        assert!(file.starts_with("<svg width=\"138.4\" height=\"9\"><path d=\"M 0 0\"></path>"), "{file}");
+        let told = |name: &str| file.split(&format!(" {name}=\"")).nth(2).and_then(|rest| rest.split('"').next());
+        assert_eq!(told("width"), Some("27.68"));
+        assert!(told("height").is_some_and(|height| height.starts_with("20.0")), "two of its own ems: {file}");
+        assert!(file.contains(" font-size=\"5.0"), "{file}");
+        assert!(file.ends_with(">*a* &lt; *b*\nc</foreignObject></g></svg>"), "{file}");
+    }
+
+    #[test]
+    fn wide_tables_are_broken_into_the_panels_columns() {
+        let long = "word ".repeat(30);
+        let table = columns(&[vec!["Name".into(), long.clone(), "End".into()]]);
+        assert!(table.lines().count() > 1 && table.lines().all(|line| line.chars().count() <= COLUMNS), "{table}");
+        assert!(table.starts_with("Name  word") && table.lines().next().is_some_and(|line| line.ends_with("End")));
+        assert_eq!(broken("abcdef gh", 4), ["abcd", "ef", "gh"], "a word wider than its column is cut");
+    }
+
+    #[test]
+    fn programs_keep_their_lines() {
+        let body = "<div class=\"ltx_listing\"><div class=\"ltx_listing_data\"><a>Save</a></div><div class=\"ltx_listingline\"><span class=\"ltx_tag ltx_tag_listingline\">1</span><span>if a:</span></div>\n<div class=\"ltx_listingline\"><span>    b()</span></div></div>";
+        assert_eq!(read(body).markdown, "```\nif a:\n    b()\n```\n");
+    }
+}

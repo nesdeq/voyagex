@@ -3,12 +3,13 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::domain::job::Job;
 use crate::domain::library;
 use crate::domain::settings::{Language, Settings};
 use crate::domain::work::{NO_NETWORK, Outcome, Step, Work};
 use crate::format::json::{self, Value};
 use crate::format::markdown;
-use crate::net::http::{Response, Url};
+use crate::net::http::Url;
 
 /// The path in the home of the OpenAI API key.
 pub const KEY: &str = "secrets/openai";
@@ -202,112 +203,85 @@ pub fn brief(status: u16, answer: &str, settings: &Settings, article: &str) -> R
 pub struct Request {
     key: String,
     settings: Settings,
-    /// The article's file, and the path its brief is kept at.
+    /// The article's file, and its path.
     article: String,
     path: String,
-    /// Why there is no brief, once that is so.
-    cause: Option<String>,
 }
 
 impl Request {
     /// The request for a brief of the article at a path, from the key's file, the settings' file and the article's.
     pub fn new(key: &str, settings: &str, article: &str, path: &str) -> Self {
-        Self {
-            key: key.trim().into(),
-            settings: Settings::parse(settings),
-            article: article.into(),
-            path: library::brief_path(path).unwrap_or_default(),
-            cause: None,
-        }
+        Self { key: key.trim().into(), settings: Settings::parse(settings), article: article.into(), path: path.into() }
     }
 }
 
 impl Work for Request {
     fn step(&mut self, outcome: Outcome) -> Vec<Step> {
-        match (outcome, Url::parse(ENDPOINT)) {
-            (Outcome::Begun, _) if self.key.is_empty() => vec![Step::Done(Err(NO_KEY.into()))],
-            (Outcome::Begun, _) => vec![Step::Log("brief begins".into()), Step::Join],
+        let made = match (outcome, Url::parse(ENDPOINT)) {
+            (Outcome::Begun, _) if self.key.is_empty() => Err(NO_KEY.into()),
+            (Outcome::Begun, _) => return vec![Step::Log("brief begins".into()), Step::Join],
             (Outcome::Joined(true), Some(url)) => {
                 let (headers, body) = request(&self.key, &self.settings, &self.article);
-                vec![Step::Post { url, headers, kind: JSON, body, patience: PATIENCE }]
+                return vec![Step::Post { url, headers, kind: JSON, body, patience: PATIENCE }];
             }
-            (Outcome::Joined(_), _) => {
-                self.cause = Some(NO_NETWORK.into());
-                vec![Step::Leave]
+            (Outcome::Joined(_), _) => Err(NO_NETWORK.into()),
+            (Outcome::Got(Some(response)), _) => {
+                let text = String::from_utf8_lossy(&response.body);
+                brief(response.status, &text, &self.settings, &self.article)
             }
-            (Outcome::Got(response), _) => {
-                let text = |response: &Response| String::from_utf8_lossy(&response.body).into_owned();
-                let made = match response {
-                    Some(response) => brief(response.status, &text(response), &self.settings, &self.article),
-                    None => Err(NO_ANSWER.into()),
-                };
-                match made {
-                    Ok(markdown) => {
-                        vec![Step::Write { path: self.path.clone(), bytes: markdown.into_bytes() }, Step::Leave]
-                    }
-                    Err(cause) => {
-                        self.cause = Some(cause);
-                        vec![Step::Leave]
-                    }
-                }
-            }
-            (Outcome::Unsent, _) => self.step(Outcome::Got(None)),
-            (Outcome::ClockSet { .. } | Outcome::Scanned(_), _) => vec![Step::Leave],
-            (Outcome::Left { .. }, _) => {
-                let made = self.cause.take().map_or(Ok(String::new()), Err);
-                let told = made.as_ref().map_or_else(String::as_str, |_| "written");
-                vec![Step::Log(format!("brief ends: {told}")), Step::Done(made)]
-            }
-        }
+            _ => Err(NO_ANSWER.into()),
+        };
+        let told = made.as_ref().map_or_else(String::as_str, |_| "written");
+        let mut steps = vec![Step::Log(format!("brief ends: {told}"))];
+        let made = made.map(|markdown| {
+            let path = library::brief_path(&self.path).unwrap_or_default();
+            steps.push(Step::Write { path, bytes: markdown.into_bytes() });
+            String::new()
+        });
+        steps.push(Step::Over(Job::Brief(self.path.clone()), made));
+        steps
     }
 }
 
 /// The models being asked for: a state machine that asks for one effect at a time.
 pub struct Models {
     key: String,
-    /// The ids that write briefs, a line each, or why there are none.
-    found: Result<String, String>,
 }
 
 impl Models {
     /// The request for the models, from the key's file.
     pub fn new(key: &str) -> Self {
-        Self { key: key.trim().into(), found: Err(NO_ANSWER.into()) }
+        Self { key: key.trim().into() }
     }
 }
 
 impl Work for Models {
     fn step(&mut self, outcome: Outcome) -> Vec<Step> {
-        match (outcome, Url::parse(MODELS)) {
-            (Outcome::Begun, _) if self.key.is_empty() => vec![Step::Done(Err(NO_KEY.into()))],
-            (Outcome::Begun, _) => vec![Step::Log("models asked for".into()), Step::Join],
-            (Outcome::Joined(true), Some(url)) => vec![Step::Get { url, headers: authorization(&self.key) }],
-            (Outcome::Joined(false), _) => {
-                self.found = Err(NO_NETWORK.into());
-                vec![Step::Leave]
+        let found: Result<String, String> = match (outcome, Url::parse(MODELS)) {
+            (Outcome::Begun, _) if self.key.is_empty() => Err(NO_KEY.into()),
+            (Outcome::Begun, _) => return vec![Step::Log("models asked for".into()), Step::Join],
+            (Outcome::Joined(true), Some(url)) => {
+                return vec![Step::Get { url, headers: authorization(&self.key) }];
             }
+            (Outcome::Joined(_), _) => Err(NO_NETWORK.into()),
             (Outcome::Got(Some(response)), _) => {
                 let answer = String::from_utf8_lossy(&response.body);
-                self.found = match response.status {
+                match response.status {
                     OK => Ok(models(&answer).join("\n")),
                     status => Err(refusal(status, &answer)),
-                };
-                vec![Step::Leave]
+                }
             }
-            (Outcome::Left { .. }, _) => {
-                let found = core::mem::replace(&mut self.found, Err(NO_ANSWER.into()));
-                let told =
-                    found.as_ref().map_or_else(|cause| cause.clone(), |ids| format!("{} models", ids.lines().count()));
-                vec![Step::Log(format!("models: {told}")), Step::Done(found)]
-            }
-            _ => vec![Step::Leave],
-        }
+            _ => Err(NO_ANSWER.into()),
+        };
+        let told = found.as_ref().map_or_else(Clone::clone, |ids| format!("{} models", ids.lines().count()));
+        vec![Step::Log(format!("models: {told}")), Step::Over(Job::Models, found)]
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::http::Response;
 
     const ARTICLE: &str = "---\ntitle: The Long Way Round\nsource: aeon\nauthor: A. Writer\npublished: 2026-12-14\n---\n\nRivers are *slow* arguments.\n\nThey win by patience, one grain at a time.\n";
 
@@ -435,26 +409,24 @@ mod tests {
         let parts = Value::object([("thesis", Value::text("Rivers win slowly."))]);
         let answered = Response { status: 200, headers: Vec::new(), body: answer(&parts).into_bytes() };
         let steps = request.step(Outcome::Got(Some(&answered)));
-        let [Step::Write { path, bytes }, Step::Leave] = steps.as_slice() else { panic!("a brief's file: {steps:?}") };
+        let [Step::Log(told), Step::Write { path, bytes }, over] = steps.as_slice() else {
+            panic!("a brief's file: {steps:?}")
+        };
+        assert_eq!(told, "brief ends: written");
         assert_eq!(path, "library/aeon/2026-12-14-the-long-way-round.brief.md", "the brief goes beside its article");
         assert!(String::from_utf8_lossy(bytes).starts_with("## Thesis\n\nRivers win slowly.\n\n"));
-        let ended = [Step::Log("brief ends: written".into()), Step::Done(Ok(String::new()))];
-        assert_eq!(request.step(Outcome::Left { now: 0 }), ended, "a brief that is written ends without a word");
+        assert_eq!(*over, Step::Over(Job::Brief(PATH.into()), Ok(String::new())), "and is told by its article");
     }
 
     #[test]
     fn request_ends_with_why_it_failed() {
-        let mut request = Request::new("", "", ARTICLE, PATH);
-        assert_eq!(request.step(Outcome::Begun), [Step::Done(Err(NO_KEY.into()))], "without a key nothing is asked");
-        let mut request = Request::new("sk-test", "", ARTICLE, PATH);
-        request.step(Outcome::Begun);
-        assert_eq!(request.step(Outcome::Joined(false)), [Step::Leave], "without a network nothing is sent");
-        let ended = [Step::Log(format!("brief ends: {NO_NETWORK}")), Step::Done(Err(NO_NETWORK.into()))];
-        assert_eq!(request.step(Outcome::Left { now: 0 }), ended);
-        let mut request = Request::new("sk-test", "", ARTICLE, PATH);
-        request.step(Outcome::Joined(true));
-        assert_eq!(request.step(Outcome::Got(None)), [Step::Leave], "an answer that never came");
-        assert_eq!(request.step(Outcome::Left { now: 0 }).last(), Some(&Step::Done(Err(NO_ANSWER.into()))));
+        let ended = |key: &str, outcome: Outcome| Request::new(key, "", ARTICLE, PATH).step(outcome);
+        let why = |cause: &str| {
+            [Step::Log(format!("brief ends: {cause}")), Step::Over(Job::Brief(PATH.into()), Err(cause.into()))]
+        };
+        assert_eq!(ended("", Outcome::Begun), why(NO_KEY), "without a key nothing is asked");
+        assert_eq!(ended("sk-test", Outcome::Joined(false)), why(NO_NETWORK), "without a network nothing is sent");
+        assert_eq!(ended("sk-test", Outcome::Got(None)), why(NO_ANSWER), "an answer that never came");
     }
 
     #[test]
@@ -472,25 +444,16 @@ mod tests {
         let steps = asked.step(Outcome::Joined(true));
         let [Step::Get { url, headers }] = steps.as_slice() else { panic!("a request: {steps:?}") };
         assert_eq!((url.to_string().as_str(), headers[0].1.as_str()), (MODELS, "Bearer sk-test"));
+        let ended = |key: &str, outcome: Outcome| Models::new(key).step(outcome).pop();
+        let over =
+            |found: Result<&str, &str>| Some(Step::Over(Job::Models, found.map(String::from).map_err(String::from)));
         let answered = Response { status: 200, headers: Vec::new(), body: listed.as_bytes().to_vec() };
-        assert_eq!(asked.step(Outcome::Got(Some(&answered))), [Step::Leave]);
-        let found = Ok("gpt-7-luna\ngpt-6.3-astra\ngpt-6.1-sol\ngpt-6.1-terra".into());
-        assert_eq!(asked.step(Outcome::Left { now: 0 }).last(), Some(&Step::Done(found)), "a line an id");
-
-        assert_eq!(
-            Models::new("").step(Outcome::Begun),
-            [Step::Done(Err(NO_KEY.into()))],
-            "without a key nothing is asked"
-        );
-        let mut refused = Models::new("sk-test");
-        refused.step(Outcome::Joined(true));
+        let found = over(Ok("gpt-7-luna\ngpt-6.3-astra\ngpt-6.1-sol\ngpt-6.1-terra"));
+        assert_eq!(ended("sk-test", Outcome::Got(Some(&answered))), found, "a line an id");
+        assert_eq!(ended("", Outcome::Begun), over(Err(NO_KEY)), "without a key nothing is asked");
         let no = Response { status: 401, headers: Vec::new(), body: b"{\"error\": {\"message\": \"No.\"}}".to_vec() };
-        refused.step(Outcome::Got(Some(&no)));
-        let ended = Step::Done(Err("OpenAI answered 401: No.".into()));
-        assert_eq!(refused.step(Outcome::Left { now: 0 }).last(), Some(&ended), "the API's refusal is told");
-        let mut lost = Models::new("sk-test");
-        lost.step(Outcome::Joined(true));
-        assert_eq!(lost.step(Outcome::Got(None)), [Step::Leave]);
-        assert_eq!(lost.step(Outcome::Left { now: 0 }).last(), Some(&Step::Done(Err(NO_ANSWER.into()))));
+        let refused = ended("sk-test", Outcome::Got(Some(&no)));
+        assert_eq!(refused, over(Err("OpenAI answered 401: No.")), "the API's refusal is told");
+        assert_eq!(ended("sk-test", Outcome::Got(None)), over(Err(NO_ANSWER)));
     }
 }

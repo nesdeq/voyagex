@@ -17,10 +17,11 @@ use voyagex_funcore::ui::view::{Happening, Now, Setup, Stamp, Step, View};
 
 use crate::display::Display;
 use crate::sys::report;
+use crate::worker::Ask;
 use crate::{Message, console, input, power, storage, sys, worker};
 
 const KERNEL_RELEASE: &str = "/proc/sys/kernel/osrelease";
-const NO_THREAD: &str = "The Kindle could not start the request.";
+const NO_WORKER: &str = "The Kindle\u{2019}s work on the network has ended. Restart it.";
 
 /// The text of a file in the home, empty where it is not read.
 fn text(path: &str) -> String {
@@ -34,8 +35,8 @@ struct App {
     fonts: Fonts,
     display: Display,
     started: Instant,
-    /// The way a worker tells the main loop of its end.
-    messages: Sender<Message>,
+    /// What the worker is asked for goes here.
+    worker: Sender<Ask>,
     /// The console's wait for the input that is being taken; letting go of it ends the wait.
     taken: Option<Sender<()>>,
 }
@@ -98,13 +99,13 @@ impl App {
                     report(storage::write(&path, text.as_bytes()));
                     Vec::new()
                 }
-                Step::Work(job) => {
-                    let texts: Vec<String> = job.files().into_iter().map(text).collect();
-                    let work = job.work(&texts, self.picture.width());
-                    match report(worker::start(self.messages.clone(), job.clone(), work)) {
-                        Some(()) => Vec::new(),
-                        None => self.tell(Happening::Worked { job: &job, outcome: Err(NO_THREAD) }),
-                    }
+                Step::Work(job) => match self.worker.send(Ask::Do(job.clone())) {
+                    Ok(()) => Vec::new(),
+                    Err(_) => self.tell(Happening::Worked { job: &job, outcome: Err(NO_WORKER) }),
+                },
+                Step::Stop(order) => {
+                    let _ = self.worker.send(Ask::Stop(order));
+                    Vec::new()
                 }
                 Step::ReadStorage => {
                     let (free, total) = report(storage::space()).unwrap_or_default();
@@ -172,7 +173,7 @@ pub fn run() -> io::Result<Ending> {
         picture: Picture::new(geometry.width as usize, geometry.height as usize, WHITE),
         display,
         started: Instant::now(),
-        messages: sender,
+        worker: worker::start(sender, geometry.width as usize)?,
         taken: None,
     };
     if let Some(ending) = app.feed(Happening::Started)? {
@@ -188,7 +189,7 @@ pub fn run() -> io::Result<Ending> {
                 return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "every sender ended"));
             }
         };
-        let is_from_outside = !matches!(message, None | Some(Message::Worked(..)));
+        let is_from_outside = !matches!(message, None | Some(Message::Told | Message::Worked(..) | Message::Quiet));
         if is_from_outside && proof.give() {
             match fs::remove_file(&tries) {
                 Ok(()) => println!("session reached"),
@@ -210,6 +211,8 @@ pub fn run() -> io::Result<Ending> {
             }
             Some(Message::Request) => continue,
             Some(Message::Fetch) => Happening::FetchAsked,
+            Some(Message::Told) => Happening::Told,
+            Some(Message::Quiet) => Happening::Quiet,
             Some(Message::Worked(done, how)) => {
                 (job, outcome) = (done, how);
                 Happening::Worked { job: &job, outcome: outcome.as_deref().map_err(String::as_str) }

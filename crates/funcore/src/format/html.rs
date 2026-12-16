@@ -133,8 +133,13 @@ fn tag_end(text: &str) -> usize {
 
 /// The value of an attribute among a tag's attributes, its character references resolved.
 pub fn attribute(attributes: &str, name: &str) -> Option<String> {
+    pairs(attributes).find(|(found, _)| found.eq_ignore_ascii_case(name)).map(|(_, value)| decode(value))
+}
+
+/// The names of a tag's attributes with their values as written.
+pub fn pairs(attributes: &str) -> impl Iterator<Item = (&str, &str)> {
     let mut rest = attributes;
-    loop {
+    core::iter::from_fn(move || {
         rest = rest.trim_start();
         let end = rest.find(|character: char| character == '=' || character.is_whitespace()).unwrap_or(rest.len());
         let (found, after) = rest.split_at(end);
@@ -152,11 +157,9 @@ pub fn attribute(attributes: &str, name: &str) -> Option<String> {
             },
             None => ("", after),
         };
-        if found.eq_ignore_ascii_case(name) {
-            return Some(decode(value));
-        }
         rest = next;
-    }
+        Some((found, value))
+    })
 }
 
 /// Text with its character references resolved; one that is not known stays as written.

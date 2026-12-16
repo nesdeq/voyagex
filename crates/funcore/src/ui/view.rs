@@ -3,31 +3,34 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::mem;
 
 use crate::codec::png;
 use crate::domain::archive::{self, Line, Shelf};
-use crate::domain::edition::{self, Edition, Feeds};
+use crate::domain::edition::{self, Edition, Feeds, Order};
+use crate::domain::job::Job;
 use crate::domain::library::{self, Entry, Index, Position, Progress, Section};
 use crate::domain::power::{self, Supply};
 use crate::domain::settings::{Settings, Theme};
 use crate::domain::sources::Source;
+use crate::format::markdown;
 use crate::gfx::face::Fonts;
 use crate::gfx::picture::Picture;
 use crate::gfx::{Rect, Refresh, Waveform};
 use crate::input::evdev::Event;
 use crate::input::keys::{Key, Stroke};
-use crate::input::touch::{Gesture, Point, Tracker, Way};
+use crate::input::touch::{Gesture, Tracker, Way};
 use crate::input::{Device, Input};
+use crate::net::http::Url;
 use crate::net::wpa::{self, Network, Seen};
 use crate::session::{self, Ending};
 use crate::text::hyphen::Patterns;
-use crate::ui::elements::{Canvas, Foot, Frame, TARGET};
-use crate::ui::job::Job;
+use crate::ui::elements::{Canvas, Foot, Frame, TARGET, Taps, Touch};
 use crate::ui::keyboard::{self, Keyboard};
 use crate::ui::look::{Chrome, Look};
-use crate::ui::pages::{Act, Facts, Page, battery};
+use crate::ui::pages::{Act, Facts, Page, Status, battery};
+use crate::ui::screens::absent::{self, Absent};
 use crate::ui::screens::article::{Head, Layout, Painted};
-use crate::ui::screens::brief::{self, Offer};
 use crate::ui::screens::listing;
 use crate::ui::screens::menu::{self, Row};
 use crate::ui::screens::panel::{self, Panel};
@@ -43,9 +46,7 @@ const IMAGE: &str = "image";
 /// A wake this many seconds before the alarm's time is the alarm's: the clock that wakes the Kindle and the system's count whole seconds and stand up to one apart (measured: a wake in the second before).
 const ALARM_SLACK: i64 = 1;
 const BRIEF: &str = "Brief";
-const NO_BRIEF: &str = "There is no brief of this article yet.";
-const WRITING: &str = "The brief is being written.";
-const BUSY: &str = "The network is in use. Try again in a while.";
+const EDITION: Job = Job::Fetch(Order::Edition);
 
 /// A moment on the wall clock, as an input record carries it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -90,8 +91,12 @@ pub enum Happening<'a> {
     Leaving,
     /// A fetch was asked for.
     FetchAsked,
-    /// The work the interface started is over, with what it brought or why it failed.
+    /// Something came into the library.
+    Told,
+    /// Work the interface started is over, with what it brought or why it failed.
     Worked { job: &'a Job, outcome: Result<&'a str, &'a str> },
+    /// Nothing is left to do on the network, and Wi-Fi is down.
+    Quiet,
     /// The strikes of the look that was asked for are there.
     FontsLoaded,
     /// The battery's and the charger's files, as asked for.
@@ -125,8 +130,10 @@ pub enum Step {
     Read(String),
     /// Write the text to the file at this path from the home.
     Write(String, String),
-    /// Do work on the network beside the interface; `Worked` tells its end.
+    /// Do work on the network beside the interface; `Worked` tells its end, and `Quiet` that of all work.
     Work(Job),
+    /// Give up what is still to come of an order.
+    Stop(Order),
     /// Read how much room the userstore has; the next happening is `Storage`.
     ReadStorage,
     /// Read the strikes of this theme at this text size in place of those that are loaded; the next happening is `FontsLoaded`.
@@ -158,8 +165,7 @@ enum Move {
     Nothing,
     /// Another page is to be shown.
     Shown,
-    /// The word at the right of the foot was tapped.
-    Pressed,
+    /// The text was turned past its last page.
     Left,
 }
 
@@ -170,42 +176,44 @@ struct Pages {
     /// Where the page the reader last turned to began, which a change of the text size keeps.
     place: Position,
     painted: Painted,
-    /// What is laid out: the text, and the lead picture as it is kept.
+    text: Text,
+}
+
+/// What is laid out in pages: the text, the lead picture as it is kept, and the files of the pictures the text names.
+#[derive(Default)]
+struct Text {
     body: String,
     lead: Option<Picture>,
+    pictures: Vec<(String, Vec<u8>)>,
+}
+
+impl Text {
+    fn set(&self, canvas: &mut Canvas, head: &Head, patterns: &Patterns) -> Layout {
+        Layout::new(canvas, head, &self.body, Some(patterns), self.lead.as_ref(), &self.pictures)
+    }
 }
 
 impl Pages {
-    /// Lays a text out under its head and its lead picture, open at the page that holds a position.
-    fn new(
-        canvas: &mut Canvas,
-        head: &Head,
-        body: String,
-        patterns: &Patterns,
-        lead: Option<Picture>,
-        place: Position,
-    ) -> Self {
-        let layout = Layout::new(canvas, head, &body, Some(patterns), lead.as_ref());
+    /// Lays a text out under its head, open at the page that holds a position.
+    fn new(canvas: &mut Canvas, head: &Head, text: Text, patterns: &Patterns, place: Position) -> Self {
+        let layout = text.set(canvas, head, patterns);
         let page = layout.page_of(place);
-        Self { place: layout.position_of(page), layout, page, painted: Painted::default(), body, lead }
+        Self { place: layout.position_of(page), layout, page, painted: Painted::default(), text }
     }
 
     /// Lays the text out anew in the canvas's look, at the place it is read at.
     fn relay(&mut self, canvas: &mut Canvas, head: &Head, patterns: &Patterns) {
-        self.layout = Layout::new(canvas, head, &self.body, Some(patterns), self.lead.as_ref());
+        self.layout = self.text.set(canvas, head, patterns);
         self.page = self.layout.page_of(self.place);
     }
 
     fn paint(&mut self, canvas: &mut Canvas, action: &str) {
-        self.painted = self.layout.paint(canvas, self.page, action);
+        self.painted = self.layout.paint(canvas, self.page, action, &self.text.pictures);
     }
 
-    /// Takes an input: turns the page, or tells that it pressed the foot's word or that it leaves the text, as a turn past the last page does.
+    /// Takes an input that met nothing of the frame: turns the page, or tells that it leaves the text, as a turn past the last page does.
     fn take(&mut self, input: Input, width: i32) -> Move {
-        let [back, action] = self.painted.foot;
         let page = match input {
-            Input::Gesture(Gesture::Tap(at)) if contains(&back, at) => return Move::Left,
-            Input::Gesture(Gesture::Tap(at)) if contains(&action, at) => return Move::Pressed,
             Input::Gesture(Gesture::Tap(at)) if at.x < width / 3 => self.page.saturating_sub(1),
             Input::Gesture(Gesture::Tap(_)) => self.page + 1,
             _ => match turned(input, self.page) {
@@ -227,12 +235,8 @@ impl Pages {
 
 /// The page of an article's brief.
 enum Brief {
-    /// None is shown: one is offered, with why the last try gave none, or one is being written.
-    Missing {
-        cause: Option<String>,
-        is_writing: bool,
-        painted: Offer,
-    },
+    /// There is none yet: the page tells how it stands.
+    Missing(Taps),
     Shown(Box<Pages>),
 }
 
@@ -243,6 +247,19 @@ struct Reading {
     pages: Pages,
     /// The brief's page, where that lies over the article.
     brief: Option<Brief>,
+}
+
+/// A piece of an archive that was tapped and is not here yet.
+struct Awaited {
+    source: Source,
+    line: Line,
+    taps: Taps,
+}
+
+impl Awaited {
+    fn job(&self) -> Job {
+        Job::Fetch(Order::Piece(self.source, self.line.clone()))
+    }
 }
 
 /// A passphrase being typed.
@@ -258,61 +275,52 @@ struct Menu {
     /// The page of its rows, where they are more than the screen takes, and those of the pages it was opened through.
     turn: usize,
     turns: Vec<usize>,
-    /// Why what was last asked for failed, which the page says in place of its own note.
-    cause: Option<String>,
     painted: menu::Menu,
-    /// What a tap on each of its rows asks for, and what one on the word at its foot does.
+    /// What a tap on each of its rows asks for.
     acts: Vec<Act>,
-    action: Option<Act>,
     typing: Option<Typing>,
 }
 
 impl Menu {
     fn at(page: Page) -> Self {
-        Self {
-            page,
-            turn: 0,
-            turns: Vec::new(),
-            cause: None,
-            painted: menu::Menu::default(),
-            acts: Vec::new(),
-            action: None,
-            typing: None,
-        }
+        let (painted, acts) = (menu::Menu::default(), Vec::new());
+        Self { page, turn: 0, turns: Vec::new(), painted, acts, typing: None }
     }
 
     /// Goes on to a page that one of the rows opens.
     fn descend(&mut self, page: Page) {
-        let mut turns = core::mem::take(&mut self.turns);
+        let mut turns = mem::take(&mut self.turns);
         turns.push(self.turn);
         *self = Self { turns, ..Self::at(page) };
     }
 
     /// Goes back to the page this one was opened from, at the rows that were shown there.
     fn ascend(&mut self, page: Page) {
-        let mut turns = core::mem::take(&mut self.turns);
+        let mut turns = mem::take(&mut self.turns);
         let turn = turns.pop().unwrap_or(0);
         *self = Self { turn, turns, ..Self::at(page) };
-    }
-
-    /// Whether it is the page that tells how a piece of work goes.
-    fn tells_of(&self, job: &Job) -> bool {
-        match job {
-            Job::Shelf(url) => self.page.shelf() == Some(url),
-            Job::Piece(..) => self.page.shelf().is_some(),
-            _ => Page::of(job).as_ref() == Some(&self.page),
-        }
     }
 }
 
 enum Screen {
     Article(Box<Reading>),
+    Awaited(Box<Awaited>),
     Menu(Box<Menu>),
 }
 
 impl Screen {
     fn front() -> Self {
         Self::Menu(Box::new(Menu::at(Page::Front)))
+    }
+
+    /// The page of rows it is, where that is not one of the settings.
+    fn list(&self) -> Option<&Page> {
+        if let Self::Menu(menu) = self { Some(&menu.page).filter(|page| !page.is_setting()) } else { None }
+    }
+
+    /// The address of the archive's list it shows.
+    fn shelf(&self) -> Option<&str> {
+        self.list().and_then(Page::shelf)
     }
 }
 
@@ -323,8 +331,8 @@ enum Awaiting {
     Entries(usize),
     /// The article at this place in the index, to be opened.
     Article(usize),
-    /// The lead picture of the article at this place in the index, whose file's text this is.
-    Lead(usize, String),
+    /// So many pictures of the article at this place in the index, with what has come of it: its text and the pictures before.
+    Pictures(usize, usize, Text),
     /// The brief of the article that is open.
     Brief,
 }
@@ -348,10 +356,17 @@ pub struct View {
     /// When the next edition's time comes while the Kindle is awake.
     edition_at: Option<i64>,
     awaiting: Awaiting,
-    /// What runs on the network, which takes one piece of work at a time.
-    running: Option<Job>,
+    /// What runs on the network, what was asked for last at the end; and what failed when it last ran, each with why.
+    running: Vec<Job>,
+    failed: Vec<(Job, String)>,
+    /// Whether the network may be in use: from the first piece of work until the shell tells that it is quiet.
+    is_online: bool,
+    /// How many articles of the magazines there were when the edition was asked for.
+    held_before: usize,
     /// The menu, where that lies over the screen.
     panel: Option<Panel>,
+    /// What a tap on the row of state asks for, as it was painted last.
+    offer: Option<Act>,
     /// What the settings' pages tell of: the battery as it was last read, the userstore's room, the feeds, the networks that are known, those a scan saw, and the models.
     supply: Option<Supply>,
     storage: (u64, u64),
@@ -359,11 +374,13 @@ pub struct View {
     networks: Vec<Network>,
     seen: Vec<Seen>,
     models: Vec<String>,
-    /// The archive's shelf that is open, and the addresses of its pieces that did not come, each with why.
+    /// The archive's list that is open with its address, and a newer one that came since.
+    shelf_at: Option<String>,
     shelf: Shelf,
-    lacking: Vec<(String, String)>,
-    /// The key of an article that was asked of the archive, to be opened once the index holds it.
-    coming: Option<String>,
+    newer: Option<Shelf>,
+    /// The keys of what the open list shows, the front page's or an archive's: first as many as it was opened with, then what came since.
+    shown: Vec<String>,
+    opened: usize,
     /// The partial page turns since the last full refresh.
     turns: u32,
     width: i32,
@@ -379,7 +396,7 @@ pub struct View {
     alarm: Option<i64>,
     /// Since when the Kindle keeps its sleep screen awake, a suspend having been refused; on the clock of `Now::up`.
     dozing_from: Option<u64>,
-    /// Whether the Kindle keeps its sleep screen awake until what runs on the network is over.
+    /// Whether the Kindle keeps its sleep screen awake until the network is quiet.
     is_delivering: bool,
 }
 
@@ -399,17 +416,23 @@ impl View {
             is_begun: false,
             edition_at: None,
             awaiting: Awaiting::Nothing,
-            running: None,
+            running: Vec::new(),
+            failed: Vec::new(),
+            is_online: false,
+            held_before: 0,
             panel: None,
+            offer: None,
             supply: None,
             storage: (0, 0),
             feeds: Feeds::default(),
             networks: Vec::new(),
             seen: Vec::new(),
             models: Vec::new(),
+            shelf_at: None,
             shelf: Shelf::default(),
-            lacking: Vec::new(),
-            coming: None,
+            newer: None,
+            shown: Vec::new(),
+            opened: 0,
             turns: 0,
             width,
             tracker: Tracker::new(width),
@@ -442,6 +465,11 @@ impl View {
         self.settings.zone().next(now.wall.seconds, hour, minute)
     }
 
+    /// Whether the sleep screen is shown.
+    fn is_resting(&self) -> bool {
+        self.dozing_from.is_some() || self.is_delivering
+    }
+
     /// Takes what happened, paints what it changes, and returns what the shell is to do.
     pub fn feed(&mut self, happening: Happening, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
         match happening {
@@ -450,23 +478,18 @@ impl View {
                 vec![Step::Light(self.settings.light), Step::Read(edition::FEEDS.into()), Step::List, Step::ReadSupply]
             }
             Happening::Listed(files) => {
-                let known = self.index.entries.len();
                 self.reindex(|index| index.keep(files));
-                let is_changed = self.index.entries.len() != known;
                 self.briefs = files.iter().filter(|file| library::is_brief(file)).cloned().collect();
                 let missing: Vec<String> = self.index.missing(files).into_iter().map(String::from).collect();
                 self.awaiting = Awaiting::Entries(missing.len());
                 match missing.is_empty() {
-                    true => self.indexed(is_changed, now, picture, fonts),
+                    true => self.indexed(now, picture, fonts),
                     false => missing.into_iter().map(Step::Read).collect(),
                 }
             }
             Happening::Loaded { path, bytes } if path == edition::LAST => {
                 self.edition = Edition::parse(core::str::from_utf8(bytes).unwrap_or_default());
-                if self.edition.kept > 0 {
-                    self.front_turns[Section::Magazines as usize] = 0;
-                }
-                Vec::new()
+                self.refresh(now, picture, fonts)
             }
             Happening::Loaded { path, bytes } if path == edition::FEEDS => {
                 self.feeds = Feeds::parse(core::str::from_utf8(bytes).unwrap_or_default());
@@ -479,40 +502,7 @@ impl View {
             Happening::Loaded { path, bytes } if path.starts_with(archive::DIRECTORY) => {
                 self.shelved(path, core::str::from_utf8(bytes).unwrap_or_default(), now, picture, fonts)
             }
-            Happening::Loaded { path, bytes } => {
-                let text = core::str::from_utf8(bytes).unwrap_or_default();
-                match core::mem::replace(&mut self.awaiting, Awaiting::Nothing) {
-                    Awaiting::Entries(left) => {
-                        let entry = Entry::of_file(path, text);
-                        let entry = entry.unwrap_or_else(|| Entry {
-                            path: path.into(),
-                            title: path.into(),
-                            ..Entry::default()
-                        });
-                        self.reindex(|index| index.add(entry));
-                        self.awaiting = Awaiting::Entries(left.saturating_sub(1));
-                        if left > 1 { Vec::new() } else { self.indexed(true, now, picture, fonts) }
-                    }
-                    Awaiting::Article(at) => {
-                        let has_image =
-                            library::split(text).is_some_and(|(fields, _)| fields.iter().any(|(key, _)| *key == IMAGE));
-                        match library::lead_path(path).filter(|_| has_image) {
-                            Some(lead) => {
-                                self.awaiting = Awaiting::Lead(at, text.into());
-                                vec![Step::Read(lead)]
-                            }
-                            None => self.open(at, text, None, now, picture, fonts),
-                        }
-                    }
-                    Awaiting::Lead(at, file) => {
-                        let lead =
-                            png::decode(bytes).ok().map(|(width, height, pixels)| Picture::of(width, height, pixels));
-                        self.open(at, &file, lead, now, picture, fonts)
-                    }
-                    Awaiting::Brief => self.show_brief(text, now, picture, fonts),
-                    Awaiting::Nothing => Vec::new(),
-                }
-            }
+            Happening::Loaded { path, bytes } => self.loaded(path, bytes, now, picture, fonts),
             Happening::Event(Device::Panel, event) => match self.tracker.feed(&event) {
                 Some(gesture) => self.take(Input::Gesture(gesture), now, picture, fonts),
                 None => Vec::new(),
@@ -529,7 +519,7 @@ impl View {
                         Vec::new()
                     }
                     // The power key acts when it is let go, so that its release does not come as an interrupt while the Kindle suspends.
-                    Some(Stroke::Released(Key::Power)) if core::mem::take(&mut self.is_power_down) => {
+                    Some(Stroke::Released(Key::Power)) if mem::take(&mut self.is_power_down) => {
                         self.take(Input::Key(Key::Power), now, picture, fonts)
                     }
                     Some(Stroke::Pressed(key)) => {
@@ -546,16 +536,15 @@ impl View {
             Happening::Request(input) => self.take(input, now, picture, fonts),
             Happening::Tick if self.tick_in(now) > 0 => Vec::new(),
             Happening::Tick if self.edition_at.is_some_and(|at| at <= now.wall.seconds) => {
-                // While other work runs it is tried for again an idle time later.
-                let again = now.wall.seconds + power::IDLE_SECONDS as i64;
-                self.edition_at = Some(if self.running.is_some() { again } else { self.next_edition(now) });
-                self.due(now).into_iter().collect()
+                self.edition_at = Some(self.next_edition(now));
+                let due = self.due(now);
+                self.refresh(now, picture, fonts).into_iter().chain(due).collect()
             }
             Happening::Tick => match (self.dozing_from, self.alarm) {
                 (Some(_), Some(alarm)) if now.wall.seconds >= alarm => self.deliver(),
                 (Some(_), _) => vec![Step::Suspend],
                 // What runs on the network keeps the Kindle awake.
-                (None, _) if self.running.is_some() => {
+                (None, _) if self.is_online => {
                     self.idle_from = now.up;
                     Vec::new()
                 }
@@ -576,25 +565,22 @@ impl View {
                 vec![Step::Log("suspend refused".into())]
             }
             Happening::Leaving => self.kept(),
-            Happening::FetchAsked => {
-                vec![self.run(Job::Fetch).unwrap_or_else(|| Step::Log("the network is in use".into()))]
+            Happening::FetchAsked => match self.run(EDITION) {
+                Some(started) => self.refresh(now, picture, fonts).into_iter().chain([started]).collect(),
+                None => vec![Step::Log("the fetch runs already".into())],
+            },
+            Happening::Told => {
+                let list = self.shelf_at.as_deref().filter(|url| Shelf::known(url).is_none());
+                let list = list.map(|url| Step::Read(archive::path(url)));
+                [Step::Read(edition::FEEDS.into())].into_iter().chain(list).chain([Step::List]).collect()
             }
-            Happening::Worked { job, outcome } => {
-                (self.running, self.idle_from) = (None, now.up);
-                match job {
-                    Job::Fetch => {
-                        if let Screen::Menu(menu) = &mut self.screen
-                            && menu.tells_of(job)
-                        {
-                            menu.cause = outcome.err().map(String::from);
-                        }
-                        vec![Step::Read(edition::LAST.into()), Step::Read(edition::FEEDS.into()), Step::List]
-                    }
-                    Job::Brief(path) => self.briefed(path, outcome, now, picture, fonts),
-                    Job::Piece(_, line) => self.brought(line, outcome, now, picture, fonts),
-                    Job::Scan | Job::Join(_) | Job::Models | Job::Shelf(_) => {
-                        self.settled(job, outcome, now, picture, fonts)
-                    }
+            Happening::Worked { job, outcome } => self.worked(job, outcome, now, picture, fonts),
+            Happening::Quiet => {
+                // Work that was asked for since has not begun yet.
+                self.is_online = !self.running.is_empty();
+                match !self.is_online && mem::take(&mut self.is_delivering) {
+                    true => self.rest(now),
+                    false => self.refresh(now, picture, fonts),
                 }
             }
             Happening::FontsLoaded => {
@@ -608,7 +594,7 @@ impl View {
                 vec![self.full(picture)]
             }
             Happening::Supply { battery, cable } => {
-                let is_sleep_due = core::mem::take(&mut self.is_sleep_due);
+                let is_sleep_due = mem::take(&mut self.is_sleep_due);
                 let supply = Supply::parse(battery, cable);
                 self.supply = supply.or(self.supply);
                 match supply {
@@ -636,13 +622,56 @@ impl View {
         }
     }
 
+    /// Takes a file of the library for what it was asked for.
+    fn loaded(&mut self, path: &str, bytes: &[u8], now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
+        let text = core::str::from_utf8(bytes).unwrap_or_default();
+        match mem::replace(&mut self.awaiting, Awaiting::Nothing) {
+            Awaiting::Entries(left) => {
+                let entry = Entry::of_file(path, text);
+                let entry =
+                    entry.unwrap_or_else(|| Entry { path: path.into(), title: path.into(), ..Entry::default() });
+                self.reindex(|index| index.add(entry));
+                self.awaiting = Awaiting::Entries(left.saturating_sub(1));
+                if left > 1 { Vec::new() } else { self.indexed(now, picture, fonts) }
+            }
+            Awaiting::Article(at) => {
+                let (fields, body) = library::split(text).unwrap_or_default();
+                let lead = library::lead_path(path).filter(|_| fields.iter().any(|(key, _)| *key == IMAGE));
+                let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+                let named = markdown::pictures(body).map(|name| format!("{folder}/{name}"));
+                let files: Vec<String> = lead.into_iter().chain(named).collect();
+                let text = Text { body: body.into(), ..Text::default() };
+                if files.is_empty() {
+                    return self.open(at, text, now, picture, fonts);
+                }
+                self.awaiting = Awaiting::Pictures(files.len(), at, text);
+                files.into_iter().map(Step::Read).collect()
+            }
+            Awaiting::Pictures(left, at, mut text) => {
+                if library::is_lead(path) {
+                    text.lead = png::decode(bytes).ok().map(|(wide, high, pixels)| Picture::of(wide, high, pixels));
+                } else {
+                    let name = path.rsplit('/').next().unwrap_or_default();
+                    text.pictures.push((name.into(), bytes.into()));
+                }
+                if left == 1 {
+                    return self.open(at, text, now, picture, fonts);
+                }
+                self.awaiting = Awaiting::Pictures(left - 1, at, text);
+                Vec::new()
+            }
+            Awaiting::Brief => self.show_brief(text, now, picture, fonts),
+            Awaiting::Nothing => Vec::new(),
+        }
+    }
+
     /// Changes the index and keeps the open articles at their entries; one whose entry is gone is left.
     fn reindex(&mut self, change: impl FnOnce(&mut Index)) {
-        let mut screens = core::mem::take(&mut self.below);
-        screens.push(core::mem::replace(&mut self.screen, Screen::front()));
+        let mut screens = mem::take(&mut self.below);
+        screens.push(mem::replace(&mut self.screen, Screen::front()));
         let path_of = |screen: &Screen| match screen {
             Screen::Article(reading) => Some(self.index.entries.get(reading.at)?.path.clone()),
-            Screen::Menu(_) => None,
+            Screen::Menu(_) | Screen::Awaited(_) => None,
         };
         let paths: Vec<Option<String>> = screens.iter().map(path_of).collect();
         change(&mut self.index);
@@ -657,116 +686,191 @@ impl View {
         self.screen = self.below.pop().unwrap_or_else(Screen::front);
     }
 
-    /// The index is whole: marks the articles that have a brief and those that were picked, keeps it, and opens the article that was waited for, or shows the front page where that is the screen and it has changed, or the page of rows that tells of the library. The first time an edition that is due is fetched.
-    fn indexed(&mut self, is_changed: bool, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
+    /// The index is whole: marks the articles that have a brief and those that were picked, keeps it, and shows what it changed. The first time the front page is shown, and an edition that is due is fetched.
+    fn indexed(&mut self, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
         self.awaiting = Awaiting::Nothing;
-        let is_first = !self.is_begun && !self.is_delivering;
-        self.is_begun |= is_first;
-        let mut is_picked = false;
         for entry in &mut self.index.entries {
             entry.has_brief = library::brief_path(&entry.path).is_some_and(|brief| self.briefs.contains(&brief));
-            let picked = self.feeds.pickers(&entry.key);
-            is_picked |= picked != entry.picked;
-            entry.picked = picked;
+            entry.picked = self.feeds.pickers(&entry.key);
         }
         let mut steps = vec![Step::Write(library::INDEX.into(), self.index.write())];
-        let is_stale = match &mut self.screen {
-            Screen::Article(_) => false,
-            Screen::Menu(menu) => match menu.page {
-                Page::Front => is_changed || is_picked || is_first,
-                Page::Shelf(_) => {
-                    menu.cause = None;
-                    true
-                }
-                Page::Root | Page::Sources | Page::Source(_) => true,
-                _ => false,
-            },
-        };
-        let coming = self.coming.take().filter(|_| !self.is_delivering && self.dozing_from.is_none());
-        let coming = coming.and_then(|key| self.index.entries.iter().position(|entry| entry.key == key));
-        if core::mem::take(&mut self.is_delivering) {
-            steps.extend(self.rest(now));
-        } else if let Some(at) = coming {
-            steps.extend(self.ask_article(at));
-        } else if is_stale && self.dozing_from.is_none() {
-            self.paint(now, picture, fonts);
-            steps.push(self.full(picture));
+        if self.is_begun {
+            steps.extend(self.refresh(now, picture, fonts));
+            return steps;
         }
-        if is_first {
-            steps.extend(self.due(now));
-        }
+        self.is_begun = true;
+        let due = self.due(now);
+        self.settle();
+        self.paint(now, picture, fonts);
+        steps.push(self.full(picture));
+        steps.extend(due);
         steps
     }
 
     /// Asks for the file of the article at a place in the index, to be opened.
-    fn ask_article(&mut self, at: usize) -> Option<Step> {
-        let path = self.index.entries.get(at)?.path.clone();
+    fn ask_article(&mut self, at: usize) -> Vec<Step> {
+        let Some(path) = self.index.entries.get(at).map(|entry| entry.path.clone()) else { return Vec::new() };
         self.awaiting = Awaiting::Article(at);
-        Some(Step::Read(path))
+        vec![Step::Read(path)]
     }
 
-    /// The step that starts work on the network; none while other work runs.
+    /// The step that starts work on the network, of which nothing is told any more from before; none while it runs.
     fn run(&mut self, job: Job) -> Option<Step> {
-        if self.running.is_some() {
+        if self.running.iter().any(|running| running.replaces(&job)) {
             return None;
         }
-        self.running = Some(job.clone());
+        if job == EDITION {
+            self.held_before = self.delivered();
+        }
+        self.failed.retain(|(failed, _)| !failed.replaces(&job));
+        self.running.push(job.clone());
+        self.is_online = true;
         Some(Step::Work(job))
     }
 
-    /// The step that starts a fetch where the edition's time has come since the last one and the network is free.
+    /// The step that gives up what is still to come of an order.
+    fn stop(&mut self, order: Order) -> Step {
+        self.running.retain(|job| !matches!(job, Job::Fetch(running) if *running == order));
+        Step::Stop(order)
+    }
+
+    /// The steps that give up the lists that are open no more.
+    fn leave_lists(&mut self) -> Vec<Step> {
+        let is_open = |url: &str| self.below.iter().chain([&self.screen]).any(|screen| screen.shelf() == Some(url));
+        let orders = self.running.iter().filter_map(|job| if let Job::Fetch(order) = job { Some(order) } else { None });
+        let left = orders.filter(|order| order.list().is_some_and(|url| !is_open(url)));
+        let left: Vec<Order> = left.cloned().collect();
+        left.into_iter().map(|order| self.stop(order)).collect()
+    }
+
+    /// The step that starts a fetch where the edition's time has come since the last one.
     fn due(&mut self, now: &Now) -> Option<Step> {
         let is_due = self.edition.is_due(&self.settings.zone(), now.wall.seconds, power::EDITION);
-        if is_due { self.run(Job::Fetch) } else { None }
+        if is_due { self.run(EDITION) } else { None }
+    }
+
+    /// How many articles the magazines and digests brought.
+    fn delivered(&self) -> usize {
+        self.index.entries.iter().filter(|entry| entry.section() == Section::Magazines).count()
+    }
+
+    fn facts(&self, now: i64) -> Facts<'_> {
+        Facts {
+            settings: &self.settings,
+            index: &self.index,
+            edition: &self.edition,
+            feeds: &self.feeds,
+            networks: &self.networks,
+            seen: &self.seen,
+            models: &self.models,
+            shelf: &self.shelf,
+            newer: self.newer.as_ref(),
+            shown: &self.shown,
+            opened: self.opened,
+            running: &self.running,
+            failed: &self.failed,
+            arrived: self.delivered().saturating_sub(self.held_before),
+            supply: self.supply,
+            storage: self.storage,
+            now,
+        }
+    }
+
+    /// Has the open list show all it can by now, each at its place.
+    fn settle(&mut self) {
+        if self.screen.list().is_none() {
+            return;
+        }
+        if let Some(newer) = self.newer.take() {
+            self.shelf = newer;
+        }
+        self.shown = self.screen.list().map_or_else(Vec::new, |page| self.facts(0).openable(page));
+        self.opened = self.shown.len();
+    }
+
+    /// Adds what came since to the open list for as long as that has room on its one page; what it shows stays where it is.
+    fn admit(&mut self, now: &Now, picture: &mut Picture, fonts: &Fonts) {
+        let Some(page) = self.screen.list().filter(|_| self.newer.is_none()) else { return };
+        let came = self.facts(0).openable(page);
+        for key in came.into_iter().filter(|key| !self.shown.contains(key)).collect::<Vec<_>>() {
+            let pages = |view: &Self| if let Screen::Menu(menu) = &view.screen { menu.painted.pages } else { 0 };
+            if pages(self) > 1 {
+                return;
+            }
+            self.shown.push(key);
+            self.paint(now, picture, fonts);
+            if pages(self) > 1 {
+                self.shown.pop();
+                return;
+            }
+        }
+    }
+
+    /// Paints anew what the reader looks at, and gives the step that shows what of it has changed. A text that is read does not change.
+    fn refresh(&mut self, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
+        let is_read =
+            matches!(&self.screen, Screen::Article(reading) if !matches!(reading.brief, Some(Brief::Missing(_))));
+        if !self.is_begun || self.is_resting() || is_read && self.panel.is_none() {
+            return Vec::new();
+        }
+        let before = picture.clone();
+        self.admit(now, picture, fonts);
+        self.paint(now, picture, fonts);
+        let area = picture.changed(&before);
+        if area.is_empty() { Vec::new() } else { vec![Step::Show(Refresh { area, waveform: TURN, is_full: false })] }
     }
 
     /// Paints the screen that is shown.
     fn paint(&mut self, now: &Now, picture: &mut Picture, fonts: &Fonts) {
+        let facts = self.facts(now.wall.seconds);
+        let mut sheet = (String::new(), Vec::new());
+        let status = match &self.screen {
+            Screen::Menu(menu) if menu.typing.is_none() => {
+                sheet = (menu.page.note(&facts), menu.page.rows(&facts));
+                menu.page.status(&facts)
+            }
+            Screen::Awaited(awaited) => facts.state(|job| *job == awaited.job()),
+            Screen::Article(reading) if matches!(reading.brief, Some(Brief::Missing(_))) => {
+                let entry = self.index.entries.get(reading.at);
+                let job = Job::Brief(entry.map_or(String::new(), |entry| entry.path.clone()));
+                let state = facts.state(|running| *running == job);
+                state.or_else(|| Some(Status::new("No brief yet", "Write brief", Act::Run(job))))
+            }
+            _ => None,
+        };
+        let network = facts.network();
+        let words = status.as_ref().map(Status::words);
         let mut canvas = Canvas { picture, fonts, look: &self.look };
         match &mut self.screen {
             Screen::Article(reading) => match &mut reading.brief {
                 None => reading.pages.paint(&mut canvas, BRIEF),
                 Some(Brief::Shown(pages)) => pages.paint(&mut canvas, ""),
-                Some(Brief::Missing { cause, is_writing, painted }) => {
+                Some(Brief::Missing(taps)) => {
                     let title = self.index.entries.get(reading.at).map_or("", |entry| entry.title.as_str());
                     let sends = format!(
                         "Writing one sends its text to OpenAI, to {} at effort {}, over Wi-Fi.",
                         self.settings.model, self.settings.effort
                     );
-                    let (first, action) = match (*is_writing, cause.as_deref()) {
-                        (true, _) => (WRITING, ""),
-                        (false, Some(cause)) => (cause, "Try again"),
-                        (false, None) => (NO_BRIEF, "Write brief"),
-                    };
-                    let said = [first, sends.as_str()];
-                    let said = &said[..1 + usize::from(!*is_writing)];
-                    *painted = brief::paint(&mut canvas, BRIEF, title, said, action);
+                    let status = words.unwrap_or_default();
+                    let said = if status.1.is_empty() { "" } else { &sends };
+                    *taps = absent::paint(&mut canvas, &Absent { band: BRIEF, status, title, facts: &[], said });
                 }
             },
+            Screen::Awaited(awaited) => {
+                let ([place, published], [author, length]) = awaited.line.facts();
+                let facts = [author, published, length];
+                let (status, title) = (words.unwrap_or_default(), awaited.line.title.as_str());
+                let absent = Absent { band: &place, status, title, facts: &facts, said: "" };
+                awaited.taps = absent::paint(&mut canvas, &absent);
+            }
             Screen::Menu(menu) => match &mut menu.typing {
                 Some(typing) => {
                     let asked = format!("Passphrase of {}", typing.ssid);
                     typing.painted = typing.keyboard.paint(&mut canvas, &menu.page.title(), &asked, "join");
                 }
                 None => {
-                    let facts = Facts {
-                        settings: &self.settings,
-                        index: &self.index,
-                        edition: &self.edition,
-                        feeds: &self.feeds,
-                        networks: &self.networks,
-                        seen: &self.seen,
-                        models: &self.models,
-                        shelf: &self.shelf,
-                        lacking: &self.lacking,
-                        supply: self.supply,
-                        storage: self.storage,
-                        running: self.running.as_ref(),
-                        now: now.wall.seconds,
-                    };
-                    let said = menu.cause.clone().unwrap_or_else(|| menu.page.note(&facts));
-                    let (rows, acts): (Vec<Row>, Vec<Act>) = menu.page.rows(&facts).into_iter().unzip();
-                    let (word, action) = menu.page.action(facts.running).unzip();
+                    let (said, rows) = sheet;
+                    let (rows, acts): (Vec<Row>, Vec<Act>) = rows.into_iter().unzip();
                     let section = self.settings.section;
                     let is_front = menu.page == Page::Front;
                     // The menu bar over a window has the paper's name already.
@@ -777,31 +881,25 @@ impl View {
                     let date = if is_front { self.settings.zone().date(now.wall.seconds) } else { String::new() };
                     let foot = match is_front {
                         true => Foot::Sections(Section::ALL.map(Section::title), section as usize),
-                        false => Foot::Back { turn: "", action: word.unwrap_or_default() },
+                        false => Foot::Back { turn: "", action: menu.page.action().map_or("", |(word, _)| word) },
                     };
-                    let frame = Frame { title: &title, note: &date, foot, progress: None };
+                    let frame = Frame { title: &title, note: &date, status: words, foot, progress: None };
                     let turn = turn_of(menu, &mut self.front_turns, section);
                     let painted = menu::paint(&mut canvas, &frame, &said, &rows, *turn);
                     *turn = (*turn).min(painted.pages - 1);
-                    (menu.painted, menu.acts, menu.action) = (painted, acts, action);
+                    (menu.painted, menu.acts) = (painted, acts);
                 }
             },
         }
+        let mut offered = status;
         if let Some(panel) = &mut self.panel {
             let (zone, at) = (self.settings.zone(), now.wall.seconds);
-            let network = match &self.running {
-                None => "Wi-Fi is off",
-                Some(Job::Fetch) => "Wi-Fi is on: fetching new articles",
-                Some(Job::Brief(_)) => "Wi-Fi is on: writing a brief",
-                Some(Job::Scan) => "Wi-Fi is on: looking for networks",
-                Some(Job::Join(_)) => "Wi-Fi is on: joining a network",
-                Some(Job::Models) => "Wi-Fi is on: asking for the models",
-                Some(Job::Shelf(_)) => "Wi-Fi is on: asking the archive",
-                Some(Job::Piece(..)) => "Wi-Fi is on: fetching an article",
-            };
-            let state = [zone.time(at), zone.date(at), format!("Battery {}", battery(self.supply)), network.into()];
-            *panel = panel::paint(&mut canvas, self.settings.light, self.settings.size, &state);
+            let wifi = if self.is_online { "Wi-Fi is on" } else { "Wi-Fi is off" };
+            let state = [zone.time(at), zone.date(at), format!("Battery {}", battery(self.supply)), wifi.into()];
+            *panel = panel::paint(&mut canvas, network.words(), self.settings.light, self.settings.size, &state);
+            offered = Some(network);
         }
+        self.offer = offered.and_then(|status| status.offer).map(|(_, act)| act);
     }
 
     /// The step that shows a new screen or a page with a picture: every pixel driven, which clears the traces of the pages before.
@@ -821,46 +919,66 @@ impl View {
     }
 
     fn take(&mut self, input: Input, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
-        if self.dozing_from.is_some() || self.is_delivering {
+        if self.is_resting() {
             return if input == Input::Key(Key::Power) { self.wake(now, picture, fonts) } else { Vec::new() };
         }
         if input == Input::Key(Key::Power) {
             return self.sleep(now, picture, fonts);
         }
         self.idle_from = now.up;
-        let mut steps = vec![Step::Log(format!("{input}"))];
-        let is_menu_asked = match input {
-            Input::Gesture(Gesture::Tap(at)) => at.y < self.top(),
-            Input::Gesture(Gesture::Swipe { from, .. }) => from.y < TARGET && is_way(input, Way::Down),
-            Input::Key(_) => false,
+        let touch = match input {
+            Input::Gesture(Gesture::Tap(at)) => self.taps().at(at),
+            Input::Gesture(Gesture::Swipe { from, .. }) if from.y < TARGET && is_way(input, Way::Down) => {
+                Some(Touch::Menu)
+            }
+            _ => None,
         };
-        steps.extend(match (&self.screen, self.panel) {
-            (_, Some(panel)) => self.on_panel(panel, input, now, picture, fonts),
-            _ if is_menu_asked => {
+        let mut steps = vec![Step::Log(format!("{input}"))];
+        steps.extend(match (self.panel, touch) {
+            (Some(panel), _) => self.on_panel(panel, input, now, picture, fonts),
+            (_, Some(Touch::Menu)) => {
                 self.panel = Some(Panel::default());
                 self.paint(now, picture, fonts);
                 self.panel.map(over).into_iter().collect()
             }
-            (Screen::Article(_), _) => self.on_article(input, now, picture, fonts),
-            (Screen::Menu(_), _) => self.on_menu(input, now, picture, fonts),
+            (_, Some(Touch::Status)) => {
+                let act = self.offer.clone().unwrap_or(Act::Nothing);
+                self.act(act, now, picture, fonts)
+            }
+            (_, Some(Touch::Back)) => self.back(now, picture, fonts),
+            (_, Some(Touch::Home)) => self.home(now, picture, fonts),
+            (_, Some(Touch::Action)) => match &self.screen {
+                Screen::Menu(menu) => {
+                    let act = menu.page.action().map_or(Act::Nothing, |(_, page)| Act::Open(page));
+                    self.act(act, now, picture, fonts)
+                }
+                _ => self.open_brief(now, picture, fonts),
+            },
+            (_, Some(Touch::Section(place))) => self.open_section(place, now, picture, fonts),
+            (_, None) => match &self.screen {
+                Screen::Article(_) => self.on_article(input, now, picture, fonts),
+                Screen::Menu(_) => self.on_menu(input, now, picture, fonts),
+                Screen::Awaited(_) => Vec::new(),
+            },
         });
         steps.push(Step::ReadSupply);
         steps
     }
 
-    /// Where the top band of what is shown ends.
-    fn top(&self) -> i32 {
+    /// Where the frame of what is shown is tapped.
+    fn taps(&self) -> Taps {
         match &self.screen {
             Screen::Article(reading) => match &reading.brief {
-                None => reading.pages.painted.top,
-                Some(Brief::Shown(pages)) => pages.painted.top,
-                Some(Brief::Missing { painted, .. }) => painted.top,
+                None => reading.pages.painted.taps,
+                Some(Brief::Shown(pages)) => pages.painted.taps,
+                Some(Brief::Missing(taps)) => *taps,
             },
-            Screen::Menu(menu) => menu.typing.as_ref().map_or(menu.painted.top, |typing| typing.painted.top),
+            Screen::Awaited(awaited) => awaited.taps,
+            Screen::Menu(menu) => menu.typing.as_ref().map_or(menu.painted.taps, |typing| typing.painted.taps),
         }
     }
 
-    /// Sets the light or the text size by the band a finger came down on, or opens the settings; a swipe up or a tap below the menu closes it.
+    /// Does what the row of state offers, sets the light or the text size by the band a finger came down on, or opens the settings; a swipe up or a tap below the menu closes it.
     fn on_panel(&mut self, panel: Panel, input: Input, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
         let (from, to) = match input {
             Input::Gesture(Gesture::Tap(at)) => (at, at),
@@ -872,7 +990,11 @@ impl View {
             self.paint(now, picture, fonts);
             return vec![over(panel)];
         }
-        if contains(&panel.settings, from) && contains(&panel.settings, to) {
+        if from.is_in(&panel.status) {
+            let act = self.offer.clone().unwrap_or(Act::Nothing);
+            return self.act(act, now, picture, fonts);
+        }
+        if from.is_in(&panel.settings) && to.is_in(&panel.settings) {
             return self.open_settings();
         }
         let is_on = |band: &Rect| (band.top..band.bottom()).contains(&from.y);
@@ -900,7 +1022,7 @@ impl View {
     fn open_settings(&mut self) -> Vec<Step> {
         self.panel = None;
         let mut steps = self.kept();
-        let shown = core::mem::replace(&mut self.screen, Screen::Menu(Box::new(Menu::at(Page::Root))));
+        let shown = mem::replace(&mut self.screen, Screen::Menu(Box::new(Menu::at(Page::Root))));
         if !matches!(&shown, Screen::Menu(menu) if menu.page.is_setting()) {
             self.below.push(shown);
         }
@@ -908,23 +1030,31 @@ impl View {
         steps
     }
 
+    /// Opens a section of the front page; a tap on the one that is open leads to its first page.
+    fn open_section(&mut self, place: usize, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
+        let mut steps = Vec::new();
+        if place == self.settings.section as usize {
+            self.front_turns[place] = 0;
+        } else {
+            self.settings.section = Section::ALL[place];
+            steps.push(Step::Write(session::SETTINGS.into(), self.settings.write()));
+        }
+        self.settle();
+        self.paint(now, picture, fonts);
+        steps.push(self.turn(picture));
+        steps
+    }
+
     fn on_menu(&mut self, input: Input, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
         let Screen::Menu(menu) = &mut self.screen else { return Vec::new() };
         if let Some(typing) = &mut menu.typing {
             let Input::Gesture(Gesture::Tap(at)) = input else { return Vec::new() };
-            let keys = &typing.painted.keys;
-            let Some(key) = keys.iter().find(|(area, _)| contains(area, at)).map(|(_, key)| *key) else {
-                if !contains(&typing.painted.back, at) {
-                    return Vec::new();
-                }
-                menu.typing = None;
-                self.paint(now, picture, fonts);
-                return vec![self.full(picture)];
-            };
+            let key = typing.painted.keys.iter().find(|(area, _)| at.is_in(area)).map(|(_, key)| *key);
+            let Some(key) = key else { return Vec::new() };
             let layer = typing.keyboard.layer();
             if typing.keyboard.press(key) {
-                let passphrase = core::mem::take(&mut typing.keyboard.typed);
-                let network = Network { ssid: core::mem::take(&mut typing.ssid), passphrase };
+                let passphrase = mem::take(&mut typing.keyboard.typed);
+                let network = Network { ssid: mem::take(&mut typing.ssid), passphrase };
                 return self.act(Act::Run(Job::Join(network)), now, picture, fonts);
             }
             let (field, board) = (typing.painted.field, typing.painted.board);
@@ -933,17 +1063,9 @@ impl View {
             return vec![Step::Show(Refresh { area, waveform: TURN, is_full: false })];
         }
         if let Input::Gesture(Gesture::Tap(at)) = input {
-            let [left, right] = menu.painted.foot;
-            let is_front = menu.page == Page::Front;
-            let row = menu.painted.rows.iter().find(|(area, _)| contains(area, at)).map(|(_, row)| *row);
-            let act = match (contains(&left, at), contains(&right, at)) {
-                (true, _) if is_front => Some(Act::Section(Section::Magazines)),
-                (true, _) => return self.back(now, picture, fonts),
-                (_, true) if is_front => Some(Act::Section(Section::Archives)),
-                (_, true) => menu.action.clone(),
-                _ => row.and_then(|row| menu.acts.get(row).cloned()),
-            };
-            return self.act(act.unwrap_or(Act::Nothing), now, picture, fonts);
+            let row = menu.painted.rows.iter().find(|(area, _)| at.is_in(area)).map(|(_, row)| *row);
+            let act = row.and_then(|row| menu.acts.get(row).cloned()).unwrap_or(Act::Nothing);
+            return self.act(act, now, picture, fonts);
         }
         let pages = menu.painted.pages;
         let turn = turn_of(menu, &mut self.front_turns, self.settings.section);
@@ -955,112 +1077,169 @@ impl View {
         vec![self.turn(picture)]
     }
 
-    /// Goes back from a page of rows: to the one before it, or from the first to what it was opened over.
+    /// Goes one step back: from a brief to its article, from a page of rows to the one before it, from anything else to what it was opened over.
     fn back(&mut self, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
-        let Screen::Menu(menu) = &mut self.screen else { return Vec::new() };
-        match menu.page.parent() {
-            Some(page) => {
-                menu.ascend(page);
-                self.come(now, picture, fonts)
-            }
-            None => self.uncover(now, picture, fonts),
+        let is_closed = match &mut self.screen {
+            Screen::Article(reading) => reading.brief.take().is_some(),
+            Screen::Menu(menu) => menu.typing.take().is_some(),
+            Screen::Awaited(_) => false,
+        };
+        if is_closed {
+            self.paint(now, picture, fonts);
+            return vec![self.full(picture)];
         }
+        if let Screen::Menu(menu) = &mut self.screen
+            && let Some(page) = menu.page.parent()
+        {
+            menu.ascend(page);
+            return self.come(now, picture, fonts);
+        }
+        let mut steps = self.kept();
+        steps.extend(self.uncover(now, picture, fonts));
+        steps
     }
 
     /// Shows what the screen was opened over.
     fn uncover(&mut self, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
         self.screen = self.below.pop().unwrap_or_else(Screen::front);
+        // A page that showed nothing has nothing that could move.
+        if self.shown.is_empty() {
+            self.settle();
+        }
+        let arrived = self.arrive(now, picture, fonts);
+        if !arrived.is_empty() {
+            return arrived;
+        }
         self.paint(now, picture, fonts);
         vec![self.full(picture)]
     }
 
+    /// Leaves everything that is open for the front page; an article keeps its place.
+    fn home(&mut self, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
+        let mut steps = self.kept();
+        self.below.clear();
+        (self.screen, self.shelf_at) = (Screen::front(), None);
+        self.settle();
+        steps.extend(self.leave_lists());
+        self.paint(now, picture, fonts);
+        steps.push(self.full(picture));
+        steps
+    }
+
     /// Shows the page of rows that was gone to; a shelf of an archive once its file has come, where that is not known without.
     fn come(&mut self, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
-        let Screen::Menu(menu) = &self.screen else { return Vec::new() };
-        if let Some(url) = menu.page.shelf() {
-            match Shelf::known(url) {
-                Some(shelf) => self.shelf = shelf,
-                None => return vec![Step::Read(archive::path(url))],
-            }
+        if let Some(url) = self.screen.shelf() {
+            let Some(shelf) = Shelf::known(url) else { return vec![Step::Read(archive::path(url))] };
+            (self.shelf_at, self.shelf, self.newer) = (Some(url.into()), shelf, None);
+        } else if self.screen.list().is_some() {
+            self.shelf_at = None;
         }
+        self.settle();
+        let mut steps = self.leave_lists();
         self.paint(now, picture, fonts);
-        vec![self.turn(picture)]
+        steps.push(self.turn(picture));
+        steps
     }
 
-    /// The file of a shelf has come: shows it where its page is open, and asks the archive for one that was never kept or is another by now.
+    /// The file of a shelf has come. One that is open already is newer: it fills the page where that has room, and else waits until it is asked for. One that was gone to is shown, and what is missing of it is fetched.
     fn shelved(&mut self, path: &str, file: &str, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
-        let Screen::Menu(menu) = &self.screen else { return Vec::new() };
-        let Some(url) = menu.page.shelf().filter(|url| archive::path(url) == path).map(String::from) else {
+        let mut shelf = Shelf::parse(file);
+        let is_its = |url: &&str| archive::path(url) == path;
+        if self.shelf_at.as_deref().filter(is_its).is_some() {
+            if shelf.fetched == self.newer.as_ref().unwrap_or(&self.shelf).fetched {
+                return Vec::new();
+            }
+            let has_room = matches!(&self.screen, Screen::Menu(menu) if menu.page.shelf().filter(is_its).is_some() && menu.painted.pages < 2);
+            if self.shelf.lines.is_empty() {
+                self.newer = Some(shelf);
+                self.settle();
+            } else if has_room && !self.shelf.lines.iter().any(|line| line.is_shelf) {
+                // What is shown stays as it stands, and what the new list brings comes under it.
+                let is_kept = |line: &&Line| {
+                    let key = line.key();
+                    self.shown.contains(&key) && !shelf.lines.iter().any(|new| new.key() == key)
+                };
+                let kept: Vec<Line> = self.shelf.lines.iter().filter(is_kept).cloned().collect();
+                shelf.lines.extend(kept);
+                (self.shelf, self.opened) = (shelf, 0);
+            } else {
+                self.newer = Some(shelf);
+            }
             return Vec::new();
-        };
-        self.shelf = Shelf::parse(file);
-        let is_empty = self.shelf.lines.is_empty();
-        let is_wanted = is_empty || archive::is_live(&url);
-        let job = Job::Shelf(url);
-        let is_asked = is_wanted && self.running.as_ref() != Some(&job);
-        let started = if is_asked { self.run(job) } else { None };
-        if let Screen::Menu(menu) = &mut self.screen
-            && is_asked
-            && is_empty
-            && started.is_none()
-        {
-            menu.cause = Some(BUSY.into());
         }
+        let Some(url) = self.screen.shelf().filter(is_its).map(String::from) else { return Vec::new() };
+        (self.shelf_at, self.shelf, self.newer) = (Some(url.clone()), shelf, None);
+        self.settle();
+        let is_new = self.shelf.fetched == 0 || archive::is_live(&url);
+        let source = Url::parse(&url).and_then(|url| Source::of_page(&url));
+        let is_open = source.is_some_and(|source| self.shelf.open(source, &self.feeds).next().is_some());
+        let mut steps = self.leave_lists();
+        let started = if is_new || is_open { self.run(Job::Fetch(Order::List { url, is_new })) } else { None };
         self.paint(now, picture, fonts);
-        [self.turn(picture)].into_iter().chain(started).collect()
+        steps.push(self.turn(picture));
+        steps.extend(started);
+        steps
     }
 
-    /// Does what a row asks for, and shows the page that comes of it.
+    /// Does what a tap asks for, and shows what comes of it.
     fn act(&mut self, act: Act, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
-        let Screen::Menu(menu) = &mut self.screen else { return Vec::new() };
         let before = self.settings.clone();
         let mut steps = Vec::new();
-        let mut started = None;
-        match act {
-            Act::Nothing => return steps,
-            Act::Open(page) => {
+        match (act, &mut self.screen) {
+            (Act::Run(job), screen) => {
+                if let (Job::Join(_), Screen::Menu(menu)) = (&job, screen) {
+                    **menu = Menu::at(Page::Wifi);
+                }
+                let started = self.run(job);
+                return self.refresh(now, picture, fonts).into_iter().chain(started).collect();
+            }
+            (Act::Stop(order), _) => {
+                steps.push(self.stop(order));
+                steps.extend(self.refresh(now, picture, fonts));
+                return steps;
+            }
+            (Act::Show, _) => self.show_new(),
+            (Act::Read(at), _) => return self.ask_article(at),
+            (Act::Await(source, line), screen) => {
+                let awaited = Awaited { source, line, taps: Taps::default() };
+                let job = awaited.job();
+                self.below.push(mem::replace(screen, Screen::Awaited(Box::new(awaited))));
+                let started = self.run(job);
+                self.paint(now, picture, fonts);
+                return [self.full(picture)].into_iter().chain(started).collect();
+            }
+            (Act::Open(page), Screen::Menu(menu)) => {
                 menu.descend(page);
                 return self.come(now, picture, fonts);
             }
-            Act::Read(at) => return self.ask_article(at).into_iter().collect(),
-            // A tap on the section that is open leads to its first page.
-            Act::Section(section) if section == self.settings.section => self.front_turns[section as usize] = 0,
-            Act::Section(section) => self.settings.section = section,
-            Act::Theme(theme) => {
+            (Act::Theme(theme), _) => {
                 self.settings.theme = theme;
                 return self.restyle();
             }
-            Act::Model(model) => {
+            (Act::Model(model), Screen::Menu(menu)) => {
                 self.settings.model = model;
                 **menu = Menu::at(Page::Briefs);
             }
-            Act::Effort(effort) => {
+            (Act::Effort(effort), Screen::Menu(menu)) => {
                 self.settings.effort = effort;
                 **menu = Menu::at(Page::Briefs);
             }
-            Act::Language(language) => {
+            (Act::Language(language), Screen::Menu(menu)) => {
                 self.settings.language = language;
                 **menu = Menu::at(Page::Briefs);
             }
-            Act::Run(job) => {
-                if let Some(page) = Page::of(&job) {
-                    **menu = Menu::at(page);
-                }
-                menu.cause = self.running.is_some().then(|| BUSY.into());
-                started = self.run(job);
-            }
-            Act::Type(ssid) => {
+            (Act::Type(ssid), Screen::Menu(menu)) => {
                 let typing = Typing { ssid, keyboard: Keyboard::default(), painted: keyboard::Painted::default() };
                 menu.typing = Some(typing);
                 self.paint(now, picture, fonts);
                 return vec![self.full(picture)];
             }
-            Act::Forget(ssid) => {
+            (Act::Forget(ssid), Screen::Menu(menu)) => {
                 self.networks.retain(|network| network.ssid != ssid);
                 steps.push(Step::Write(wpa::SECRETS.into(), wpa::secrets(&self.networks)));
                 **menu = Menu::at(Page::Wifi);
             }
-            Act::End(ending) => {
+            (Act::End(ending), _) => {
                 let mut canvas = Canvas { picture, fonts, look: &self.look };
                 match ending {
                     Ending::Poweroff => (self.look.art)(&mut canvas),
@@ -1069,18 +1248,26 @@ impl View {
                 }
                 return vec![self.full(picture), Step::End(ending)];
             }
+            _ => return steps,
         }
         if self.settings != before {
             steps.push(Step::Write(session::SETTINGS.into(), self.settings.write()));
         }
         self.paint(now, picture, fonts);
         steps.push(self.turn(picture));
-        steps.extend(started);
         steps
     }
 
-    /// Work a page of rows asked for is over: the page shows what it brought, or why it failed, where it is still open.
-    fn settled(
+    /// Has the open list show what came since, from its first page on.
+    fn show_new(&mut self) {
+        self.settle();
+        if let Screen::Menu(menu) = &mut self.screen {
+            *turn_of(menu, &mut self.front_turns, self.settings.section) = 0;
+        }
+    }
+
+    /// Work on the network is over: takes what it brought, or why it failed, and shows what that changes of what the reader looks at.
+    fn worked(
         &mut self,
         job: &Job,
         outcome: Result<&str, &str>,
@@ -1088,92 +1275,86 @@ impl View {
         picture: &mut Picture,
         fonts: &Fonts,
     ) -> Vec<Step> {
-        let tells = |screen: &Screen| matches!(screen, Screen::Menu(menu) if menu.tells_of(job));
-        let is_open = tells(&self.screen);
-        // A shelf may lie under an article or the settings.
-        let is_kept = is_open || self.below.iter().any(tells);
+        self.idle_from = now.up;
+        self.running.retain(|running| running != job);
+        self.failed.retain(|(failed, _)| !failed.replaces(job));
+        self.failed.extend(outcome.err().map(|why| (job.clone(), why.into())));
         let mut steps = Vec::new();
-        let mut page = None;
         match (job, outcome) {
-            (Job::Scan, Ok(results)) => (self.seen, page) = (wpa::seen(results), Some(Page::Seen)),
+            (Job::Fetch(Order::Edition), _) => {
+                return vec![Step::Read(edition::FEEDS.into()), Step::Read(edition::LAST.into())];
+            }
+            (Job::Scan, Ok(results)) => {
+                self.seen = wpa::seen(results);
+                self.follow(&Page::Wifi, Page::Seen);
+            }
             (Job::Join(network), Ok(_)) => {
-                self.networks = wpa::with(core::mem::take(&mut self.networks), network.clone());
+                self.networks = wpa::with(mem::take(&mut self.networks), network.clone());
                 steps.push(Step::Write(wpa::SECRETS.into(), wpa::secrets(&self.networks)));
             }
             (Job::Models, Ok(ids)) => {
-                (self.models, page) = (ids.lines().map(String::from).collect(), Some(Page::Model));
+                self.models = ids.lines().map(String::from).collect();
+                self.follow(&Page::Briefs, Page::Model);
             }
-            (Job::Shelf(_), Ok(file)) if is_kept => self.shelf = Shelf::parse(file),
+            (Job::Brief(path), Ok(_)) => {
+                self.briefs.extend(library::brief_path(path));
+                let entries = self.index.entries.iter_mut();
+                entries.filter(|entry| entry.path == *path).for_each(|entry| entry.has_brief = true);
+                steps.push(Step::Write(library::INDEX.into(), self.index.write()));
+            }
             _ => {}
         }
-        if let Screen::Menu(menu) = &mut self.screen
-            && is_open
-        {
-            let (page, turns) = (page.unwrap_or_else(|| menu.page.clone()), core::mem::take(&mut menu.turns));
-            **menu = Menu { cause: outcome.err().map(String::from), turns, ..Menu::at(page) };
-            if !self.is_delivering {
-                self.paint(now, picture, fonts);
-                steps.push(self.turn(picture));
-            }
-        }
-        if core::mem::take(&mut self.is_delivering) {
-            steps.extend(self.rest(now));
-        }
+        let shown = match self.arrive(now, picture, fonts) {
+            arrived if arrived.is_empty() => self.refresh(now, picture, fonts),
+            arrived => arrived,
+        };
+        steps.extend(shown);
         steps
     }
 
-    /// The request for a piece of the archive is over: its article is taken into the index and opened where its shelf is still open, or its line says why it did not come.
-    fn brought(
-        &mut self,
-        line: &Line,
-        outcome: Result<&str, &str>,
-        now: &Now,
-        picture: &mut Picture,
-        fonts: &Fonts,
-    ) -> Vec<Step> {
-        self.lacking.retain(|(url, _)| *url != line.url);
-        let is_open = matches!(&self.screen, Screen::Menu(menu) if menu.page.shelf().is_some())
-            && self.shelf.lines.iter().any(|other| other.url == line.url);
-        match outcome {
-            Ok(key) => {
-                self.coming = is_open.then(|| key.into());
-                vec![Step::Read(edition::FEEDS.into()), Step::List]
-            }
-            Err(why) => {
-                self.lacking.push((line.url.clone(), why.into()));
-                if core::mem::take(&mut self.is_delivering) {
-                    return self.rest(now);
-                }
-                if !is_open || self.dozing_from.is_some() {
-                    return Vec::new();
-                }
-                self.paint(now, picture, fonts);
-                vec![self.turn(picture)]
-            }
+    /// Goes on to a page of rows from the one that waits for it, where that is still open.
+    fn follow(&mut self, from: &Page, page: Page) {
+        if let Screen::Menu(menu) = &mut self.screen
+            && menu.page == *from
+        {
+            menu.descend(page);
         }
     }
 
-    /// Lays out the article whose file has come, under its lead picture where one came, and shows it where the reader left it.
-    fn open(
-        &mut self,
-        at: usize,
-        file: &str,
-        lead: Option<Picture>,
-        now: &Now,
-        picture: &mut Picture,
-        fonts: &Fonts,
-    ) -> Vec<Step> {
+    /// The steps that open the text the screen waits for, where that is here by now.
+    fn arrive(&mut self, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
+        if self.is_resting() {
+            return Vec::new();
+        }
+        match &self.screen {
+            Screen::Awaited(awaited) => {
+                let at = self.facts(0).article_of(&awaited.line);
+                at.map_or_else(Vec::new, |at| self.ask_article(at))
+            }
+            Screen::Article(reading) => {
+                let has_come = self.index.entries.get(reading.at).is_some_and(|entry| entry.has_brief);
+                let is_awaited = matches!(reading.brief, Some(Brief::Missing(_)));
+                if is_awaited && has_come { self.open_brief(now, picture, fonts) } else { Vec::new() }
+            }
+            Screen::Menu(_) => Vec::new(),
+        }
+    }
+
+    /// Lays out the article whose text has come with its pictures, and shows it where the reader left it; it takes the place of the page that waited for it.
+    fn open(&mut self, at: usize, text: Text, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
         let Some(entry) = self.index.entries.get_mut(at) else { return Vec::new() };
         entry.opened = now.wall.seconds;
-        let body = library::split(file).map_or("", |(_, body)| body).into();
         let place = match entry.progress {
             Progress::Begun(position, _) => position,
             Progress::Unread | Progress::Read => Position::default(),
         };
         let mut canvas = Canvas { picture, fonts, look: &self.look };
-        let pages = Pages::new(&mut canvas, &head(entry), body, &self.patterns, lead, place);
+        let pages = Pages::new(&mut canvas, &head(entry), text, &self.patterns, place);
         let article = Screen::Article(Box::new(Reading { at, pages, brief: None }));
-        self.below.push(core::mem::replace(&mut self.screen, article));
+        let shown = mem::replace(&mut self.screen, article);
+        if !matches!(shown, Screen::Awaited(_)) {
+            self.below.push(shown);
+        }
         self.arrived();
         self.paint(now, picture, fonts);
         vec![self.full(picture)]
@@ -1194,40 +1375,28 @@ impl View {
     fn kept(&self) -> Vec<Step> {
         match self.screen {
             Screen::Article(_) => vec![Step::Write(library::INDEX.into(), self.index.write())],
-            Screen::Menu(_) => Vec::new(),
+            Screen::Menu(_) | Screen::Awaited(_) => Vec::new(),
         }
     }
 
     fn on_article(&mut self, input: Input, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
         let Screen::Article(reading) = &mut self.screen else { return Vec::new() };
-        let (is_brief, made) = match &mut reading.brief {
-            None => (false, reading.pages.take(input, self.width)),
-            Some(Brief::Shown(pages)) => (true, pages.take(input, self.width)),
-            Some(Brief::Missing { painted, .. }) => (true, offered(painted, input)),
+        let made = match &mut reading.brief {
+            None => reading.pages.take(input, self.width),
+            Some(Brief::Shown(pages)) => pages.take(input, self.width),
+            Some(Brief::Missing(_)) => Move::Nothing,
         };
-        match (is_brief, made) {
-            (_, Move::Nothing) => Vec::new(),
-            (_, Move::Shown) => {
+        let is_brief = reading.brief.is_some();
+        match made {
+            Move::Nothing => Vec::new(),
+            Move::Shown => {
                 if !is_brief {
                     self.arrived();
                 }
                 self.paint(now, picture, fonts);
                 vec![self.turn(picture)]
             }
-            (false, Move::Left) => {
-                let mut steps = self.kept();
-                steps.extend(self.uncover(now, picture, fonts));
-                steps
-            }
-            (false, Move::Pressed) => self.open_brief(now, picture, fonts),
-            (true, Move::Pressed) => self.ask_brief(now, picture, fonts),
-            (true, Move::Left) => {
-                if let Some(reading) = reading_of(&mut self.screen) {
-                    reading.brief = None;
-                }
-                self.paint(now, picture, fonts);
-                vec![self.full(picture)]
-            }
+            Move::Left => self.back(now, picture, fonts),
         }
     }
 
@@ -1252,117 +1421,49 @@ impl View {
 
     /// Shows the open article's brief where one is kept, and the page that offers one where none is.
     fn open_brief(&mut self, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
-        let Screen::Article(reading) = &self.screen else { return Vec::new() };
-        let entry = self.index.entries.get(reading.at).filter(|entry| entry.has_brief);
-        match entry.and_then(|entry| library::brief_path(&entry.path)) {
-            Some(path) => {
-                self.awaiting = Awaiting::Brief;
-                vec![Step::Read(path)]
-            }
-            None => self.offer(None, false, now, picture, fonts),
-        }
-    }
-
-    /// Shows the page of a brief that is not there: over the article as a new screen, in place of the page before as a turned one.
-    fn offer(
-        &mut self,
-        cause: Option<String>,
-        is_writing: bool,
-        now: &Now,
-        picture: &mut Picture,
-        fonts: &Fonts,
-    ) -> Vec<Step> {
         let Screen::Article(reading) = &mut self.screen else { return Vec::new() };
-        let is_new = reading.brief.is_none();
-        reading.brief = Some(Brief::Missing { cause, is_writing, painted: Offer::default() });
+        let entry = self.index.entries.get(reading.at).filter(|entry| entry.has_brief);
+        if let Some(path) = entry.and_then(|entry| library::brief_path(&entry.path)) {
+            self.awaiting = Awaiting::Brief;
+            return vec![Step::Read(path)];
+        }
+        reading.brief = Some(Brief::Missing(Taps::default()));
         self.paint(now, picture, fonts);
-        vec![if is_new { self.full(picture) } else { self.turn(picture) }]
-    }
-
-    /// Asks for the open article's brief, unless the network is in use.
-    fn ask_brief(&mut self, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
-        let Screen::Article(reading) = &self.screen else { return Vec::new() };
-        let Some(path) = self.index.entries.get(reading.at).map(|entry| entry.path.clone()) else { return Vec::new() };
-        let Some(started) = self.run(Job::Brief(path)) else {
-            return self.offer(Some(BUSY.into()), false, now, picture, fonts);
-        };
-        let mut steps = self.offer(None, true, now, picture, fonts);
-        steps.push(started);
-        steps
+        vec![self.full(picture)]
     }
 
     /// Sets the open article's brief, whose file has come, and shows its first page; a file that is not there is a brief that is offered.
     fn show_brief(&mut self, text: &str, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
-        if text.trim().is_empty() {
-            return self.offer(None, false, now, picture, fonts);
-        }
         let Screen::Article(reading) = &mut self.screen else { return Vec::new() };
-        let Some(entry) = self.index.entries.get(reading.at) else { return Vec::new() };
+        let Some(entry) = self.index.entries.get_mut(reading.at) else { return Vec::new() };
+        if text.trim().is_empty() {
+            entry.has_brief = false;
+            return self.open_brief(now, picture, fonts);
+        }
         let mut canvas = Canvas { picture, fonts, look: &self.look };
         let place = Position::default();
-        let pages = Pages::new(&mut canvas, &brief_head(entry), text.into(), &self.patterns, None, place);
-        let is_new = reading.brief.is_none();
+        let text = Text { body: text.into(), ..Text::default() };
+        let pages = Pages::new(&mut canvas, &brief_head(entry), text, &self.patterns, place);
         reading.brief = Some(Brief::Shown(Box::new(pages)));
         self.paint(now, picture, fonts);
-        vec![if is_new { self.full(picture) } else { self.turn(picture) }]
+        vec![self.full(picture)]
     }
 
-    /// A brief's request is over: marks the article where it is written, and shows it, or why there is none, on the page that waits for it.
-    fn briefed(
-        &mut self,
-        path: &str,
-        outcome: Result<&str, &str>,
-        now: &Now,
-        picture: &mut Picture,
-        fonts: &Fonts,
-    ) -> Vec<Step> {
-        let kept = library::brief_path(path);
-        let mut steps = Vec::new();
-        if outcome.is_ok() {
-            self.briefs.extend(kept.clone());
-            self.index.entries.iter_mut().filter(|entry| entry.path == path).for_each(|entry| entry.has_brief = true);
-            steps.push(Step::Write(library::INDEX.into(), self.index.write()));
-        }
-        let is_resting = self.dozing_from.is_some() || self.is_delivering;
-        let is_waiting = |reading: &Reading| {
-            let is_its = self.index.entries.get(reading.at).is_some_and(|entry| entry.path == path);
-            is_its && matches!(reading.brief, Some(Brief::Missing { is_writing: true, .. }))
-        };
-        let is_seen = !is_resting && reading_of(&mut self.screen).is_some_and(|reading| is_waiting(reading));
-        match outcome {
-            Ok(_) if is_seen => {
-                self.awaiting = Awaiting::Brief;
-                steps.extend(kept.map(Step::Read));
-            }
-            Err(cause) if is_seen => steps.extend(self.offer(Some(cause.into()), false, now, picture, fonts)),
-            // Under the sleep screen and the settings nothing is painted: what comes after them is the article, or why its brief is not there.
-            outcome => {
-                let mut readings = self.below.iter_mut().chain([&mut self.screen]).filter_map(reading_of);
-                if let Some(reading) = readings.find(|reading| is_waiting(reading)) {
-                    let missing = |cause: &str| Brief::Missing {
-                        cause: Some(cause.into()),
-                        is_writing: false,
-                        painted: Offer::default(),
-                    };
-                    reading.brief = outcome.err().map(missing);
-                }
-            }
-        }
-        if core::mem::take(&mut self.is_delivering) {
-            steps.extend(self.rest(now));
-        }
-        steps
-    }
-
-    /// Shows the screen the Kindle went to sleep on, and fetches where the edition's time has passed without a fetch.
+    /// Shows the screen the Kindle went to sleep on, a list with all that came since, and fetches where the edition's time has passed without a fetch.
     fn wake(&mut self, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
         (self.dozing_from, self.is_delivering, self.alarm) = (None, false, None);
         (self.idle_from, self.edition_at) = (now.up, Some(self.next_edition(now)));
         self.tracker = Tracker::new(self.width);
+        let due = self.due(now);
+        let came = self.screen.list().map_or_else(Vec::new, |page| self.facts(0).openable(page));
+        if came.iter().any(|key| !self.shown.contains(key)) {
+            self.show_new();
+        }
         self.paint(now, picture, fonts);
         let mut steps =
             vec![Step::Log("wake".into()), Step::Light(self.settings.light), self.full(picture), Step::ReadSupply];
-        steps.extend(self.due(now));
+        steps.extend(self.arrive(now, picture, fonts));
+        steps.extend(due);
         steps
     }
 
@@ -1370,16 +1471,22 @@ impl View {
     fn deliver(&mut self) -> Vec<Step> {
         (self.dozing_from, self.is_delivering, self.alarm) = (None, true, None);
         let mut steps = vec![Step::Log("edition due".into())];
-        steps.extend(self.run(Job::Fetch));
+        steps.extend(self.run(EDITION));
         steps
     }
 
-    /// Shows the sleep screen and puts the Kindle to rest.
+    /// Shows the sleep screen and puts the Kindle to rest; what only the open list waits for is given up.
     fn sleep(&mut self, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
         (self.panel, self.edition_at) = (None, None);
         let mut canvas = Canvas { picture, fonts, look: &self.look };
         (self.look.art)(&mut canvas);
         let mut steps = self.kept();
+        let lists = self.running.iter().filter_map(|job| match job {
+            Job::Fetch(order @ Order::List { .. }) => Some(order.clone()),
+            _ => None,
+        });
+        let lists: Vec<Order> = lists.collect();
+        steps.extend(lists.into_iter().map(|order| self.stop(order)));
         steps.extend([self.full(picture), Step::Light(0)]);
         steps.extend(self.rest(now));
         steps
@@ -1387,9 +1494,9 @@ impl View {
 
     /// The steps that suspend the Kindle under its sleep screen with the alarm set for the next edition; what runs on the network is waited for.
     fn rest(&mut self, now: &Now) -> Vec<Step> {
-        if self.running.is_some() {
+        if self.is_online {
             self.is_delivering = true;
-            return vec![Step::Log("sleep once the network is free".into())];
+            return vec![Step::Log("sleep once the network is quiet".into())];
         }
         let alarm = self.next_edition(now);
         self.alarm = Some(alarm);
@@ -1424,23 +1531,9 @@ fn turn_of<'a>(menu: &'a mut Menu, front: &'a mut [usize; 2], section: Section) 
     if menu.page == Page::Front { &mut front[section as usize] } else { &mut menu.turn }
 }
 
-/// What an input makes of the page of a brief that is not there.
-fn offered(page: &Offer, input: Input) -> Move {
-    let [back, action] = page.foot;
-    match input {
-        Input::Gesture(Gesture::Tap(at)) if contains(&back, at) => Move::Left,
-        Input::Gesture(Gesture::Tap(at)) if contains(&action, at) => Move::Pressed,
-        _ => Move::Nothing,
-    }
-}
-
 /// The step that shows the menu's part of the screen anew, where the menu comes or goes.
 fn over(panel: Panel) -> Step {
     Step::Show(Refresh { area: panel.area, waveform: Waveform::Gc16, is_full: true })
-}
-
-fn contains(area: &Rect, at: Point) -> bool {
-    (area.left..area.right()).contains(&at.x) && (area.top..area.bottom()).contains(&at.y)
 }
 
 #[cfg(test)]
@@ -1448,6 +1541,7 @@ mod tests {
     use super::*;
     use crate::domain::settings::SIZE_NAMES;
     use crate::gfx::WHITE;
+    use crate::input::touch::Point;
 
     const BATTERY: &str = "POWER_SUPPLY_VOLTAGE_NOW=4318\nPOWER_SUPPLY_CAPACITY=99\n";
     /// 2026-12-15 16:41:01 UTC.
@@ -1458,11 +1552,11 @@ mod tests {
     const LEAD: &str = "library/aeon/2026-12-14-a.lead.png";
     const KEPT_BRIEF: &str = "library/aeon/2026-12-14-a.brief.md";
     const SHELF: &str = "state/archive/tetw-org-menu";
-    const FETCH: Step = Step::Work(Job::Fetch);
-    const FETCHED: Happening = Happening::Worked { job: &Job::Fetch, outcome: Ok("") };
-    /// Places on the panel: the top band, the front page's first article under the name of its group, and the two ends of the foot.
+    const NEWS: &str = "state/archive/news-ycombinator-com-news";
+    const FETCH: Step = Step::Work(EDITION);
+    const FETCHED: Happening = Happening::Worked { job: &EDITION, outcome: Ok("") };
+    /// Places on the panel: the top band, and the two ends of the foot, at the left of which a step back begins.
     const TOP: (i32, i32) = (500, 40);
-    const FIRST: (i32, i32) = (500, 260);
     const LEFT: (i32, i32) = (60, 1400);
     const RIGHT: (i32, i32) = (1000, 1400);
 
@@ -1486,17 +1580,23 @@ mod tests {
 
         /// The front page over a library of so many articles.
         fn with_library(count: usize) -> Self {
-            let entry = |number: usize| Entry {
-                path: format!("library/aeon/2026-12-14-{number}.md"),
-                source: "aeon".into(),
-                key: format!("aeon.co/{number}"),
-                ..Entry::default()
-            };
-            let index = Index { entries: (0..count).map(entry).collect() };
-            let files: Vec<String> = index.entries.iter().map(|entry| entry.path.clone()).collect();
-            let mut bench = Self::on(&index.write(), EVENING);
-            bench.feed(Happening::Listed(&files), EVENING, 0);
+            let mut bench = Self::new();
+            bench.come_in(count);
             bench
+        }
+
+        /// The library holds so many articles of Aeon's by now.
+        fn come_in(&mut self, count: usize) -> Vec<Step> {
+            let path = |number: usize| format!("library/aeon/2026-12-14-{number}.md");
+            let files: Vec<String> = (0..count).map(path).collect();
+            let asked = self.feed(Happening::Listed(&files), EVENING, 0);
+            let missing = asked.iter().filter_map(|step| if let Step::Read(path) = step { Some(path) } else { None });
+            let mut steps = Vec::new();
+            for path in missing {
+                let file = format!("---\ntitle: {path}\nsource: aeon\nurl: https://aeon.co/{path}\n---\n\nText.\n");
+                steps = self.loaded(path, &file);
+            }
+            steps
         }
 
         fn feed(&mut self, happening: Happening, seconds: i64, up: u64) -> Vec<Step> {
@@ -1522,7 +1622,7 @@ mod tests {
                 [Step::Read(PATH.into())],
                 "the article the index lacks"
             );
-            let steps = bench.feed(Happening::Loaded { path: PATH, bytes: file.as_bytes() }, EVENING, 0);
+            let steps = bench.loaded(PATH, &file);
             assert!(
                 matches!(steps.as_slice(), [Step::Write(path, index), Step::Show(_)] if path == library::INDEX && index.contains("A Piece"))
             );
@@ -1532,8 +1632,8 @@ mod tests {
         /// The same, its article opened.
         fn reading() -> Self {
             let (mut bench, file) = Self::with_article("");
-            bench.tap(FIRST);
-            bench.feed(Happening::Loaded { path: PATH, bytes: file.as_bytes() }, EVENING, 0);
+            bench.choose(&Act::Read(0));
+            bench.loaded(PATH, &file);
             bench
         }
 
@@ -1551,7 +1651,19 @@ mod tests {
 
         /// Taps the middle of an area.
         fn press(&mut self, area: &Rect) -> Vec<Step> {
+            assert!(!area.is_empty(), "there is something to tap");
             self.tap((area.left + area.width / 2, area.top + area.height / 2))
+        }
+
+        /// Taps what the row of state offers.
+        fn press_status(&mut self) -> Vec<Step> {
+            let area = self.view.taps().status;
+            self.press(&area)
+        }
+
+        fn go_home(&mut self) -> Vec<Step> {
+            let area = self.view.taps().home;
+            self.press(&area)
         }
 
         fn key(&mut self, key: Key) -> Vec<Step> {
@@ -1580,7 +1692,7 @@ mod tests {
             let reads = [Step::Read(wpa::SECRETS.into()), Step::Read(edition::FEEDS.into()), Step::ReadStorage];
             let asked: Vec<Step> = asked.into_iter().filter(|step| reads.contains(step)).collect();
             assert_eq!(asked, reads, "what the settings tell of is asked for");
-            self.feed(Happening::Loaded { path: wpa::SECRETS, bytes: b"Home\tcorrect horse\n" }, EVENING, 0);
+            self.loaded(wpa::SECRETS, "Home\tcorrect horse\n");
             let shown = self.feed(Happening::Storage { free: 1, total: 2 }, EVENING, 0);
             assert_eq!(shown, [whole(&self.picture, Waveform::Gc16, true)], "and they are shown once it has come");
             assert!(self.view.panel.is_none() && self.page() == Some(&Page::Root));
@@ -1591,6 +1703,10 @@ mod tests {
             bench.feed(Happening::Listed(&[]), EVENING, 0);
             bench.open_settings();
             bench
+        }
+
+        fn acts(&self) -> &[Act] {
+            if let Screen::Menu(menu) = &self.view.screen { &menu.acts } else { &[] }
         }
 
         /// Taps the row of the open page that asks for this.
@@ -1605,18 +1721,38 @@ mod tests {
             if let Screen::Menu(menu) = &self.view.screen { Some(&menu.page) } else { None }
         }
 
+        /// What the row of state of the open page says.
+        fn status(&self) -> String {
+            let page = self.page().expect("a page of rows is open");
+            page.status(&self.view.facts(EVENING)).map_or(String::new(), |status| status.told)
+        }
+
         fn loaded(&mut self, path: &str, text: &str) -> Vec<Step> {
             self.feed(Happening::Loaded { path, bytes: text.as_bytes() }, EVENING, 0)
         }
 
         /// An interface whose archive is open at its first shelf, which holds these lines, on a library of one article.
-        fn at_archive(lines: &str) -> (Self, String) {
+        fn at_archive(source: Source, path: &str, lines: &str) -> (Self, String, Vec<Step>) {
             let (mut bench, file) = Self::with_article("url: https://aeon.co/essays/a\n");
             bench.tap(RIGHT);
-            let asked = bench.choose(&Act::Open(typewriter()));
-            assert_eq!(asked[1], Step::Read(SHELF.into()), "the shelf as it is kept");
-            bench.loaded(SHELF, lines);
-            (bench, file)
+            let asked = bench.choose(&Act::Open(Page::archive(source)));
+            assert_eq!(asked[1], Step::Read(path.into()), "the shelf as it is kept");
+            let steps = bench.loaded(path, lines);
+            (bench, file, steps)
+        }
+
+        /// A story has come: its article is listed and read into the index.
+        fn bring(&mut self, name: &str) -> Vec<Step> {
+            let told = self.feed(Happening::Told, EVENING, 0);
+            assert_eq!(told.last(), Some(&Step::List), "what came is looked for");
+            let path = format!("library/hackernews/2026-12-15-{name}.md");
+            let mut files: Vec<String> = self.view.index.entries.iter().map(|entry| entry.path.clone()).collect();
+            files.push(path.clone());
+            self.feed(Happening::Listed(&files), EVENING, 0);
+            self.loaded(
+                &path,
+                &format!("---\ntitle: {name}\nsource: hackernews\nurl: https://example.org/{name}\n---\n\nText.\n"),
+            )
         }
     }
 
@@ -1624,16 +1760,19 @@ mod tests {
         Page::archive(Source::Typewriter)
     }
 
-    /// The file of a shelf with these lines, each a title, an author, an address, and whether it is a shelf.
-    fn shelf(lines: &[(&str, &str, &str, bool)]) -> String {
-        let line = |(title, author, url, is_shelf): &(&str, &str, &str, bool)| Line {
+    fn list(source: Source, is_new: bool) -> Order {
+        Order::List { url: Page::archive(source).shelf().expect("a shelf").into(), is_new }
+    }
+
+    /// The file of a shelf with these lines, each a title and an address, that came at a moment.
+    fn shelf(fetched: i64, lines: &[(&str, &str)]) -> String {
+        let line = |(title, url): &(&str, &str)| Line {
             title: (*title).into(),
-            author: (*author).into(),
             url: (*url).into(),
-            is_shelf: *is_shelf,
+            is_shelf: url.contains("tetw.org"),
             ..Line::default()
         };
-        Shelf { lines: lines.iter().map(line).collect() }.write()
+        Shelf { fetched, lines: lines.iter().map(line).collect() }.write()
     }
 
     fn whole(picture: &Picture, waveform: Waveform, is_full: bool) -> Step {
@@ -1654,18 +1793,42 @@ mod tests {
         );
         let steps = bench.feed(Happening::Listed(&[]), EVENING, 0);
         let shown = whole(&bench.picture, Waveform::Gc16, true);
-        assert_eq!(
-            steps,
-            [Step::Write(library::INDEX.into(), String::new()), shown],
-            "an empty library shows an empty front page"
-        );
+        assert_eq!(steps, [Step::Write(library::INDEX.into(), String::new()), shown], "an empty library too is shown");
+        assert_eq!(bench.status(), "No articles yet");
         let mut late = Bench::on("", EVENING - 86_400);
         late.feed(Happening::Started, EVENING, 0);
         let begun = late.feed(Happening::Listed(&[]), EVENING, 0);
         assert_eq!(begun.last(), Some(&FETCH), "an edition that is due is fetched once the index knows what is kept");
-        late.worked(Job::Fetch, Ok(""), EVENING);
+        assert_eq!(late.status(), "Fetching new articles, 0 so far", "which the page says from the first");
+        late.worked(EDITION, Err("No Wi-Fi network in reach."), EVENING);
         let again = late.feed(Happening::Listed(&[]), EVENING, 0);
         assert!(!again.contains(&FETCH), "one that reached no network is not tried on and on");
+        assert_eq!(late.status(), "No Wi-Fi network in reach.");
+        assert!(late.press_status().contains(&FETCH), "but when the reader says so");
+    }
+
+    #[test]
+    fn empty_page_fills_and_then_stands_still() {
+        let mut bench = Bench::new();
+        bench.feed(Happening::Listed(&[]), EVENING, 0);
+        assert_eq!(bench.press_status().last(), Some(&Step::ReadSupply));
+        assert_eq!(bench.view.running, [EDITION], "the empty page offers the fetch itself");
+        let shown = bench.come_in(1);
+        assert!(matches!(shown.last(), Some(Step::Show(refresh)) if !refresh.is_full), "an article shows as it comes");
+        assert_eq!((bench.acts().len(), bench.status().as_str()), (1, "Fetching new articles, 1 so far"));
+        bench.come_in(60);
+        let full = bench.acts().len();
+        let Screen::Menu(menu) = &bench.view.screen else { panic!("the front page") };
+        assert!(full > 1 && menu.painted.pages == 1, "{full} rows on one page");
+        assert_eq!(bench.status(), format!("{} new", 60 - full), "the rest waits");
+        let before = bench.view.shown.clone();
+        bench.come_in(61);
+        assert_eq!(bench.view.shown, before, "and nothing moves");
+        let shown = bench.press_status();
+        assert_eq!(shown[1], whole(&bench.picture, Waveform::Reagl, false));
+        assert_eq!((bench.acts().len(), bench.status().as_str()), (61, "Fetching new articles, 61 so far"));
+        assert!(bench.press_status().contains(&Step::Stop(Order::Edition)), "which can be stopped");
+        assert!(bench.view.running.is_empty());
     }
 
     #[test]
@@ -1681,14 +1844,11 @@ mod tests {
         assert_eq!(state(&bench), (Section::Archives, [2, 0]));
         bench.tap(LEFT);
         assert_eq!(state(&bench), (Section::Magazines, [2, 0]), "back on the page that was left");
+        bench.come_in(63);
+        assert_eq!((state(&bench).1, bench.status().as_str()), ([2, 0], "3 new"), "what comes moves nothing");
         bench.tap(LEFT);
         assert_eq!(state(&bench), (Section::Magazines, [0, 0]), "the open one's name leads to its first page");
-        bench.key(Key::Next);
-        let edition = |kept| Edition { fetched: EVENING, kept, ..Edition::default() }.write();
-        bench.loaded(edition::LAST, &edition(0));
-        assert_eq!(bench.view.front_turns, [1, 0], "a fetch without anything new moves nothing");
-        bench.loaded(edition::LAST, &edition(3));
-        assert_eq!(bench.view.front_turns, [0, 0], "new articles are shown first");
+        assert_eq!(bench.acts().len(), 63, "with all that came");
     }
 
     #[test]
@@ -1712,55 +1872,114 @@ mod tests {
     }
 
     #[test]
+    fn home_is_one_tap_from_everywhere() {
+        let mut bench = Bench::reading();
+        bench.tap((900, 700));
+        bench.open_settings();
+        bench.choose(&Act::Open(Page::Theme));
+        let home = bench.go_home();
+        assert_eq!(home[1], whole(&bench.picture, Waveform::Gc16, true));
+        assert_eq!((bench.page(), bench.view.below.len()), (Some(&Page::Front), 0), "past all that lay between");
+        assert!(matches!(bench.view.index.entries[0].progress, Progress::Begun(..)), "the article keeps its place");
+
+        let mut bench = Bench::offered();
+        let home = bench.go_home();
+        assert!(matches!(&home[1], Step::Write(path, _) if path == library::INDEX), "which is written down: {home:?}");
+        assert_eq!(bench.page(), Some(&Page::Front));
+
+        let order = list(Source::HackerNews, true);
+        let (mut bench, ..) = Bench::at_archive(Source::HackerNews, NEWS, "");
+        assert_eq!(bench.view.running, [Job::Fetch(order.clone())]);
+        assert!(bench.go_home().contains(&Step::Stop(order)), "a list that is left is not fetched on");
+        assert!(bench.view.running.is_empty());
+    }
+
+    #[test]
     fn archive_is_browsed_and_read() {
-        let lines = shelf(&[
-            ("Kept", "A. Writer", "https://aeon.co/essays/a", false),
-            ("New", "B. Writer", "https://example.org/new", false),
-            ("Clocks", "", "https://tetw.org/Clocks", true),
-        ]);
-        let lines = lines.as_str();
-        let (mut bench, file) = Bench::at_archive(lines);
+        let lines = [
+            ("Kept", "https://aeon.co/essays/a"),
+            ("New", "https://example.org/new"),
+            ("Clocks", "https://tetw.org/Clocks"),
+        ];
+        let lines = shelf(EVENING, &lines);
+        let (mut bench, file, steps) = Bench::at_archive(Source::Typewriter, SHELF, &lines);
+        let order = list(Source::Typewriter, false);
+        assert_eq!(steps.last(), Some(&Step::Work(Job::Fetch(order.clone()))), "what is missing is fetched");
+        assert_eq!(bench.acts().len(), 2, "and no line that does not open is shown");
         assert_eq!(bench.choose(&Act::Read(0))[1], Step::Read(PATH.into()), "a kept article is opened at once");
         bench.loaded(PATH, &file);
         assert!(matches!(bench.view.screen, Screen::Article(_)));
+        assert_eq!(bench.view.running.len(), 1, "the list is fetched on under it");
         bench.tap(LEFT);
         assert_eq!(bench.page(), Some(&typewriter()), "and left for the shelf it was opened from");
+        bench.bring("new");
+        assert_eq!(bench.acts().len(), 3, "a story stands in the list once it is here");
 
-        let shelf = Shelf::parse(lines);
-        let piece = Job::Piece(Source::Typewriter, shelf.lines[1].clone());
-        let asked = bench.choose(&Act::Run(piece.clone()));
-        assert_eq!(asked[2], Step::Work(piece.clone()), "another is fetched");
-        bench.worked(piece.clone(), Err("example.org refused with 403."), EVENING);
-        assert_eq!(bench.page(), Some(&typewriter()), "one that does not come leaves the shelf as it is");
-        bench.choose(&Act::Run(piece.clone()));
-        let steps = bench.worked(piece, Ok("example.org/new"), EVENING);
-        assert_eq!(steps, [Step::Read(edition::FEEDS.into()), Step::List]);
-        let new = "library/tetw/2026-12-15-new.md";
-        bench.feed(Happening::Listed(&[new.into(), PATH.into()]), EVENING, 0);
-        let file = "---\ntitle: New\nsource: tetw\npublished: 1996-12-01\nurl: https://example.org/new\n---\n\nText.\n";
-        let steps = bench.loaded(new, file);
-        assert_eq!(steps.last(), Some(&Step::Read(new.into())), "one that comes is opened");
-
-        let (mut bench, _) = Bench::at_archive("");
-        let menu = Job::Shelf("https://tetw.org/menu".into());
-        assert_eq!(bench.view.running, Some(menu.clone()), "a shelf that was never kept is asked of the archive");
-        bench.worked(menu, Ok(lines), EVENING);
         let further = [("The Electric Typewriter", "https://tetw.org/menu"), ("Clocks", "https://tetw.org/Clocks")];
         let further = Page::Shelf(further.map(|(title, url)| (title.into(), url.into())).into());
         let steps = bench.choose(&Act::Open(further));
         assert_eq!(steps[1], Step::Read("state/archive/tetw-org-clocks".into()));
-        bench.loaded("state/archive/tetw-org-clocks", lines);
+        let steps = bench.loaded("state/archive/tetw-org-clocks", "");
+        assert_eq!(steps[0], Step::Stop(order), "one list at a time");
+        let asked = Order::List { url: "https://tetw.org/Clocks".into(), is_new: true };
+        assert_eq!(steps.last(), Some(&Step::Work(Job::Fetch(asked))), "a shelf that was never kept is asked for");
         assert_eq!(bench.tap(LEFT)[1], Step::Read(SHELF.into()), "a step back is the shelf before");
-        bench.loaded(SHELF, lines);
+        bench.loaded(SHELF, &lines);
         bench.tap(LEFT);
         assert_eq!((bench.page(), bench.view.settings.section), (Some(&Page::Front), Section::Archives));
     }
 
     #[test]
+    fn text_that_is_tapped_opens_at_once_and_comes() {
+        let url = "http://textfiles.com/stories/a.txt";
+        let path = "state/archive/textfiles-com-directory-html";
+        let lines = shelf(EVENING, &[("A Text", url)]);
+        let opened = || {
+            let (mut bench, ..) = Bench::at_archive(Source::TextFiles, path, &lines);
+            let act = bench.acts()[0].clone();
+            let Act::Await(source, line) = &act else { panic!("a text that is not here: {act:?}") };
+            let job = Job::Fetch(Order::Piece(*source, line.clone()));
+            let steps = bench.choose(&act);
+            let shown = whole(&bench.picture, Waveform::Gc16, true);
+            assert_eq!(steps[1..3], [shown, Step::Work(job.clone())], "its page is there before it");
+            (bench, job)
+        };
+        let new = "library/textfiles/2026-12-15-a-text.md";
+        let file = format!("---\ntitle: A Text\nsource: textfiles\nurl: {url}\n---\n\nText.\n");
+        let come = |bench: &mut Bench| {
+            bench.feed(Happening::Listed(&[new.into(), PATH.into()]), EVENING, 0);
+            bench.loaded(new, &file);
+        };
+        let (mut bench, job) = opened();
+        come(&mut bench);
+        assert_eq!(bench.worked(job.clone(), Ok("textfiles.com/stories/a.txt"), EVENING), [Step::Read(new.into())]);
+        bench.loaded(new, &file);
+        assert!(matches!(bench.view.screen, Screen::Article(_)), "the text takes its page's place");
+        bench.tap(LEFT);
+        assert_eq!(bench.page(), Some(&Page::archive(Source::TextFiles)));
+
+        let (mut bench, job) = opened();
+        let why = bench.worked(job.clone(), Err("textfiles.com did not answer."), EVENING);
+        assert!(matches!(why.as_slice(), [Step::Show(refresh)] if !refresh.is_full), "the page says why: {why:?}");
+        assert!(bench.press_status().contains(&Step::Work(job.clone())), "and offers another try");
+        bench.tap(LEFT);
+        come(&mut bench);
+        assert_eq!(bench.worked(job, Ok("textfiles.com/stories/a.txt"), EVENING), [], "what was left opens nothing");
+        assert_eq!(bench.page(), Some(&Page::archive(Source::TextFiles)));
+
+        let (mut bench, job) = opened();
+        bench.press_power(EVENING, 0);
+        come(&mut bench);
+        assert_eq!(bench.worked(job, Ok(""), EVENING), [], "nor does it under the sleep screen");
+        let woken = bench.press_power(EVENING, 0);
+        assert_eq!(woken.last(), Some(&Step::Read(new.into())), "but when the Kindle wakes");
+    }
+
+    #[test]
     fn shelf_is_left_and_come_back_to_at_its_page() {
         let urls: Vec<String> = (0..150).map(|number| format!("https://tetw.org/{number}")).collect();
-        let lines = shelf(&urls.iter().map(|url| ("Piece", "", url.as_str(), true)).collect::<Vec<_>>());
-        let (mut bench, _) = Bench::at_archive(&lines);
+        let lines = shelf(EVENING, &urls.iter().map(|url| ("Piece", url.as_str())).collect::<Vec<_>>());
+        let (mut bench, ..) = Bench::at_archive(Source::Typewriter, SHELF, &lines);
         (0..2).for_each(|_| drop(bench.key(Key::Next)));
         let Screen::Menu(menu) = &bench.view.screen else { panic!("the shelf is open") };
         let (turn, first) = (menu.turn, menu.acts[menu.painted.rows[0].1].clone());
@@ -1776,35 +1995,52 @@ mod tests {
     }
 
     #[test]
-    fn live_list_is_asked_for_each_time() {
-        let (mut bench, _) = Bench::with_article("");
-        bench.tap(RIGHT);
-        let path = "state/archive/news-ycombinator-com-news";
-        let asked = bench.choose(&Act::Open(Page::archive(Source::HackerNews)));
-        assert_eq!(asked[1], Step::Read(path.into()), "Hacker News opens at its stories");
-        let lines = shelf(&[("A Story", "", "https://example.org/a", false)]);
-        let job = Job::Shelf("https://news.ycombinator.com/news".into());
-        let steps = bench.loaded(path, &lines);
-        assert!(matches!(steps.as_slice(), [Step::Show(_), Step::Work(asked)] if *asked == job), "{steps:?}");
-        let Screen::Menu(menu) = &bench.view.screen else { panic!("the list is open") };
-        assert_eq!(menu.painted.rows.len(), 1, "what was kept of it is shown until the new one comes");
-        bench.worked(job, Err("Hacker News did not answer."), EVENING);
-        let Screen::Menu(menu) = &bench.view.screen else { panic!("the list is open") };
-        assert_eq!((menu.painted.rows.len(), menu.cause.is_some()), (1, true), "and stays where none does, with why");
+    fn live_list_is_followed_by_the_new_one() {
+        // A page of threads, which open without being here, and above them a story that is still to come.
+        let threads = |count: usize| {
+            (0..count).map(|number| ("Why?".into(), format!("https://news.ycombinator.com/item?id={number}")))
+        };
+        let file = |fetched: i64, first: &[&str], count: usize| {
+            let stories = first.iter().map(|name| (String::from(*name), format!("https://example.org/{name}")));
+            let lines: Vec<(String, String)> = stories.chain(threads(count)).collect();
+            shelf(fetched, &lines.iter().map(|(title, url)| (title.as_str(), url.as_str())).collect::<Vec<_>>())
+        };
+        let job = Job::Fetch(list(Source::HackerNews, true));
+        let come = |bench: &mut Bench, lines: &str| {
+            assert!(bench.feed(Happening::Told, EVENING, 0).contains(&Step::Read(NEWS.into())));
+            bench.loaded(NEWS, lines);
+            bench.feed(Happening::Listed(&[PATH.into()]), EVENING, 0);
+        };
+        let (mut bench, _, steps) = Bench::at_archive(Source::HackerNews, NEWS, &file(EVENING - 600, &["gone"], 1));
+        assert_eq!(steps.last(), Some(&Step::Work(job.clone())), "what was kept is shown, and the list asked for");
+        assert_eq!(bench.acts().len(), 1);
+        come(&mut bench, &file(EVENING, &["b", "c"], 1));
+        assert_eq!((bench.acts().len(), bench.status().as_str()), (1, "Fetching stories, 0 of 2"));
+        bench.bring("b");
+        assert_eq!((bench.acts().len(), bench.status().as_str()), (2, "Fetching stories, 0 of 2"));
+        assert!(matches!(bench.acts(), [Act::Await(..), Act::Read(_)]), "a new story fills a page that has room");
+
+        let (mut bench, ..) = Bench::at_archive(Source::HackerNews, NEWS, &file(EVENING - 600, &[], 30));
+        come(&mut bench, &file(EVENING, &["b"], 30));
+        bench.bring("b");
+        assert_eq!((bench.acts().len(), bench.status().as_str()), (30, "1 new"), "where that is full it waits");
+        bench.press_status();
+        assert_eq!(bench.acts().len(), 31);
+        assert!(matches!(bench.acts()[0], Act::Read(_)), "to be shown at its place in the new list");
+        bench.worked(job.clone(), Err("news.ycombinator.com did not answer."), EVENING);
+        assert_eq!((bench.acts().len(), bench.status().as_str()), (31, "news.ycombinator.com did not answer."));
+        assert!(bench.press_status().contains(&Step::Work(job)), "and can be tried again");
         let lists = bench.tap(RIGHT);
-        assert!(matches!(lists[1], Step::Show(_)), "its other lists are known without asking: {lists:?}");
+        assert!(matches!(lists[2], Step::Show(_)), "its other lists are known without asking: {lists:?}");
         assert_eq!(bench.page().and_then(Page::shelf), Some("https://news.ycombinator.com/"));
     }
 
     #[test]
     fn article_opens_turns_and_is_left() {
         let (mut bench, file) = Bench::with_article("");
-        assert_eq!(
-            bench.tap(FIRST),
-            [Step::Log("tap 500 260".into()), Step::Read(PATH.into()), Step::ReadSupply],
-            "a tap on its line asks for the article"
-        );
-        let opened = bench.feed(Happening::Loaded { path: PATH, bytes: file.as_bytes() }, EVENING, 0);
+        let asked = bench.choose(&Act::Read(0));
+        assert_eq!(asked[1..], [Step::Read(PATH.into()), Step::ReadSupply], "a tap on its line asks for the article");
+        let opened = bench.loaded(PATH, &file);
         assert_eq!(opened, [whole(&bench.picture, Waveform::Gc16, true)], "it opens as a new screen");
         let turned = whole(&bench.picture, Waveform::Reagl, false);
         assert_eq!(bench.tap((900, 700))[1], turned, "a tap on the right turns the page without a flash");
@@ -1828,8 +2064,8 @@ mod tests {
     #[test]
     fn lead_picture_heads_the_first_page() {
         let (mut bench, file) = Bench::with_article("image: 2026-12-14-a.jpg\n");
-        bench.tap(FIRST);
-        let asked = bench.feed(Happening::Loaded { path: PATH, bytes: file.as_bytes() }, EVENING, 0);
+        bench.choose(&Act::Read(0));
+        let asked = bench.loaded(PATH, &file);
         assert_eq!(asked, [Step::Read(LEAD.into())], "an article that names an image is opened with its picture");
         let lead = png::encode(4, 2, &[0; 8]);
         let opened = bench.feed(Happening::Loaded { path: LEAD, bytes: &lead }, EVENING, 0);
@@ -1841,9 +2077,9 @@ mod tests {
         assert_eq!(bench.key(Key::Previous)[1], shown, "a turn to the picture's page drives it whole");
 
         let (mut bench, file) = Bench::with_article("image: 2026-12-14-a.jpg\n");
-        bench.tap(FIRST);
-        bench.feed(Happening::Loaded { path: PATH, bytes: file.as_bytes() }, EVENING, 0);
-        let opened = bench.feed(Happening::Loaded { path: LEAD, bytes: &[] }, EVENING, 0);
+        bench.choose(&Act::Read(0));
+        bench.loaded(PATH, &file);
+        let opened = bench.loaded(LEAD, "");
         assert_eq!(opened, [whole(&bench.picture, Waveform::Gc16, true)], "without its picture's file it opens bare");
     }
 
@@ -1852,11 +2088,7 @@ mod tests {
         let mut bench = Bench::reading();
         let shows: Vec<Step> = (0..6).map(|_| bench.tap((900, 700)).remove(1)).collect();
         let partial = whole(&bench.picture, Waveform::Reagl, false);
-        assert_eq!(
-            shows[..5],
-            [partial.clone(), partial.clone(), partial.clone(), partial.clone(), partial],
-            "five turns leave their traces"
-        );
+        assert_eq!(shows[..5], vec![partial; 5], "five turns leave their traces");
         assert_eq!(shows[5], whole(&bench.picture, Waveform::Gc16, true), "the sixth clears them");
     }
 
@@ -1884,6 +2116,20 @@ mod tests {
     }
 
     #[test]
+    fn menu_fetches_and_stops_from_every_screen() {
+        let mut bench = Bench::reading();
+        let menu = bench.menu();
+        let asked = bench.press(&menu.status);
+        assert!(asked.contains(&FETCH) && bench.view.panel.is_some(), "two taps from a text: {asked:?}");
+        let stopped = bench.press(&menu.status);
+        assert!(stopped.contains(&Step::Stop(Order::Edition)), "and the same place stops it: {stopped:?}");
+        bench.tap((500, 1000));
+        assert_eq!(bench.feed(Happening::FetchAsked, EVENING, 0), [FETCH], "a text that is read does not change");
+        let again = bench.feed(Happening::FetchAsked, EVENING, 0);
+        assert_eq!(again, [Step::Log("the fetch runs already".into())]);
+    }
+
+    #[test]
     fn squeeze_of_a_page_key_turns_one_page() {
         let mut bench = Bench::reading();
         (0..3).for_each(|_| drop(bench.tap((900, 700))));
@@ -1905,45 +2151,39 @@ mod tests {
     #[test]
     fn brief_is_asked_for_written_and_shown() {
         let mut bench = Bench::offered();
-        let asked = bench.tap(RIGHT);
-        let turned = whole(&bench.picture, Waveform::Reagl, false);
-        assert_eq!(
-            asked[1..3],
-            [turned.clone(), Step::Work(Job::Brief(PATH.into()))],
-            "the foot's word asks for the brief, and the page says that it is being written"
-        );
-        assert_eq!(bench.tap(RIGHT).len(), 2, "while it is written there is nothing to tap");
-        let steps = bench.worked(Job::Brief(PATH.into()), Ok(""), EVENING);
+        bench.feed(Happening::FetchAsked, EVENING, 0);
+        let job = Job::Brief(PATH.into());
+        let asked = bench.press_status();
+        assert!(matches!(asked[1], Step::Show(refresh) if !refresh.is_full), "the page says that it is written");
+        assert_eq!(asked[2], Step::Work(job.clone()), "whatever else runs");
+        assert!(bench.view.taps().status.is_empty(), "while it is written there is nothing to tap");
+        let steps = bench.worked(job, Ok(""), EVENING);
         let [Step::Write(_, index), Step::Read(path)] = steps.as_slice() else { panic!("the brief's file: {steps:?}") };
         assert!(Index::parse(index).entries[0].has_brief, "the article is marked");
         assert_eq!(path, KEPT_BRIEF, "and its brief is read");
         let text = "## Thesis\n\nIt holds.\n\n## Points\n\n- One.\n- Two.\n";
-        let shown = bench.feed(Happening::Loaded { path: KEPT_BRIEF, bytes: text.as_bytes() }, EVENING, 0);
-        assert_eq!(shown, [turned], "the brief takes the page's place");
         let article = whole(&bench.picture, Waveform::Gc16, true);
+        let shown = bench.loaded(KEPT_BRIEF, text);
+        assert_eq!(shown.first(), Some(&article), "the brief takes the page's place");
         assert_eq!(bench.key(Key::Next)[1], article, "a turn past the brief's last page goes back to the article");
         let again = bench.tap(RIGHT);
         assert_eq!(again[1], Step::Read(KEPT_BRIEF.into()), "a brief that is kept is read, not asked for again");
-        bench.feed(Happening::Loaded { path: KEPT_BRIEF, bytes: text.as_bytes() }, EVENING, 0);
+        bench.loaded(KEPT_BRIEF, text);
         assert_eq!(bench.tap(LEFT)[1], article, "as does the way back");
     }
 
     #[test]
-    fn brief_that_ends_under_the_settings_is_not_waited_for() {
-        for (outcome, is_article) in [(Ok(""), true), (Err("OpenAI answered 401."), false)] {
+    fn brief_that_ends_under_the_settings_is_there_after_them() {
+        for (outcome, is_written) in [(Ok(""), true), (Err("OpenAI answered 401."), false)] {
             let mut bench = Bench::offered();
-            bench.tap(RIGHT);
+            bench.press_status();
             bench.open_settings();
             let steps = bench.worked(Job::Brief(PATH.into()), outcome, EVENING);
             assert!(!steps.iter().any(|step| matches!(step, Step::Show(_) | Step::Read(_))), "{steps:?}");
-            bench.tap(LEFT);
-            let reading = reading_of(&mut bench.view.screen).expect("the article lies under the settings");
-            let is_told = matches!(&reading.brief, Some(Brief::Missing { is_writing: false, cause: Some(_), .. }));
-            assert_eq!(
-                (reading.brief.is_none(), is_told),
-                (is_article, !is_article),
-                "the article, or why there is none"
-            );
+            let left = bench.tap(LEFT);
+            assert_eq!(left.contains(&Step::Read(KEPT_BRIEF.into())), is_written, "the brief, or why there is none");
+            let Some(Act::Run(again)) = &bench.view.offer else { continue };
+            assert_eq!((again, is_written), (&Job::Brief(PATH.into()), false));
         }
     }
 
@@ -1952,9 +2192,9 @@ mod tests {
         let mut bench = Bench::new();
         bench.feed(Happening::Listed(&[String::from(PATH)]), EVENING, 0);
         let file = "---\ntitle: A Piece\nsource: aeon\npublished: 2026-12-14\nwords: 9\n---\n\nOne page of it.\n";
-        bench.feed(Happening::Loaded { path: PATH, bytes: file.as_bytes() }, EVENING, 0);
-        bench.tap(FIRST);
-        bench.feed(Happening::Loaded { path: PATH, bytes: file.as_bytes() }, EVENING, 0);
+        bench.loaded(PATH, file);
+        bench.choose(&Act::Read(0));
+        bench.loaded(PATH, file);
         let past = bench.key(Key::Next);
         let Step::Write(path, index) = &past[1] else { panic!("the index is kept: {past:?}") };
         assert_eq!((path.as_str(), Index::parse(index).entries[0].progress), (library::INDEX, Progress::Read));
@@ -1965,29 +2205,19 @@ mod tests {
     fn brief_that_fails_says_why() {
         let mut bench = Bench::offered();
         let job = Job::Brief(PATH.into());
-        bench.tap(RIGHT);
+        bench.press_status();
         let steps = bench.worked(job.clone(), Err("OpenAI answered 401."), EVENING);
-        assert_eq!(steps, [whole(&bench.picture, Waveform::Reagl, false)], "the page says why there is none");
-        let again = bench.tap(RIGHT);
+        assert!(matches!(steps.as_slice(), [Step::Show(_)]), "the page says why there is none: {steps:?}");
+        let again = bench.press_status();
         assert_eq!(again[2], Step::Work(job.clone()), "and offers another try");
 
-        let mut busy = Bench::offered();
-        busy.feed(Happening::FetchAsked, EVENING, 0);
-        let refused = busy.tap(RIGHT);
-        assert!(!refused.contains(&Step::Work(job.clone())), "while a fetch runs no brief is asked for");
-        let again = busy.feed(Happening::FetchAsked, EVENING, 0);
-        assert_eq!(again, [Step::Log("the network is in use".into())], "nor a second fetch");
-
         let mut asleep = Bench::offered();
-        asleep.tap(RIGHT);
+        asleep.press_status();
         let slept = asleep.press_power(EVENING, 0);
-        assert_eq!(slept.last(), Some(&Step::Log("sleep once the network is free".into())));
-        let steps = asleep.worked(job, Ok(""), EVENING + 30);
-        assert_eq!(
-            steps.last(),
-            Some(&Step::Suspend),
-            "a brief that ends under the sleep screen lets the Kindle sleep"
-        );
+        assert_eq!(slept.last(), Some(&Step::Log("sleep once the network is quiet".into())));
+        asleep.worked(job, Ok(""), EVENING + 30);
+        let steps = asleep.feed(Happening::Quiet, EVENING + 31, 0);
+        assert_eq!(steps.last(), Some(&Step::Suspend), "once Wi-Fi is down too the Kindle sleeps");
     }
 
     #[test]
@@ -1995,8 +2225,8 @@ mod tests {
         let mut bench = Bench::new();
         let files = [String::from(KEPT_BRIEF), String::from(PATH)];
         bench.feed(Happening::Listed(&files), EVENING, 0);
-        let file = "---\ntitle: A Piece\nsource: aeon\npublished: 2026-12-14\nwords: 9\n---\n\nText.\n";
-        let steps = bench.feed(Happening::Loaded { path: PATH, bytes: file.as_bytes() }, EVENING, 0);
+        let steps =
+            bench.loaded(PATH, "---\ntitle: A Piece\nsource: aeon\npublished: 2026-12-14\nwords: 9\n---\n\nText.\n");
         let Step::Write(_, index) = &steps[0] else { panic!("the index is kept: {steps:?}") };
         assert!(Index::parse(index).entries[0].has_brief, "an article whose brief lies beside it is marked");
     }
@@ -2026,7 +2256,8 @@ mod tests {
 
     #[test]
     fn alarm_delivers_the_edition_under_the_sleep_screen() {
-        let mut bench = Bench::new();
+        let mut bench = Bench::with_library(60);
+        bench.key(Key::Next);
         bench.press_power(EVENING, 0);
         let steps = bench.feed(Happening::Woke, MORNING - 1, 0);
         assert_eq!(
@@ -2036,20 +2267,19 @@ mod tests {
         );
         let tap = Input::Gesture(Gesture::Tap(Point { x: 500, y: 700 }));
         assert_eq!(bench.feed(Happening::Request(tap), MORNING, 0), [], "the sleep screen takes no tap");
+        let came = bench.come_in(61);
+        assert!(matches!(came.as_slice(), [Step::Write(path, _)] if path == library::INDEX), "nor shows what comes");
         let steps = bench.feed(FETCHED, MORNING + 40, 0);
-        let asked = [Step::Read(edition::LAST.into()), Step::Read(edition::FEEDS.into()), Step::List];
-        assert_eq!(steps, asked, "the fetch's end asks what it brought");
-        let edition = Edition { fetched: MORNING + 40, kept: 3, ..Edition::default() }.write();
-        bench.feed(Happening::Loaded { path: edition::LAST, bytes: edition.as_bytes() }, MORNING + 40, 0);
-        let steps = bench.feed(Happening::Listed(&[]), MORNING + 40, 0);
+        assert_eq!(steps, [Step::Read(edition::FEEDS.into()), Step::Read(edition::LAST.into())]);
+        let edition = Edition { fetched: MORNING, kept: 1, ..Edition::default() }.write();
+        bench.loaded(edition::LAST, &edition);
+        let steps = bench.feed(Happening::Quiet, MORNING + 41, 0);
         let next = MORNING + 86_400;
-        assert_eq!(
-            steps[1..],
-            [Step::Log(format!("sleep, alarm {next}")), Step::Alarm(next), Step::Suspend],
-            "and the Kindle sleeps again, until the next edition"
-        );
+        let slept = [Step::Log(format!("sleep, alarm {next}")), Step::Alarm(next), Step::Suspend];
+        assert_eq!(steps, slept, "and the Kindle sleeps again, until the next edition");
         let woken = bench.feed(Happening::Woke, MORNING + 3600, 0);
         assert_eq!(woken.last(), Some(&Step::ReadSupply), "a wake after it finds the edition in and fetches nothing");
+        assert_eq!((bench.acts().len(), bench.view.front_turns), (61, [0, 0]), "and shows it from the first page on");
     }
 
     #[test]
@@ -2058,16 +2288,9 @@ mod tests {
         bench.feed(Happening::Started, EVENING, 0);
         let early = Now { wall: Stamp { seconds: MORNING - 5, micros: 0 }, up: 0 };
         assert_eq!(bench.view.tick_in(&early), 5 * MILLISECONDS, "its time comes before the idle time's end");
-        assert_eq!(bench.feed(Happening::Tick, MORNING, 1), [FETCH], "at its time it is fetched");
+        bench.view.run(Job::Models);
+        assert_eq!(bench.feed(Happening::Tick, MORNING, 1), [FETCH], "at its time it is fetched, whatever else runs");
         assert_eq!(bench.feed(Happening::Tick, MORNING, 2), [], "once");
-
-        let mut busy = Bench::new();
-        busy.feed(Happening::Started, EVENING, 0);
-        busy.view.running = Some(Job::Models);
-        assert_eq!(busy.feed(Happening::Tick, MORNING, 1), [], "other work is not disturbed");
-        busy.worked(Job::Models, Ok(""), MORNING + 20);
-        let later = MORNING + power::IDLE_SECONDS as i64;
-        assert_eq!(busy.feed(Happening::Tick, later, 2), [FETCH], "and the edition comes after it");
     }
 
     #[test]
@@ -2078,43 +2301,48 @@ mod tests {
         bench.feed(Happening::Woke, MORNING, 0);
         let woken = bench.press_power(MORNING + 5, 0);
         assert_eq!(woken[0], Step::Log("wake".into()), "the power key ends the wait under the sleep screen");
-        bench.feed(FETCHED, MORNING + 40, 0);
-        let last = Edition { fetched: EVENING, ..Edition::default() }.write();
-        bench.feed(Happening::Loaded { path: edition::LAST, bytes: last.as_bytes() }, MORNING + 40, 0);
-        let steps = bench.feed(Happening::Listed(&[]), MORNING + 40, 0);
-        assert_eq!(steps.len(), 1, "a fetch that ends while the reader reads sends nothing to sleep");
+        bench.worked(EDITION, Err("No Wi-Fi network in reach."), MORNING + 40);
+        let quiet = bench.feed(Happening::Quiet, MORNING + 41, 0);
+        assert!(!quiet.contains(&Step::Suspend), "a fetch that ends while the reader reads sends nothing to sleep");
         let slept = bench.press_power(MORNING + 60, 0);
         assert_eq!(slept.last(), Some(&Step::Suspend));
         let woken = bench.feed(Happening::Woke, MORNING + 120, 0);
         assert_eq!(woken.last(), Some(&FETCH), "a fetch that reached no network leaves the edition due");
         let slept = bench.press_power(MORNING + 130, 0);
-        assert_eq!(
-            slept.last(),
-            Some(&Step::Log("sleep once the network is free".into())),
-            "a fetch that runs is waited for"
-        );
+        let waits = Step::Log("sleep once the network is quiet".into());
+        assert_eq!(slept.last(), Some(&waits), "a fetch that runs is waited for");
     }
 
     #[test]
-    fn fetch_brings_articles_to_the_front_page() {
+    fn work_that_was_asked_for_since_keeps_the_network() {
+        let mut bench = Bench::offered();
+        bench.feed(Happening::FetchAsked, EVENING, 0);
+        bench.feed(FETCHED, EVENING, 0);
+        bench.press_status();
+        bench.feed(Happening::Quiet, EVENING, 0);
+        let slept = bench.press_power(EVENING, 0);
+        assert!(!slept.contains(&Step::Suspend), "the quiet that was told is that before the brief");
+    }
+
+    #[test]
+    fn fetch_leaves_the_article_that_is_read() {
         let mut bench = Bench::reading();
         bench.tap((900, 700));
-        bench.feed(FETCHED, EVENING, 0);
         let files = [String::from("library/aeon/2026-12-15-b.md"), String::from(PATH)];
         assert_eq!(bench.feed(Happening::Listed(&files), EVENING, 0), [Step::Read(files[0].clone())]);
         let newer = "---\ntitle: Newer\nsource: aeon\npublished: 2026-12-15\nwords: 9\n---\n\nText.\n";
-        let steps = bench.feed(Happening::Loaded { path: &files[0], bytes: newer.as_bytes() }, EVENING, 0);
+        let steps = bench.loaded(&files[0], newer);
         assert!(matches!(steps.as_slice(), [Step::Write(path, _)] if path == library::INDEX), "an open article stays");
         let left = bench.tap(LEFT);
         let Step::Write(_, index) = &left[1] else { panic!("the index is kept: {left:?}") };
         let entries = Index::parse(index).entries;
         assert_eq!(entries[0].progress, Progress::Unread, "the newer article stands first, unread");
         assert_ne!(entries[1].progress, Progress::Unread, "and the open one keeps its own progress behind it");
+        assert_eq!(bench.status(), "1 new", "the page is as it was left");
 
         let (mut bench, _) = Bench::with_article("");
-        bench.feed(FETCHED, EVENING, 0);
         let steps = bench.feed(Happening::Listed(&[String::from(PATH)]), EVENING, 0);
-        assert_eq!(steps.len(), 1, "a fetch that brought nothing repaints nothing");
+        assert_eq!(steps.len(), 1, "a library that has not changed repaints nothing");
         let steps = bench.feed(Happening::Listed(&[]), EVENING, 0);
         assert_eq!(steps.len(), 2, "a front page whose article is gone is shown anew");
     }
@@ -2138,7 +2366,7 @@ mod tests {
         let steps = bench.feed(Happening::Tick, MORNING, idle + 20);
         assert_eq!(steps, [Step::Log("edition due".into()), FETCH], "at the alarm's time it fetches by itself");
         bench.feed(FETCHED, MORNING + 40, idle + 30);
-        let steps = bench.feed(Happening::Listed(&[]), MORNING + 40, idle + 30);
+        let steps = bench.feed(Happening::Quiet, MORNING + 40, idle + 30);
         assert_eq!(steps.last(), Some(&Step::Suspend), "and tries to sleep again");
         bench.feed(Happening::Refused, MORNING + 40, 2 * idle);
 
@@ -2165,19 +2393,22 @@ mod tests {
     }
 
     #[test]
-    fn fetch_runs_once_and_keeps_awake() {
+    fn fetch_keeps_awake_and_a_list_does_not() {
         let idle = power::IDLE_SECONDS * MILLISECONDS;
         let mut bench = Bench::new();
         assert_eq!(bench.feed(Happening::FetchAsked, EVENING, 0), [FETCH], "a fetch is started");
-        let again = bench.feed(Happening::FetchAsked, EVENING, 1);
-        assert_eq!(again, [Step::Log("the network is in use".into())], "a second is not, while the first runs");
         assert_eq!(bench.feed(Happening::Tick, EVENING, idle), [], "the idle time does not sleep a fetch");
         bench.feed(FETCHED, EVENING, idle + 5);
+        bench.feed(Happening::Quiet, EVENING, idle + 5);
         assert_eq!(
             bench.feed(Happening::Tick, EVENING, 2 * idle + 5),
             [Step::ReadSupply],
             "once it has ended the idle time counts again"
         );
+        let (mut bench, ..) = Bench::at_archive(Source::HackerNews, NEWS, "");
+        let slept = bench.press_power(EVENING, 0);
+        assert_eq!(slept[0], Step::Stop(list(Source::HackerNews, true)), "the power key gives an open list up");
+        assert_eq!(bench.feed(Happening::Quiet, EVENING, 0).last(), Some(&Step::Suspend));
     }
 
     #[test]
@@ -2207,9 +2438,9 @@ mod tests {
     fn network_is_scanned_typed_and_joined() {
         let mut bench = Bench::in_settings();
         bench.choose(&Act::Open(Page::Wifi));
-        let asked = bench.tap(RIGHT);
+        let asked = bench.press_status();
         assert_eq!(asked[2], Step::Work(Job::Scan), "the page says what it waits for, then the scan starts");
-        assert!(!bench.tap(RIGHT).contains(&Step::Work(Job::Scan)), "one scan at a time");
+        assert!(bench.view.taps().status.is_empty(), "one scan at a time");
         bench.worked(Job::Scan, Ok("head\na\t2437\t-50\t[WPA2-PSK-CCMP][ESS]\tCafe\n"), EVENING);
         assert_eq!(bench.page(), Some(&Page::Seen), "what it saw takes the page's place");
         bench.choose(&Act::Type("Cafe".into()));
@@ -2227,9 +2458,11 @@ mod tests {
         assert_eq!(joined[2], Step::Work(job.clone()));
         bench.worked(job.clone(), Err("The network did not take the Kindle in."), EVENING);
         assert_eq!((bench.page(), bench.view.networks.len()), (Some(&Page::Wifi), 1), "one that refuses is not known");
+        assert_eq!(bench.status(), "The network did not take the Kindle in.");
         let kept = bench.worked(job, Ok(""), EVENING);
         let both = "Home\tcorrect horse\nCafe\topensesame\n";
         assert_eq!(kept[0], Step::Write(wpa::SECRETS.into(), both.into()), "one that took the Kindle in is");
+        assert_eq!(bench.status(), "2 networks known");
         bench.choose(&Act::Open(Page::Known("Home".into())));
         let forgot = bench.choose(&Act::Forget("Home".into()));
         assert_eq!(forgot[1], Step::Write(wpa::SECRETS.into(), "Cafe\topensesame\n".into()), "a forgotten one is gone");
@@ -2253,23 +2486,18 @@ mod tests {
     fn fetch_runs_from_the_settings() {
         let mut bench = Bench::in_settings();
         bench.choose(&Act::Open(Page::Sources));
-        assert_eq!(bench.tap(RIGHT)[2], FETCH);
+        assert!(bench.press_status().contains(&FETCH));
         bench.feed(FETCHED, EVENING, 0);
-        let shown = bench.feed(Happening::Listed(&[]), EVENING, 0);
-        assert_eq!(
-            shown[1],
-            whole(&bench.picture, Waveform::Gc16, true),
-            "its end shows the page with what it brought"
-        );
-        bench.tap(RIGHT);
-        bench.worked(Job::Fetch, Err("No network."), EVENING);
-        bench.feed(Happening::Listed(&[]), EVENING, 0);
-        let Screen::Menu(menu) = &bench.view.screen else { panic!("the sources are open") };
-        assert_eq!(menu.cause.as_deref(), Some("No network."), "or why it brought nothing");
+        let edition = Edition { fetched: EVENING, kept: 3, failed: 1, closed: 0 }.write();
+        let shown = bench.loaded(edition::LAST, &edition);
+        assert!(matches!(shown.as_slice(), [Step::Show(_)]), "its end shows the page with what it brought: {shown:?}");
+        bench.press_status();
+        bench.worked(EDITION, Err("No Wi-Fi network in reach."), EVENING);
+        bench.loaded(edition::LAST, &edition);
+        assert_eq!(bench.status(), "No Wi-Fi network in reach.", "or why it brought nothing");
         bench.tap(LEFT);
         bench.choose(&Act::Open(Page::Theme));
-        bench.feed(FETCHED, EVENING, 0);
-        assert_eq!(bench.feed(Happening::Listed(&[]), EVENING, 0).len(), 1, "a page that tells nothing of it stays");
+        assert_eq!(bench.loaded(edition::LAST, &edition), [], "a page that tells nothing of it stays");
     }
 
     #[test]
@@ -2297,7 +2525,7 @@ mod tests {
         assert!(
             matches!(&set[3], Step::Write(path, file) if path == session::SETTINGS && file.contains("light 1023\n"))
         );
-        let dragged = bench.swipe((slider.left, 50), (1071, panel.size.top + 20));
+        let dragged = bench.swipe((slider.left, slider.top + 50), (1071, panel.size.top + 20));
         assert_eq!(
             dragged[1],
             Step::Light(power::MOST_LIGHT),

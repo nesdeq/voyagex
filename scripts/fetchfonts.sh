@@ -27,6 +27,8 @@ fetch ibmplexmono/IBMPlexMono-Bold.ttf plexmono-bold.ttf
 fetch ibmplexmono/OFL.txt plexmono.OFL.txt
 fetch jersey10/Jersey10-Regular.ttf jersey10.ttf
 fetch jersey10/OFL.txt jersey10.OFL.txt
+fetch stixtwomath/STIXTwoMath-Regular.ttf stixmath.ttf
+fetch stixtwomath/OFL.txt stixmath.OFL.txt
 
 # Ark Pixel comes in the archives of a release of github.com/TakWolf/ark-pixel-font.
 release=2026.11.10

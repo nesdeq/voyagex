@@ -22,6 +22,8 @@ pub struct Strike<'a> {
     glyphs: &'a [u8],
     kerns: &'a [u8],
     cover: &'a [u8],
+    /// The file of the strike that gives the characters this one lacks.
+    spare: Option<&'a [u8]>,
 }
 
 /// A character's picture and place: where its shape lies from the pen on the baseline, and how far the pen moves.
@@ -88,7 +90,13 @@ impl<'a> Strike<'a> {
             glyphs: file.get(HEADER_BYTES..glyphs_end)?,
             kerns: file.get(glyphs_end..kerns_end)?,
             cover: file.get(kerns_end..)?,
+            spare: None,
         })
+    }
+
+    /// The strike with another's file to take the characters from that it lacks.
+    pub fn with_spare(self, spare: Option<&'a [u8]>) -> Self {
+        Self { spare, ..self }
     }
 
     /// The size the face is set at: the height of its em in pixels.
@@ -97,6 +105,11 @@ impl<'a> Strike<'a> {
     }
 
     pub fn glyph(&self, character: char) -> Option<Glyph<'a>> {
+        self.held(character).or_else(|| Self::read(self.spare?)?.held(character))
+    }
+
+    /// The glyph of a character that the strike itself has.
+    fn held(&self, character: char) -> Option<Glyph<'a>> {
         let sought = u32::from(character);
         let count = self.glyphs.len() / GLYPH_BYTES;
         let at = partition(count, |index| le32(self.glyphs, index * GLYPH_BYTES).is_some_and(|code| code < sought));
@@ -230,6 +243,17 @@ mod tests {
         assert_eq!(rows[1], [0, 0, 255, 255, 255, 255, 255, 255], "the block's upper row, two rows above the baseline");
         assert_eq!(rows[2], [0, 0, 255, 119, 119, 119, 255, 255], "its lower row, and the bar kerned a pixel closer");
         assert_eq!(rows[3], [255; 8], "the baseline's own row is below the letters");
+    }
+
+    #[test]
+    fn spare_strike_gives_what_is_missing() {
+        let drawn =
+            |character, advance| Drawn { character, advance, left: 0, top: 0, width: 0, height: 0, cover: Vec::new() };
+        let (file, spare) = (samples::strike(), write(8, &[drawn('a', 9), drawn('d', 7)], &[]));
+        let strike = Strike::read(&file).expect("a strike's file").with_spare(Some(&spare));
+        assert_eq!(strike.glyph('d').map(|glyph| glyph.advance), Some(7));
+        assert_eq!(strike.glyph('a').map(|glyph| glyph.advance), Some(3 * PIXEL), "its own come first");
+        assert_eq!(strike.glyph('e'), None, "what neither has is missing");
     }
 
     #[test]

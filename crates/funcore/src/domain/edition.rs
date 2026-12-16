@@ -7,13 +7,16 @@ use alloc::vec::Vec;
 
 use crate::base::time::{self, Zone};
 use crate::base::{lines, text};
-use crate::domain::archive::Line;
+use crate::domain::archive::{self, Line, Shelf};
+use crate::domain::job::Job;
 use crate::domain::library::{self, Article, Index};
-use crate::domain::reader::{self, Extract};
-use crate::domain::settings::Settings;
+use crate::domain::reader::{self, Extract, Figure};
+use crate::domain::settings::{SIZES, Settings};
 use crate::domain::sources::{self, Kind, Lead, Source};
 use crate::domain::work::{NO_NETWORK, Outcome, Step, Work};
+use crate::format::markdown;
 use crate::format::rss::{self, Item};
+use crate::gfx::face::{self, TEXT_POINTS};
 use crate::net::http::{Response, Url};
 
 /// The paths in the home of what the feeds last answered with, and of what the last fetch did.
@@ -32,8 +35,12 @@ const PICK: &str = "pick";
 const KEPT: &str = "kept";
 const FAILED: &str = "failed";
 const CLOSED: &str = "closed";
+/// What the name of a picture within an article's text ends with, and that of a drawing whose words are set when it is shown.
+const PICTURE: &str = ".png";
+const DRAWING: &str = ".svg";
 /// The type servers tell a file of plain text by.
 const PLAIN: &str = "text/plain";
+const NO_LIST: &str = "The archive\u{2019}s page holds no list.";
 
 /// Whether a status refuses a page for good: every client's error but a server's want of time or of patience.
 fn is_refusal(status: u16) -> bool {
@@ -43,7 +50,7 @@ fn is_refusal(status: u16) -> bool {
 /// What the last fetch that reached a network did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Edition {
-    /// When it ended, in seconds of UTC; 0 before the first.
+    /// When it began, in seconds of UTC; 0 before the first.
     pub fetched: i64,
     /// The articles it kept, the requests that failed, and the picks whose articles are closed to the Kindle.
     pub kept: usize,
@@ -85,6 +92,13 @@ pub struct Kept {
     guids: Vec<String>,
     /// The articles it picked of others: the key of each, and that of the address it gives for it.
     picks: Vec<(String, String)>,
+}
+
+impl Kept {
+    /// Forgets what the feed last answered with, so that it is asked for its whole list again.
+    fn forget(&mut self) {
+        (self.etag, self.modified) = (String::new(), String::new());
+    }
 }
 
 /// The feeds' file: for each feed a `feed` line, then what is kept of it.
@@ -136,6 +150,11 @@ impl Feeds {
         Source::ALL.into_iter().filter(has_picked).collect()
     }
 
+    /// Whether a piece of an archive is dealt with: its article was kept, or its page holds none that can be read.
+    pub fn is_settled(&self, source: Source, line: &Line) -> bool {
+        self.0.iter().any(|feed| feed.url == source.feed() && feed.guids.contains(&line.url))
+    }
+
     /// The key of the article an address leads to, from the address's own: the one it was seen to lead to, or itself.
     pub fn article<'a>(&'a self, given: &'a str) -> &'a str {
         let picks = self.0.iter().flat_map(|feed| &feed.picks);
@@ -161,137 +180,251 @@ struct Piece {
     is_pick: bool,
 }
 
-/// An article whose page is read, at the address it has there, and whose lead image is still to come.
+/// An article whose page is read, at the address it has there, with what has come of its pictures.
 struct Draft {
     piece: Box<Piece>,
     url: Url,
     extract: Extract,
+    /// The pictures still to come, the one that is asked for first: the lead image as that of place 0, those within the text by theirs.
+    wanted: VecDeque<(usize, Url)>,
+    /// The lead image: the ending of its file, the image as it came, and as it is shown.
+    lead: Option<(&'static str, Vec<u8>, Vec<u8>)>,
+    /// The pictures within the text by their places, each with the ending of its file, and as it is shown.
+    figures: Vec<(usize, &'static str, Vec<u8>)>,
+}
+
+impl Draft {
+    /// The pixels that the picture at a place of the text is shown in across a panel of a width, at the largest size of the text.
+    fn width_at(&self, place: usize, panel: usize) -> usize {
+        let mut named = self.extract.markdown.lines().filter_map(markdown::picture);
+        let tenths = named.find(|(_, name)| name.parse() == Ok(place)).map_or(0, |(width, _)| usize::from(width));
+        let em = usize::from(face::pixels(TEXT_POINTS[SIZES - 1]));
+        if tenths == 0 { panel } else { panel.min((tenths * em).div_ceil(10)) }
+    }
 }
 
 /// What is asked of an address.
-enum Job {
+enum Want {
     Feed(Source),
+    /// An archive's list.
+    List,
     Page(Box<Piece>),
     Image(Box<Draft>),
 }
 
-impl Job {
-    fn source(&self) -> Source {
+impl Want {
+    /// The source whose article it is a part of.
+    fn owner(&self) -> Option<Source> {
         match self {
-            Self::Feed(source) => *source,
-            Self::Page(piece) => piece.source,
-            Self::Image(draft) => draft.piece.source,
+            Self::Feed(_) | Self::List => None,
+            Self::Page(piece) => Some(piece.source),
+            Self::Image(draft) => Some(draft.piece.source),
         }
     }
 }
 
-/// A fetch of an edition or of one piece: a state machine that asks for one effect at a time.
+/// What is fetched at one time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Order {
+    /// What is new in every feed.
+    Edition,
+    /// The stories of the list of an archive at this address, the list itself asked for anew or taken as it is kept.
+    List { url: String, is_new: bool },
+    /// A piece of an archive of this line.
+    Piece(Source, Line),
+}
+
+impl Order {
+    /// The address of the list it names.
+    pub fn list(&self) -> Option<&str> {
+        if let Self::List { url, .. } = self { Some(url) } else { None }
+    }
+}
+
+/// An order being filled.
+struct Run {
+    order: Order,
+    /// What is still to be asked for.
+    waiting: VecDeque<(Want, Url)>,
+    /// What it ends with as it stands: for a piece the key of its article, or why there is none.
+    made: Result<String, String>,
+    tally: Edition,
+}
+
+impl Run {
+    /// Notes why the one piece that is asked for does not come.
+    fn lacks(&mut self, why: String) {
+        if matches!(self.order, Order::Piece(..)) {
+            self.made = Err(why);
+        }
+    }
+}
+
+/// A request that is out: for which order, what is wanted, the address it has reached, and how often it was sent on.
+struct Getting {
+    order: Order,
+    want: Want,
+    url: Url,
+    hops: usize,
+}
+
+/// Fetches into the library: a state machine that asks for one effect at a time, and fills what was ordered last first, the edition last of all.
 pub struct Fetch {
     feeds: Feeds,
     zone: Zone,
-    /// The width of the panel the lead images are made ready for.
+    /// The width of the panel the pictures are made ready for.
     width: usize,
     /// The keys of the articles the library holds.
     held: Vec<String>,
+    /// What the clocks showed when they were last set; 0 where they are to be set first.
     now: i64,
-    has_joined: bool,
-    waiting: VecDeque<(Job, Url)>,
-    /// What is being got, the address it has reached, and how often it was sent on.
-    getting: Option<(Job, Url, usize)>,
-    edition: Edition,
-    /// For a fetch of one piece: the key of its article, or why there is none.
-    asked: Option<Result<String, String>>,
+    /// The orders, the first in turn last.
+    runs: Vec<Run>,
+    getting: Option<Getting>,
+    /// Whether the interface is to be told that something came.
+    has_news: bool,
 }
 
-impl Fetch {
-    /// A fetch of every feed, from the feeds' file, the settings' file and the index, for a panel of a width.
-    pub fn new(feeds: &str, settings: &str, index: &str, width: usize) -> Self {
-        let sources = Source::ALL.into_iter().filter(|source| source.kind() != Kind::Archive);
-        let jobs = sources.filter_map(|source| Some((Job::Feed(source), Url::parse(source.feed())?)));
-        Self {
-            feeds: Feeds::parse(feeds),
-            zone: Settings::parse(settings).zone(),
-            width,
-            held: Index::parse(index).entries.into_iter().map(|entry| entry.key).collect(),
-            now: 0,
-            has_joined: false,
-            waiting: jobs.collect(),
-            getting: None,
-            edition: Edition::default(),
-            asked: None,
-        }
-    }
-
-    /// A fetch of one piece of an archive, from the same.
-    pub fn piece(source: Source, line: &Line, feeds: &str, settings: &str, index: &str, width: usize) -> Self {
-        let item = Item {
-            title: line.title.clone(),
-            author: line.author.clone(),
-            link: line.url.clone(),
-            guid: line.url.clone(),
-            ..Item::default()
-        };
-        let piece =
-            Piece { source, item, publication: String::new(), published: line.published.clone(), is_pick: true };
-        let waiting = Url::parse(&line.url).map(|url| (Job::Page(Box::new(piece)), sources::reached(url)));
-        Self {
-            waiting: waiting.into_iter().collect(),
-            asked: Some(Err(NO_NETWORK.into())),
-            ..Self::new(feeds, settings, index, width)
-        }
-    }
+/// A line of an archive's list as a piece, with the address it is asked for at.
+fn of_line(source: Source, line: &Line) -> Option<(Want, Url)> {
+    let item = Item {
+        title: line.title.clone(),
+        author: line.author.clone(),
+        link: line.url.clone(),
+        guid: line.url.clone(),
+        ..Item::default()
+    };
+    let piece = Piece { source, item, publication: String::new(), published: line.published.clone(), is_pick: true };
+    Url::parse(&line.url).map(|url| (Want::Page(Box::new(piece)), sources::reached(url)))
 }
 
 impl Work for Fetch {
     fn step(&mut self, outcome: Outcome) -> Vec<Step> {
         match outcome {
             Outcome::Begun => vec![Step::Log("fetch begins".into()), Step::Join],
-            Outcome::Joined(false) => vec![Step::Log("fetch: no network".into()), Step::Leave],
-            Outcome::Joined(true) => {
-                self.has_joined = true;
-                vec![Step::Clock]
+            Outcome::Joined(true) => self.go_on(Vec::new()),
+            Outcome::Joined(false) | Outcome::Scanned(_) => {
+                let over = |run: Run| Step::Over(Job::Fetch(run.order), Err(NO_NETWORK.into()));
+                let told = [Step::Log("fetch: no network".into())];
+                told.into_iter().chain(self.runs.drain(..).map(over)).collect()
             }
             Outcome::ClockSet { is_set, now } => {
                 self.now = now;
-                let mut steps = vec![Step::Log(format!("fetch: clock {}", if is_set { "set" } else { "not set" }))];
-                steps.extend(self.next());
-                steps
-            }
-            Outcome::Got(response) => {
-                let Some((job, url, hops)) = self.getting.take() else { return self.next() };
-                let onward = response.and_then(|response| response.redirect(&url));
-                if let Some(to) = onward.filter(|to| (to.is_secure || !url.is_secure) && hops < MOST_REDIRECTS) {
-                    let step = self.get(&job, &to);
-                    self.getting = Some((job, to, hops + 1));
-                    return vec![step];
-                }
-                let mut steps = self.got(job, &url, response);
-                steps.extend(self.next());
-                steps
+                self.go_on(vec![Step::Log(format!("fetch: clock {}", if is_set { "set" } else { "not set" }))])
             }
             Outcome::Unsent => self.step(Outcome::Got(None)),
-            Outcome::Scanned(_) => vec![Step::Leave],
-            Outcome::Left { now } => {
-                let mut steps = vec![Step::Write { path: FEEDS.into(), bytes: self.feeds.write().into_bytes() }];
-                if self.has_joined && self.asked.is_none() {
-                    let edition = Edition { fetched: now, ..self.edition };
-                    steps.push(Step::Write { path: LAST.into(), bytes: edition.write().into_bytes() });
+            Outcome::Got(response) => {
+                // The answer to what was given up since is not read.
+                let Some(Getting { order, want, url, hops }) = self.getting.take() else {
+                    return self.go_on(Vec::new());
+                };
+                let onward = response.and_then(|response| response.redirect(&url));
+                if let Some(to) = onward.filter(|to| (to.is_secure || !url.is_secure) && hops < MOST_REDIRECTS) {
+                    let step = self.get(&want, &to);
+                    self.getting = Some(Getting { order, want, url: to, hops: hops + 1 });
+                    return vec![step];
                 }
-                let Edition { kept, failed, closed, .. } = self.edition;
-                steps.push(Step::Log(format!("fetch ends: {kept} kept, {failed} failed, {closed} closed")));
-                let fetched = if self.has_joined { Ok(String::new()) } else { Err(NO_NETWORK.into()) };
-                steps.push(Step::Done(self.asked.take().unwrap_or(fetched)));
-                steps
+                let Some(at) = self.runs.iter().position(|run| run.order == order) else {
+                    return self.go_on(Vec::new());
+                };
+                let mut run = self.runs.remove(at);
+                let steps = self.got(&mut run, want, &url, response);
+                self.runs.insert(at, run);
+                self.go_on(steps)
             }
+        }
+    }
+
+    fn take(&mut self, order: &Order, list: &str) -> bool {
+        if self.runs.iter().any(|run| run.order == *order) {
+            return true;
+        }
+        let waiting = match order {
+            Order::Edition => {
+                // An edition is dated by the moment it is asked for.
+                self.now = 0;
+                let sources = Source::ALL.into_iter().filter(|source| source.kind() != Kind::Archive);
+                sources.filter_map(|source| Some((Want::Feed(source), Url::parse(source.feed())?))).collect()
+            }
+            Order::List { url, is_new } => match Url::parse(url) {
+                Some(url) if *is_new => [(Want::List, url)].into(),
+                url => self.stories(url.as_ref(), &Shelf::parse(list)),
+            },
+            Order::Piece(source, line) => of_line(*source, line).into_iter().collect(),
+        };
+        let place = if *order == Order::Edition { 0 } else { self.runs.len() };
+        let (made, tally) = (Ok(String::new()), Edition::default());
+        self.runs.insert(place, Run { order: order.clone(), waiting, made, tally });
+        true
+    }
+
+    fn stop(&mut self, order: &Order) {
+        let Some(run) = self.runs.iter_mut().find(|run| run.order == *order) else { return };
+        let getting = self.getting.take_if(|getting| getting.order == *order).map(|getting| getting.want);
+        for source in run.waiting.drain(..).map(|(want, _)| want).chain(getting).filter_map(|want| want.owner()) {
+            self.feeds.of(source.feed()).forget();
         }
     }
 }
 
 impl Fetch {
-    /// The step that gets an address for a job; a feed is asked only for what is newer than what it last answered with.
-    fn get(&mut self, job: &Job, url: &Url) -> Step {
+    /// A fetch that nothing is ordered of yet, from the feeds' file, the settings' file and the index, for a panel of a width.
+    pub fn new(feeds: &str, settings: &str, index: &str, width: usize) -> Self {
+        Self {
+            feeds: Feeds::parse(feeds),
+            zone: Settings::parse(settings).zone(),
+            width,
+            held: Index::parse(index).entries.into_iter().map(|entry| entry.key).collect(),
+            now: 0,
+            runs: Vec::new(),
+            getting: None,
+            has_news: false,
+        }
+    }
+
+    /// The stories of the list of an address that are not dealt with yet, in their order.
+    fn stories(&self, url: Option<&Url>, shelf: &Shelf) -> VecDeque<(Want, Url)> {
+        let Some(source) = url.and_then(Source::of_page) else { return VecDeque::new() };
+        shelf.open(source, &self.feeds).filter_map(|line| of_line(source, line)).collect()
+    }
+
+    /// The steps that were taken, then those that follow; what came is kept and told of before anything ends.
+    fn go_on(&mut self, mut steps: Vec<Step>) -> Vec<Step> {
+        let next = self.next();
+        if core::mem::take(&mut self.has_news) {
+            steps.extend([self.kept(), Step::Tell]);
+        }
+        steps.extend(next);
+        steps
+    }
+
+    /// The steps that end an order.
+    fn finished(&self, run: Run) -> Vec<Step> {
+        let Edition { kept, failed, closed, .. } = run.tally;
+        let mut steps = vec![self.kept()];
+        if run.order == Order::Edition {
+            let edition = Edition { fetched: self.now, ..run.tally };
+            steps.push(Step::Write { path: LAST.into(), bytes: edition.write().into_bytes() });
+        }
+        steps.push(Step::Log(format!("fetch ends: {kept} kept, {failed} failed, {closed} closed")));
+        steps.push(Step::Over(Job::Fetch(run.order), run.made));
+        steps
+    }
+
+    /// The step that keeps the feeds' file; a feed with articles still to come is asked for its whole list again next time.
+    fn kept(&self) -> Step {
+        let mut feeds = self.feeds.clone();
+        let waiting = self.runs.iter().flat_map(|run| &run.waiting).map(|(want, _)| want);
+        for source in waiting.chain(self.getting.iter().map(|getting| &getting.want)).filter_map(Want::owner) {
+            feeds.of(source.feed()).forget();
+        }
+        Step::Write { path: FEEDS.into(), bytes: feeds.write().into_bytes() }
+    }
+
+    /// The step that gets an address; a feed is asked only for what is newer than what it last answered with.
+    fn get(&mut self, want: &Want, url: &Url) -> Step {
         let mut headers = Vec::new();
-        if let Job::Feed(source) = job {
+        if let Want::Feed(source) = want {
             let kept = self.feeds.of(source.feed());
             for (name, value) in [("If-None-Match", &kept.etag), ("If-Modified-Since", &kept.modified)] {
                 if !value.is_empty() {
@@ -302,22 +435,30 @@ impl Fetch {
         Step::Get { url: url.clone(), headers }
     }
 
-    /// The step that gets what waits next, past the pieces the library holds; once nothing waits, the network is left.
+    /// The steps that end the orders nothing waits for, and the one that gets what waits next, past the pieces the library holds.
     fn next(&mut self) -> Vec<Step> {
+        if self.now == 0 && !self.runs.is_empty() {
+            return vec![Step::Clock];
+        }
         let mut steps = Vec::new();
-        while let Some((job, url)) = self.waiting.pop_front() {
-            if let Job::Page(piece) = &job
+        while let Some(mut run) = self.runs.pop() {
+            let Some((want, url)) = run.waiting.pop_front() else {
+                steps.extend(self.finished(run));
+                continue;
+            };
+            if let Want::Page(piece) = &want
                 && let Some(key) = self.holds(self.feeds.article(&url.key()))
             {
                 steps.push(Step::Log(format!("fetch: {url} is kept")));
-                self.settle(piece, Some(key));
+                self.settle(&mut run, piece, Some(key));
+                self.runs.push(run);
                 continue;
             }
-            steps.push(self.get(&job, &url));
-            self.getting = Some((job, url, 0));
+            steps.push(self.get(&want, &url));
+            self.getting = Some(Getting { order: run.order.clone(), want, url, hops: 0 });
+            self.runs.push(run);
             return steps;
         }
-        steps.push(Step::Leave);
         steps
     }
 
@@ -327,26 +468,29 @@ impl Fetch {
     }
 
     /// Notes that a piece is dealt with and not asked for again: its article is the one of this key, or there is none.
-    fn settle(&mut self, piece: &Piece, key: Option<String>) {
+    fn settle(&mut self, run: &mut Run, piece: &Piece, key: Option<String>) {
+        self.has_news = true;
         let feed = self.feeds.of(piece.source.feed());
         if !feed.guids.contains(&piece.item.guid) {
             feed.guids.push(piece.item.guid.clone());
         }
         match key {
             Some(key) => {
-                let given = Url::parse(&piece.item.link).map(|url| url.key()).unwrap_or_default();
+                let given = Url::parse(&piece.item.link).map(|url| sources::reached(url).key()).unwrap_or_default();
                 let pick = (key.clone(), given);
                 if piece.is_pick && !feed.picks.contains(&pick) {
                     feed.picks.push(pick);
                 }
-                self.asked.iter_mut().for_each(|asked| *asked = Ok(key.clone()));
+                if matches!(run.order, Order::Piece(..)) {
+                    run.made = Ok(key);
+                }
             }
-            None => self.edition.closed += usize::from(piece.is_pick),
+            None => run.tally.closed += usize::from(piece.is_pick),
         }
     }
 
     /// The piece an item of a feed leads to with the address of its page; an item that leads nowhere is settled.
-    fn lead(&mut self, source: Source, item: Item) -> Option<(Job, Url)> {
+    fn lead(&mut self, run: &mut Run, source: Source, item: Item) -> Option<(Want, Url)> {
         let (link, is_pick) = match source.lead(&item) {
             Some(Lead::Own(link)) => (link, false),
             Some(Lead::Pick(link)) => (link, true),
@@ -362,21 +506,33 @@ impl Fetch {
         let item = Item { title, author, link, ..item };
         let piece = Piece { source, item, publication, published: String::new(), is_pick };
         if url.is_none() {
-            self.settle(&piece, None);
+            self.settle(run, &piece, None);
         }
-        Some((Job::Page(Box::new(piece)), url?))
+        Some((Want::Page(Box::new(piece)), url?))
     }
 
-    /// What an answer makes of its job.
-    fn got(&mut self, job: Job, url: &Url, response: Option<&Response>) -> Vec<Step> {
+    /// What an answer makes of what was wanted.
+    fn got(&mut self, run: &mut Run, want: Want, url: &Url, response: Option<&Response>) -> Vec<Step> {
         let status = response.map(|response| response.status);
         let text = || response.map(|response| text::decode(&response.body)).unwrap_or_default();
-        match (job, response.filter(|response| response.status == OK)) {
-            (Job::Feed(source), _) if status == Some(NOT_MODIFIED) => {
+        match (want, response.filter(|response| response.status == OK)) {
+            (Want::Feed(source), _) if status == Some(NOT_MODIFIED) => {
                 self.feeds.of(source.feed()).fetched = self.now;
                 vec![Step::Log(format!("fetch: {url} unchanged"))]
             }
-            (Job::Feed(source), Some(response)) => {
+            (Want::List, Some(_)) => {
+                let shelf = Shelf::of_page(url, &text(), self.now);
+                let told = format!("fetch: {url} {} lines", shelf.lines.len());
+                if shelf.lines.is_empty() {
+                    run.made = Err(NO_LIST.into());
+                    return vec![Step::Log(told)];
+                }
+                self.has_news = true;
+                run.waiting = self.stories(Some(url), &shelf);
+                let path = archive::path(run.order.list().unwrap_or_default());
+                vec![Step::Log(told), Step::Write { path, bytes: shelf.write().into_bytes() }]
+            }
+            (Want::Feed(source), Some(response)) => {
                 let mut items = rss::items(&text());
                 let count = items.len();
                 let header = |name: &str| response.header(name).unwrap_or_default().to_string();
@@ -385,12 +541,12 @@ impl Fetch {
                 items.retain(|item| !kept.guids.contains(&item.guid));
                 let told = format!("fetch: {url} {count} items, {} new", items.len());
                 for item in items {
-                    let page = self.lead(source, item);
-                    self.waiting.extend(page);
+                    let page = self.lead(run, source, item);
+                    run.waiting.extend(page);
                 }
                 vec![Step::Log(told)]
             }
-            (Job::Page(piece), Some(page)) => {
+            (Want::Page(piece), Some(page)) => {
                 let owner = if piece.is_pick { Source::of_page(url) } else { Some(piece.source) };
                 let is_plain = page.header("Content-Type").is_some_and(|kind| kind.starts_with(PLAIN));
                 let extract = match owner {
@@ -402,67 +558,87 @@ impl Fetch {
                     Ok(extract) => {
                         // A page names itself by one address, however many lead to it; one that names its site's front is not believed.
                         let named = Url::parse(&extract.address).filter(|named| piece.is_pick && named.path != "/");
-                        let url = named.map_or_else(|| url.clone(), Url::secured);
+                        let url = named.map_or_else(|| url.clone(), sources::reached);
                         if let Some(key) = self.holds(&url.key()).filter(|_| piece.is_pick) {
-                            self.settle(&piece, Some(key));
+                            self.settle(run, &piece, Some(key));
                             return vec![Step::Log(format!("fetch: {url} is kept"))];
                         }
-                        let image = extract.image.as_deref().and_then(|image| url.join(image));
-                        let draft = Draft { piece, url, extract };
-                        match image.filter(|image| image.is_secure) {
-                            Some(image) => {
-                                self.waiting.push_front((Job::Image(Box::new(draft)), image));
-                                Vec::new()
+                        let mut draft =
+                            Draft { piece, url, extract, wanted: VecDeque::new(), lead: None, figures: Vec::new() };
+                        let mut want = |place: usize, address: &str| {
+                            let address = draft.url.join(address).filter(|address| address.is_secure);
+                            draft.wanted.extend(address.map(|address| (place, address)));
+                        };
+                        draft.extract.image.iter().for_each(|image| want(0, image));
+                        for (place, figure) in (1..).zip(&draft.extract.pictures) {
+                            match figure {
+                                Figure::At(address) => want(place, address),
+                                Figure::Drawn(file) => {
+                                    draft.figures.push((place, DRAWING, file.clone().into_bytes()));
+                                }
                             }
-                            None => self.write(draft, None),
                         }
+                        self.further(run, draft)
                     }
                     // A page without an article, as a video's or a paywall's, is not asked for again.
                     Err(lack) => {
-                        self.settle(&piece, None);
-                        self.lacks(format!("{} {lack}.", url.site()));
+                        self.settle(run, &piece, None);
+                        run.lacks(format!("{} {lack}.", url.site()));
                         vec![Step::Log(format!("fetch: {url} {lack}"))]
                     }
                 }
             }
-            (Job::Image(draft), image) => {
-                self.edition.failed += usize::from(image.is_none());
-                let image = image
-                    .map(|image| image.body.as_slice())
-                    .and_then(|image| Some((library::image_ending(image)?, image, library::lead(image, self.width)?)));
+            (Want::Image(mut draft), image) => {
+                run.tally.failed += usize::from(image.is_none());
+                let (place, _) = draft.wanted.pop_front().unwrap_or((0, url.clone()));
+                let body = image.map_or(&[][..], |image| image.body.as_slice());
                 let mut steps = Vec::new();
-                if image.is_none() {
-                    steps.push(Step::Log(format!("fetch: {url} gave no picture")));
+                let shown = match place {
+                    0 => library::lead(body, self.width),
+                    _ => library::figure(body, draft.width_at(place, self.width)),
+                };
+                match (place, library::image_ending(body), shown) {
+                    (0, Some(ending), Some(shown)) => draft.lead = Some((ending, body.into(), shown)),
+                    (1.., _, Some(shown)) => draft.figures.push((place, PICTURE, shown)),
+                    _ => steps.push(Step::Log(format!("fetch: {url} gave no picture"))),
                 }
-                steps.extend(self.write(*draft, image));
+                steps.extend(self.further(run, *draft));
                 steps
             }
-            (Job::Page(piece), None) if piece.is_pick && status.is_some_and(is_refusal) => {
+            (Want::Page(piece), None) if piece.is_pick && status.is_some_and(is_refusal) => {
                 let status = status.unwrap_or_default();
-                self.settle(&piece, None);
-                self.lacks(format!("{} refused with {status}.", url.site()));
+                self.settle(run, &piece, None);
+                run.lacks(format!("{} refused with {status}.", url.site()));
                 vec![Step::Log(format!("fetch: {url} refused with {status}"))]
             }
             // A source that a failed request leaves an article of unkept is asked for its whole feed again next time.
-            (job, None) => {
-                self.edition.failed += 1;
-                let kept = self.feeds.of(job.source().feed());
-                (kept.etag, kept.modified) = (String::new(), String::new());
+            (want, None) => {
+                run.tally.failed += 1;
+                if let Some(source) = want.owner() {
+                    self.feeds.of(source.feed()).forget();
+                }
                 let why = status.map_or("did not answer".to_string(), |status| format!("failed with {status}"));
-                self.lacks(format!("{} {why}.", url.site()));
+                let told = format!("{} {why}.", url.site());
+                match want {
+                    Want::List => run.made = Err(told),
+                    _ => run.lacks(told),
+                }
                 vec![Step::Log(format!("fetch: {url} {why}"))]
             }
         }
     }
 
-    /// Notes why the one piece that is asked for does not come.
-    fn lacks(&mut self, why: String) {
-        self.asked.iter_mut().for_each(|asked| *asked = Err(why.clone()));
+    /// Asks for the next picture of an article, or writes the article once none is to come.
+    fn further(&mut self, run: &mut Run, draft: Draft) -> Vec<Step> {
+        let Some((_, url)) = draft.wanted.front() else { return self.write(run, draft) };
+        let url = url.clone();
+        run.waiting.push_front((Want::Image(Box::new(draft)), url));
+        Vec::new()
     }
 
-    /// The steps that write an article's file, with its lead image as it came and as it is shown where one came.
-    fn write(&mut self, draft: Draft, image: Option<(&str, &[u8], Vec<u8>)>) -> Vec<Step> {
-        let Draft { piece, url, extract } = draft;
+    /// The steps that write an article's file with the pictures that came: its lead image as it came and as it is shown, those within the text as they are shown.
+    fn write(&mut self, run: &mut Run, draft: Draft) -> Vec<Step> {
+        let Draft { piece, url, extract, lead: image, figures, .. } = draft;
         let item = &piece.item;
         let given = |told: &'_ [&String]| {
             told.iter().find(|told| !told.is_empty()).map_or(String::new(), |told| (*told).clone())
@@ -494,19 +670,36 @@ impl Fetch {
             body: &extract.markdown,
         };
         let (stem, path) = (article.stem(), article.path());
-        let name = image.as_ref().map(|(ending, _, _)| [stem.rsplit('/').next().unwrap_or_default(), *ending].concat());
+        let named = stem.rsplit('/').next().unwrap_or_default();
+        let name = image.as_ref().map(|(ending, _, _)| [named, *ending].concat());
         article.image = name.as_deref();
+        // The text names each picture by its place: one that came by its file, one that did not no more.
+        let placed = |line: &str| {
+            let Some((width, place)) = markdown::picture(line) else { return [line, "\n"].concat() };
+            let come = figures.iter().find(|(come, ..)| place.parse() == Ok(*come));
+            come.map_or(String::new(), |(place, ending, _)| {
+                markdown::write(markdown::Kind::Picture(width), &format!("{named}.{place}{ending}")) + "\n"
+            })
+        };
+        let body: String = match extract.pictures.is_empty() {
+            true => extract.markdown.clone(),
+            false => extract.markdown.lines().map(placed).collect(),
+        };
+        article.body = &body;
         let mut steps = Vec::new();
         if let (Some((ending, fetched, shown)), Some(lead)) = (image, library::lead_path(&path)) {
-            steps.push(Step::Write { path: [stem.as_str(), ending].concat(), bytes: fetched.to_vec() });
+            steps.push(Step::Write { path: [stem.as_str(), ending].concat(), bytes: fetched });
             steps.push(Step::Write { path: lead, bytes: shown });
+        }
+        for (place, ending, shown) in figures {
+            steps.push(Step::Write { path: format!("{stem}.{place}{ending}"), bytes: shown });
         }
         steps.push(Step::Write { path, bytes: article.file().into_bytes() });
         steps.push(Step::Log(format!("fetch: {} {}", source.name(), article.title)));
         let key = Url::parse(&link).map(|url| url.key()).unwrap_or_default();
-        self.edition.kept += 1;
+        run.tally.kept += 1;
         self.held.push(key.clone());
-        self.settle(&piece, Some(key));
+        self.settle(run, &piece, Some(key));
         steps
     }
 }
@@ -535,10 +728,28 @@ mod tests {
 
     /// A fetch begun and joined, with the first step that gets something.
     fn joined(mut fetch: Fetch) -> (Fetch, Vec<Step>) {
-        fetch.step(Outcome::Begun);
-        fetch.step(Outcome::Joined(true));
+        assert_eq!(fetch.step(Outcome::Begun).last(), Some(&Step::Join));
+        assert_eq!(fetch.step(Outcome::Joined(true)), [Step::Clock]);
         let steps = fetch.step(Outcome::ClockSet { is_set: true, now: NOW });
         (fetch, steps)
+    }
+
+    /// A fetch that has an order, for a library with this index, with the first step that gets something.
+    fn ordered(order: &Order, index: &str) -> (Fetch, Vec<Step>) {
+        let mut fetch = Fetch::new("", "", index, 8);
+        fetch.take(order, "");
+        joined(fetch)
+    }
+
+    /// What an order is over with.
+    fn over(order: &Order, made: Result<&str, &str>) -> Option<Step> {
+        Some(Step::Over(Job::Fetch(order.clone()), made.map(String::from).map_err(String::from)))
+    }
+
+    /// The text that is written last to the file at a path.
+    fn file(steps: &[Step], path: &str) -> String {
+        let is_it = |step: &&Step| matches!(step, Step::Write { path: other, .. } if other == path);
+        steps.iter().rev().find(is_it).map(written).unwrap_or_default()
     }
 
     /// A fetch of Aeon's feed alone, begun and joined, with the step that gets the feed.
@@ -549,7 +760,8 @@ mod tests {
     /// The same of the feeds of these sources, for a library with this index.
     fn of_sources(sources: &[Source], feeds: &str, index: &str) -> (Fetch, Vec<Step>) {
         let mut fetch = Fetch::new(feeds, "", index, 8);
-        fetch.waiting.retain(|(job, _)| matches!(job, Job::Feed(source) if sources.contains(source)));
+        fetch.take(&Order::Edition, "");
+        fetch.runs[0].waiting.retain(|(want, _)| matches!(want, Want::Feed(source) if sources.contains(source)));
         joined(fetch)
     }
 
@@ -634,33 +846,53 @@ mod tests {
         let stem = "library/aeon/2026-12-14-first-piece";
         assert_eq!(
             writes(&steps),
-            [format!("{stem}.png"), format!("{stem}.lead.png"), format!("{stem}.md")],
-            "the image as it came, the image as it is shown, and the article"
+            [format!("{stem}.png"), format!("{stem}.lead.png"), format!("{stem}.md"), FEEDS.into()],
+            "the image as it came, the image as it is shown, the article, and that it is dealt with"
         );
+        let kept = format!("feed {AEON}\nfetched {NOW}\nguid https://aeon.co/essays/first\n");
+        assert_eq!(file(&steps, FEEDS), kept, "the feed's mark is kept once its last article is in");
+        assert_eq!(steps[steps.len() - 2], Step::Tell, "the interface is told of each");
         let Step::Write { bytes, .. } = &steps[1] else { panic!("the picture's file") };
         assert_eq!(png::decode(bytes), Ok((8, 1, vec![40; 8])), "made no wider than the panel");
-        let file = written(&steps[2]);
-        assert!(
-            file.contains("image: 2026-12-14-first-piece.png\n") && file.ends_with("---\n\nThe text of it.\n"),
-            "{file}"
-        );
+        let article = written(&steps[2]);
+        let image = "image: 2026-12-14-first-piece.png\n";
+        assert!(article.contains(image) && article.ends_with("---\n\nThe text of it.\n"), "{article}");
         assert_eq!(gets(&steps), ["https://aeon.co/essays/second"], "then the next page");
 
         let steps = got(&mut fetch, "200 OK", "<div class=\"has-dropcap\"><p>More text.</p></div>");
-        assert_eq!(writes(&steps), ["library/aeon/2026-12-14-second-piece.md"], "an article without an image");
-        assert_eq!(steps.last(), Some(&Step::Leave), "after the last article the network is left");
-        let steps = fetch.step(Outcome::Left { now: NOW + 9 });
+        assert_eq!(writes(&steps)[0], "library/aeon/2026-12-14-second-piece.md", "an article without an image");
         let kept = format!(
             "feed {AEON}\netag \"v1\"\nfetched {NOW}\nguid https://aeon.co/essays/first\nguid https://aeon.co/essays/second\n"
         );
-        assert_eq!((writes(&steps), written(&steps[0])), (vec![FEEDS, LAST], kept), "what the next fetch starts from");
-        assert_eq!(
-            written(&steps[1]),
-            format!("fetched {}\nkept 2\nfailed 0\nclosed 0\n", NOW + 9),
-            "and what this one did"
+        assert_eq!(file(&steps, FEEDS), kept, "what the next fetch starts from");
+        let told = format!("fetched {NOW}\nkept 2\nfailed 0\nclosed 0\n");
+        assert_eq!(file(&steps, LAST), told, "and what this one did");
+        assert_eq!(steps[steps.len() - 2], Step::Log("fetch ends: 2 kept, 0 failed, 0 closed".into()));
+        assert_eq!(steps.last().cloned(), over(&Order::Edition, Ok("")), "after the last article nothing is asked for");
+    }
+
+    #[test]
+    fn pictures_of_a_text_come_with_it() {
+        let paper = Order::Piece(
+            Source::HackerNews,
+            Line { title: "A Paper".into(), url: "https://arxiv.org/abs/2612.23815".into(), ..Line::default() },
         );
-        let ended = [Step::Log("fetch ends: 2 kept, 0 failed, 0 closed".into()), Step::Done(Ok(String::new()))];
-        assert_eq!(steps[2..], ended);
+        let (mut fetch, steps) = ordered(&paper, "");
+        assert_eq!(gets(&steps), ["https://arxiv.org/html/2612.23815"], "the whole paper");
+        let words = "word ".repeat(120);
+        let page = format!(
+            "<article class=\"ltx_document\"><h1 class=\"ltx_title ltx_title_document\">A Paper</h1><div class=\"ltx_para\"><p class=\"ltx_p\">{words}</p></div><figure class=\"ltx_figure\"><img class=\"ltx_graphics\" src=\"2612.23815v1/x1.png\"></figure><figure class=\"ltx_figure\"><img class=\"ltx_graphics\" src=\"2612.23815v1/x2.png\"></figure></article>"
+        );
+        let steps = got(&mut fetch, "200 OK", &page);
+        assert_eq!(gets(&steps), ["https://arxiv.org/html/2612.23815v1/x1.png"]);
+        let steps = fetch.step(Outcome::Got(Some(&response("200 OK", &png::encode(16, 2, &[40; 32])))));
+        assert_eq!(gets(&steps), ["https://arxiv.org/html/2612.23815v1/x2.png"]);
+        let steps = got(&mut fetch, "404 Not Found", "");
+        let stem = "library/hackernews/2026-12-15-a-paper";
+        assert_eq!(writes(&steps)[..2], [format!("{stem}.1.png"), format!("{stem}.md")]);
+        let text = file(&steps, &format!("{stem}.md"));
+        assert_eq!(text.matches("![](").count(), 1, "one that does not come is not named: {text}");
+        assert!(text.contains("![](2026-12-15-a-paper.1.png)\n"), "{text}");
     }
 
     #[test]
@@ -669,15 +901,15 @@ mod tests {
         got(&mut fetch, "200 OK", &feed(&[("What it says of it", "http://example.org/walk?utm_source=x")]));
         let head = "<meta property=\"og:title\" content=\"A Long Walk\"><meta property=\"og:site_name\" content=\"The Review\"><meta name=\"author\" content=\"A. Writer\"><meta property=\"article:published_time\" content=\"1996-12-01T17:00:00Z\"><link rel=\"canonical\" href=\"https://www.example.org/walk\">";
         let steps = got(&mut fetch, "200 OK", &foreign(head));
-        assert_eq!(writes(&steps), ["library/aldaily/2026-12-14-a-long-walk.md"], "filed by the day it was picked");
-        let file = written(&steps[0]);
+        assert_eq!(writes(&steps)[0], "library/aldaily/2026-12-14-a-long-walk.md", "filed by the day it was picked");
+        let article = written(&steps[0]);
         let told = "title: A Long Walk\nsource: aldaily\nauthor: A. Writer\npublished: 1996-12-01\nurl: https://www.example.org/walk\n";
-        assert!(file.contains(told) && file.contains("publication: The Review\n"), "by its page's own word: {file}");
-        let steps = fetch.step(Outcome::Left { now: NOW });
         assert!(
-            written(&steps[0]).contains("pick example.org/walk example.org/walk\n"),
-            "and noted as the digest's pick"
+            article.contains(told) && article.contains("publication: The Review\n"),
+            "by its page's own: {article}"
         );
+        let picked = "pick example.org/walk example.org/walk\n";
+        assert!(file(&steps, FEEDS).contains(picked), "and noted as the digest's pick");
     }
 
     #[test]
@@ -694,7 +926,7 @@ mod tests {
         let steps = got(&mut fetch, "200 OK", &feed(&picks));
         assert_eq!(gets(&steps), ["https://aeon.co/essays/second?utm_source=rss"], "the magazine's own comes first");
         let steps = got(&mut fetch, "200 OK", "<div class=\"has-dropcap\"><p>The text.</p></div>");
-        assert_eq!(writes(&steps), ["library/aeon/2026-12-14-second.md"]);
+        assert_eq!(writes(&steps), ["library/aeon/2026-12-14-second.md", FEEDS]);
         assert_eq!(
             gets(&steps),
             ["https://mirror.example/b"],
@@ -702,9 +934,9 @@ mod tests {
         );
         let steps =
             got(&mut fetch, "200 OK", &foreign("<link rel=\"canonical\" href=\"https://aeon.co/essays/first\">"));
-        assert_eq!(writes(&steps), [] as [&str; 0], "a page that names a kept article as itself is that article");
-        let steps = fetch.step(Outcome::Left { now: NOW });
-        let feeds = Feeds::parse(&written(&steps[0]));
+        let is_article = |path: &&str| path.starts_with(library::LIBRARY);
+        assert!(!writes(&steps).iter().any(is_article), "a page that names a kept article as itself is that article");
+        let feeds = Feeds::parse(&file(&steps, FEEDS));
         assert_eq!(feeds.pickers("aeon.co/essays/first"), [Source::ArtsLetters]);
         assert_eq!(feeds.pickers("aeon.co/essays/second"), [Source::ArtsLetters], "each is marked as picked");
         assert_eq!(
@@ -726,52 +958,84 @@ mod tests {
             got(&mut fetch, "200 OK", &cut)[0],
             Step::Log("fetch: https://b.example/2 holds only the beginning of its article".into())
         );
-        got(&mut fetch, "503 Busy", "");
-        let steps = fetch.step(Outcome::Left { now: NOW });
-        assert!(written(&steps[1]).ends_with("kept 0\nfailed 1\nclosed 2\n"), "a server that is busy is no refusal");
-        let file = written(&steps[0]);
-        assert!(file.contains("guid https://a.example/1\nguid https://b.example/2\n") && !file.contains("c.example"));
-        assert!(!file.contains("etag"), "what failed is asked for next time");
+        let steps = got(&mut fetch, "503 Busy", "");
+        assert!(file(&steps, LAST).ends_with("kept 0\nfailed 1\nclosed 2\n"), "a server that is busy is no refusal");
+        let kept = file(&steps, FEEDS);
+        assert!(kept.contains("guid https://a.example/1\nguid https://b.example/2\n") && !kept.contains("c.example"));
+        assert!(!kept.contains("etag"), "what failed is asked for next time");
     }
 
     #[test]
     fn piece_of_the_archive_comes_alone() {
-        let line = |url: &str| Line {
-            title: "A Piece".into(),
-            author: "B. Writer".into(),
-            url: url.into(),
-            ..Line::default()
+        let piece = |url: &str| {
+            let (title, author) = ("A Piece".into(), "B. Writer".into());
+            Order::Piece(Source::Typewriter, Line { title, author, url: url.into(), ..Line::default() })
         };
-        let piece = |line: &Line, index: &str| Fetch::piece(Source::Typewriter, line, "", "", index, 8);
-        let (mut fetch, steps) = joined(piece(&line("http://example.org/piece"), &index()));
+        let asked = piece("http://example.org/piece");
+        let (mut fetch, steps) = ordered(&asked, &index());
         assert_eq!(gets(&steps), ["https://example.org/piece"], "its page, over HTTPS, and no feed");
         let steps = got(&mut fetch, "200 OK", &foreign(""));
-        assert_eq!(writes(&steps), ["library/tetw/2026-12-15-a-piece.md"], "filed by the day it was asked for");
+        let path = "library/tetw/2026-12-15-a-piece.md";
+        assert_eq!(writes(&steps), [path, FEEDS, FEEDS], "filed by the day it was asked for, and no edition");
         assert!(
             written(&steps[0]).contains("author: B. Writer\n")
                 && written(&steps[0]).contains("publication: example.org\n")
         );
-        let steps = fetch.step(Outcome::Left { now: NOW });
-        assert_eq!(writes(&steps), [FEEDS], "it is no edition");
-        assert_eq!(steps.last(), Some(&Step::Done(Ok("example.org/piece".into()))), "the key of its article");
+        assert_eq!(steps.last().cloned(), over(&asked, Ok("example.org/piece")), "the key of its article");
 
-        let (mut fetch, steps) = joined(piece(&line("https://aeon.co/essays/first"), &index()));
-        assert_eq!(steps.last(), Some(&Step::Leave), "one that is kept is not asked for");
-        let ended = fetch.step(Outcome::Left { now: NOW }).pop();
-        assert_eq!(ended, Some(Step::Done(Ok("aeon.co/essays/first".into()))));
+        let kept = piece("https://aeon.co/essays/first");
+        let (_, steps) = ordered(&kept, &index());
+        assert_eq!(steps.last().cloned(), over(&kept, Ok("aeon.co/essays/first")), "one that is kept is not asked for");
 
-        let why = |head: &str, body: &str| {
-            let (mut fetch, _) = joined(piece(&line("https://example.org/piece"), ""));
-            got(&mut fetch, head, body);
-            fetch.step(Outcome::Left { now: NOW }).pop()
-        };
-        let lacks = |why: &str| Some(Step::Done(Err(why.into())));
+        let asked = piece("https://example.org/piece");
+        let why = |head: &str, body: &str| got(&mut ordered(&asked, "").0, head, body).pop();
+        let lacks = |why: &str| over(&asked, Err(why));
         assert_eq!(why("403 Forbidden", ""), lacks("example.org refused with 403."));
         assert_eq!(why("200 OK", "<p>Log in.</p>"), lacks("example.org holds no article."));
         assert_eq!(why("500 Oops", ""), lacks("example.org failed with 500."));
-        let mut lost = piece(&line("https://example.org/piece"), "");
-        lost.step(Outcome::Joined(false));
-        assert_eq!(lost.step(Outcome::Left { now: NOW }).pop(), lacks(NO_NETWORK));
+    }
+
+    #[test]
+    fn list_brings_its_stories() {
+        let list = Order::List { url: "https://news.ycombinator.com/news".into(), is_new: true };
+        let story = |link: &str, title: &str| {
+            format!(
+                "<span class=\"titleline\"><a href=\"{link}\">{title}</a></span><span class=\"score\">9 points</span>"
+            )
+        };
+        let page =
+            [story("https://a.example/1", "One"), story("item?id=2", "Two"), story("https://c.example/3", "Three")];
+        let (mut fetch, steps) = ordered(&list, "");
+        assert_eq!(gets(&steps), ["https://news.ycombinator.com/news"]);
+        let steps = got(&mut fetch, "200 OK", &page.concat());
+        let path = "state/archive/news-ycombinator-com-news";
+        let shelf = Shelf::parse(&file(&steps, path));
+        assert_eq!((shelf.fetched, shelf.lines.len()), (NOW, 3), "the list is kept with its moment");
+        assert!(steps.contains(&Step::Tell), "and told of before its stories");
+        assert_eq!(gets(&steps), ["https://a.example/1"]);
+        let steps = got(&mut fetch, "402 Payment Required", "");
+        assert_eq!(gets(&steps), ["https://c.example/3"], "a thread of its own comes when it is tapped");
+        let steps = got(&mut fetch, "200 OK", &foreign(""));
+        assert_eq!(steps.last().cloned(), over(&list, Ok("")), "a story that does not open is no failure of the list");
+        let feeds = Feeds::parse(&file(&steps, FEEDS));
+        assert_eq!(shelf.open(Source::HackerNews, &feeds).count(), 0, "each is dealt with");
+
+        let why = |head: &str, body: &str| got(&mut ordered(&list, "").0, head, body).pop();
+        assert_eq!(why("200 OK", "<p>Nothing.</p>"), over(&list, Err(NO_LIST)), "a page of another form");
+        assert_eq!(why("503 Busy", ""), over(&list, Err("news.ycombinator.com failed with 503.")));
+    }
+
+    #[test]
+    fn fetch_that_is_stopped_leaves_the_rest_for_the_next() {
+        let (mut fetch, _) = begun("");
+        let items =
+            [("First Piece", "https://aeon.co/essays/first"), ("Second Piece", "https://aeon.co/essays/second")];
+        got(&mut fetch, "200 OK\r\nETag: \"v1\"", &feed(&items));
+        fetch.stop(&Order::Edition);
+        let steps = got(&mut fetch, "200 OK", "<div class=\"has-dropcap\"><p>The text of it.</p></div>");
+        assert_eq!(writes(&steps), [FEEDS, LAST], "the answer that was still out is not read");
+        assert_eq!(file(&steps, FEEDS), format!("feed {AEON}\nfetched {NOW}\n"), "the feed is asked for whole again");
+        assert_eq!(steps.last().cloned(), over(&Order::Edition, Ok("")));
     }
 
     #[test]
@@ -782,16 +1046,16 @@ mod tests {
             published: "1990".into(),
             ..Line::default()
         };
-        let (mut fetch, steps) = joined(Fetch::piece(Source::TextFiles, &line, "", "", "", 8));
+        let (mut fetch, steps) = ordered(&Order::Piece(Source::TextFiles, line.clone()), "");
         assert_eq!(gets(&steps), ["http://textfiles.com/stories/cafe.txt"], "the site answers over nothing else");
         let steps = fetch.step(Outcome::Got(Some(&response("200 OK", b"It was late in the caf\x82.\r\n\x1A"))));
-        assert_eq!(writes(&steps), ["library/textfiles/2026-12-15-caf-tales.md"]);
+        assert_eq!(writes(&steps)[0], "library/textfiles/2026-12-15-caf-tales.md");
         let file = written(&steps[0]);
         assert!(file.contains("published: 1990\n") && file.contains("publication: textfiles.com\n"), "{file}");
         assert!(file.ends_with("---\n\nIt was late in the caf\u{E9}.\n"), "{file}");
 
         let line = Line { url: "https://example.org/notes".into(), ..line };
-        let (mut fetch, _) = joined(Fetch::piece(Source::HackerNews, &line, "", "", "", 8));
+        let (mut fetch, _) = ordered(&Order::Piece(Source::HackerNews, line), "");
         let steps = got(&mut fetch, "200 OK\r\nContent-Type: text/plain; charset=utf-8", "Some notes.\n");
         assert!(written(&steps[0]).ends_with("\n\nSome notes.\n"), "as is any page that says it is plain text");
     }
@@ -808,15 +1072,13 @@ mod tests {
             "the feed is asked for what is newer"
         );
         let steps = got(&mut fetch, "304 Not Modified", "");
-        assert_eq!(steps, [Step::Log(format!("fetch: {AEON} unchanged")), Step::Leave]);
+        assert_eq!(steps[0], Step::Log(format!("fetch: {AEON} unchanged")));
+        assert_eq!((gets(&steps).len(), writes(&steps)), (0, vec![FEEDS, LAST]));
 
         let (mut fetch, _) = begun(&kept);
         let steps = got(&mut fetch, "200 OK", &feed(&[("First Piece", "https://aeon.co/essays/first")]));
-        assert_eq!(
-            steps,
-            [Step::Log(format!("fetch: {AEON} 1 items, 0 new")), Step::Leave],
-            "a kept item is no new article"
-        );
+        assert_eq!(steps[0], Step::Log(format!("fetch: {AEON} 1 items, 0 new")));
+        assert_eq!(gets(&steps).len(), 0, "a kept item is no new article");
     }
 
     #[test]
@@ -825,34 +1087,27 @@ mod tests {
         got(&mut fetch, "200 OK\r\nETag: \"v1\"", &feed(&[("First Piece", "https://aeon.co/essays/first")]));
         let steps = got(&mut fetch, "500 Oops", "");
         assert_eq!(steps[0], Step::Log("fetch: https://aeon.co/essays/first failed with 500".into()));
-        let steps = fetch.step(Outcome::Left { now: NOW });
         assert_eq!(
-            written(&steps[0]),
+            file(&steps, FEEDS),
             format!("feed {AEON}\nfetched {NOW}\n"),
             "neither the item nor the feed's mark is kept, so the next fetch sees the item again"
         );
-        assert_eq!(steps[2], Step::Log("fetch ends: 0 kept, 1 failed, 0 closed".into()));
+        assert!(file(&steps, LAST).ends_with("kept 0\nfailed 1\nclosed 0\n"));
 
         let (mut fetch, _) = begun("");
         got(&mut fetch, "200 OK", &feed(&[("First Piece", "https://aeon.co/essays/first")]));
         let steps = got(&mut fetch, "200 OK", "<p>Watch the film.</p>");
         assert_eq!(steps[0], Step::Log("fetch: https://aeon.co/essays/first holds no article".into()));
-        let steps = fetch.step(Outcome::Left { now: NOW });
-        assert_eq!(
-            (written(&steps[0]), &steps[2]),
-            (
-                format!("feed {AEON}\nfetched {NOW}\nguid https://aeon.co/essays/first\n"),
-                &Step::Log("fetch ends: 0 kept, 0 failed, 0 closed".into())
-            ),
-            "a page that answered without an article is no failure, and is not asked for again"
-        );
+        let kept = format!("feed {AEON}\nfetched {NOW}\nguid https://aeon.co/essays/first\n");
+        assert_eq!(file(&steps, FEEDS), kept, "a page that answered without an article is not asked for again");
+        assert!(file(&steps, LAST).ends_with("kept 0\nfailed 0\nclosed 0\n"), "and is no failure");
         let (mut fetch, _) = begun("");
         got(&mut fetch, "200 OK", &feed(&[("First Piece", "https://aeon.co/essays/first")]));
         let page = "<meta property=\"og:image\" content=\"https://images.example.org/lead\"><div class=\"has-dropcap\"><p>Text.</p></div>";
         got(&mut fetch, "200 OK", page);
         let steps = got(&mut fetch, "200 OK", "no picture");
         assert_eq!(steps[0], Step::Log("fetch: https://images.example.org/lead gave no picture".into()));
-        assert_eq!(writes(&steps), ["library/aeon/2026-12-14-first-piece.md"], "the article is kept without it");
+        assert_eq!(writes(&steps)[0], "library/aeon/2026-12-14-first-piece.md", "the article is kept without it");
         assert!(!written(&steps[1]).contains("image:"), "and names none");
     }
 
@@ -866,16 +1121,16 @@ mod tests {
         assert_eq!(hops + 1, MOST_REDIRECTS, "an address that sends on forever is given up");
         let (mut fetch, _) = begun("");
         let steps = got(&mut fetch, "301 Moved\r\nLocation: http://aeon.co/feed.rss", "");
-        assert_eq!(steps.last(), Some(&Step::Leave), "nothing is followed out of HTTPS");
+        assert_eq!(gets(&steps).len(), 0, "nothing is followed out of HTTPS");
     }
 
     #[test]
     fn no_network_is_no_edition() {
         let mut fetch = Fetch::new("", "", "", 8);
+        fetch.take(&Order::Edition, "");
         fetch.step(Outcome::Begun);
-        assert_eq!(fetch.step(Outcome::Joined(false)), [Step::Log("fetch: no network".into()), Step::Leave]);
-        let steps = fetch.step(Outcome::Left { now: NOW });
-        assert_eq!(writes(&steps), [FEEDS], "the edition's file stays as it was, so that the fetch is still due");
-        assert_eq!(steps.last(), Some(&Step::Done(Err(NO_NETWORK.into()))), "and it says why");
+        let steps = fetch.step(Outcome::Joined(false));
+        assert!(writes(&steps).is_empty(), "the edition's file stays as it was, so that the fetch is still due");
+        assert_eq!(steps.last().cloned(), over(&Order::Edition, Err(NO_NETWORK)), "and it says why");
     }
 }

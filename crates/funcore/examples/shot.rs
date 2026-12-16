@@ -13,7 +13,7 @@ use voyagex_funcore::input::Input;
 use voyagex_funcore::input::keys::Key;
 use voyagex_funcore::input::touch::{Gesture, Point};
 use voyagex_funcore::session::{EXCEPTIONS, FONTS, HYPHEN, PATTERNS};
-use voyagex_funcore::ui::elements::{Canvas, TARGET};
+use voyagex_funcore::ui::elements::{Canvas, Frame, TARGET};
 use voyagex_funcore::ui::keyboard::Keyboard;
 use voyagex_funcore::ui::themes;
 use voyagex_funcore::ui::view::{Happening, Now, Setup, Stamp, Step, View};
@@ -31,22 +31,23 @@ const TOP: &str = "tap 500 40";
 const LEFT: &str = "tap 60 1400";
 const RIGHT: &str = "tap 1000 1400";
 const SETTINGS: &str = "settings";
-/// The inputs that walk through the screens, each with the name of the picture that is kept after it, where it has one; `row` taps a row of the list that is shown, counted from 1 with the groups' names, and `settings` the menu's button.
-const WALK: [(&str, &str); 44] = [
+const HOME: &str = "home";
+/// The inputs that walk through the screens, each with the name of the picture that is kept after it, where it has one; `row` taps a row of the list that is shown, counted from 1 with the row of state and the groups' names, `home` the way home at the foot, and `settings` the menu's button.
+const WALK: [(&str, &str); 46] = [
     ("", "front"),
-    ("row 5", "article"),
+    ("row 6", "article"),
     (RIGHT, "brief-offer"),
     (LEFT, ""),
     (LEFT, "front-read"),
     ("key power", "sleep"),
     ("key power", "awake"),
-    ("row 4", "long-1"),
+    ("row 5", "long-1"),
     ("swipe 900 700 200 700", "long-2"),
     (RIGHT, "brief-1"),
     ("key next", "brief-2"),
     (LEFT, ""),
     (TOP, "menu"),
-    ("tap 800 60", "menu-light"),
+    ("tap 800 200", "menu-light"),
     ("tap 500 1200", "menu-closed"),
     (LEFT, "front-begun"),
     ("key next", "front-2"),
@@ -58,19 +59,21 @@ const WALK: [(&str, &str); 44] = [
     (LEFT, ""),
     (LEFT, ""),
     ("row 2", "archive-typewriter"),
-    ("row 1", "shelf-typewriter"),
+    ("row 2", "shelf-typewriter"),
     (LEFT, ""),
     (LEFT, ""),
     ("row 3", "archive-textfiles"),
-    ("row 1", "shelf-textfiles"),
-    (LEFT, ""),
-    (LEFT, ""),
+    ("row 2", "shelf-textfiles"),
+    ("row 3", "text-awaited"),
+    (TOP, "menu-busy"),
+    ("tap 500 1200", ""),
+    (HOME, "archives-home"),
     (TOP, ""),
     (SETTINGS, "settings"),
     ("row 1", "settings-theme"),
     (LEFT, ""),
     ("row 2", "settings-sources"),
-    ("row 2", "settings-source"),
+    ("row 3", "settings-source"),
     (LEFT, ""),
     (LEFT, ""),
     ("row 4", "settings-wifi"),
@@ -164,7 +167,8 @@ impl Shell {
         assert!(held > 0, "{}: a list is shown", theme.name());
         if row > held {
             self.feed(Happening::Request(Input::Key(Key::Next)));
-            return self.tap_row(theme, row - held);
+            // The row of state and the group's name stand on every page.
+            return self.tap_row(theme, row - held + 2);
         }
         let at = Point { x: WIDTH as i32 / 2, y: rules[above + row - 1] - TARGET / 3 };
         self.feed(Happening::Request(Input::Gesture(Gesture::Tap(at))));
@@ -175,6 +179,16 @@ impl Shell {
         let is_edge = |line: &[u8]| line.iter().all(|pixel| *pixel == 0);
         let edge = self.picture.pixels().chunks(WIDTH).position(is_edge).expect("the menu is open");
         let at = Point { x: WIDTH as i32 / 2, y: edge as i32 - TARGET / 2 };
+        self.feed(Happening::Request(Input::Gesture(Gesture::Tap(at))));
+    }
+
+    /// Taps the way home, which every screen has at the same place.
+    fn tap_home(&mut self) {
+        let look = themes::look(self.view.settings().theme, self.view.settings().size);
+        let mut picture = self.picture.clone();
+        let mut canvas = Canvas { picture: &mut picture, fonts: &self.fonts, look: &look };
+        let home = canvas.frame(&Frame::default()).taps.home;
+        let at = Point { x: home.left + home.width / 2, y: home.top + home.height / 2 };
         self.feed(Happening::Request(Input::Gesture(Gesture::Tap(at))));
     }
 
@@ -242,12 +256,24 @@ fn main() {
             match line.strip_prefix("row ") {
                 Some(row) => shell.tap_row(theme, row.parse().expect("a row's number")),
                 None if line == SETTINGS => shell.tap_settings(),
+                None if line == HOME => shell.tap_home(),
                 None => Input::parse(line).into_iter().for_each(|input| shell.feed(Happening::Request(input))),
             }
             if !name.is_empty() {
                 shell.keep(&out.join(format!("{}-{name}.png", theme.name())));
             }
         }
+        // The first start: nothing is kept and the edition is due; then its articles come one by one.
+        let empty = Setup { index: "", edition: "", ..setup };
+        let (view, fonts) = (View::new(&empty, WIDTH as i32), strikes(theme, size));
+        let mut first = Shell { view, picture: Picture::new(WIDTH, HEIGHT, WHITE), fonts, files: Vec::new() };
+        first.feed(Happening::Started);
+        first.keep(&out.join(format!("{}-first-empty.png", theme.name())));
+        for count in 1..=files.len() {
+            first.files = files[..count].into();
+            first.feed(Happening::Told);
+        }
+        first.keep(&out.join(format!("{}-first-filled.png", theme.name())));
         // The keyboard stands behind a scan, which the host has none of.
         let look = themes::look(theme, shell.view.settings().size);
         let mut canvas = Canvas { picture: &mut shell.picture, fonts: &shell.fonts, look: &look };

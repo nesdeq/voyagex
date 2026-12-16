@@ -7,7 +7,7 @@ use ab_glyph_rasterizer::{Point, Rasterizer, point};
 use rustybuzz::ttf_parser::{GlyphId, OutlineBuilder, Tag};
 use rustybuzz::{Feature, UnicodeBuffer, Variation};
 use voyagex_funcore::domain::settings::{SIZES, Theme};
-use voyagex_funcore::gfx::face::{self, Face, PIXELS_PER_INCH, REPERTOIRE};
+use voyagex_funcore::gfx::face::{self, Face, PIXELS_PER_INCH};
 use voyagex_funcore::gfx::font::{self, Drawn, PIXEL};
 use voyagex_funcore::gfx::picture::{FULL_COVER, Shape};
 use voyagex_funcore::ui::look::Type;
@@ -46,6 +46,7 @@ fn source(face: Face) -> (&'static str, Option<f32>) {
         Face::ArkPixel12 => ("arkpixel12.ttf", None),
         Face::ArkPixelMono12 => ("arkpixel-mono12.ttf", None),
         Face::Jersey10 => ("jersey10.ttf", None),
+        Face::Math => ("stixmath.ttf", None),
     }
 }
 
@@ -66,8 +67,8 @@ pub fn bake(root: &Path) -> io::Result<()> {
         let path = root.join(SOURCES).join(file);
         let data = fs::read(&path).map_err(|error| io::Error::other(format!("{}: {error}", path.display())))?;
         for em in &sizes {
-            let strike = strike(&data, weight, face.squares_per_em(), *em)
-                .ok_or_else(|| io::Error::other(format!("{file}: no font")))?;
+            let strike =
+                strike(&data, weight, face, *em).ok_or_else(|| io::Error::other(format!("{file}: no font")))?;
             fs::write(strikes.join(face::file_name(face, *em)), strike)?;
         }
         println!("{} {sizes:?}", face.name());
@@ -76,7 +77,7 @@ pub fn bake(root: &Path) -> io::Result<()> {
 }
 
 /// A strike's file for the font at an em of this many pixels.
-fn strike(data: &[u8], weight: Option<f32>, squares_per_em: Option<(u32, u32)>, em: u16) -> Option<Vec<u8>> {
+fn strike(data: &[u8], weight: Option<f32>, face: Face, em: u16) -> Option<Vec<u8>> {
     let mut font = rustybuzz::Face::from_slice(data, 0)?;
     let points = f32::from(em) * POINTS_PER_INCH / PIXELS_PER_INCH as f32;
     let axes = [(OPTICAL_SIZE, Some(points)), (WEIGHT, weight)];
@@ -85,7 +86,7 @@ fn strike(data: &[u8], weight: Option<f32>, squares_per_em: Option<(u32, u32)>, 
     font.set_variations(&variations);
 
     let per_em = font.units_per_em() as f32;
-    let scale = match squares_per_em {
+    let scale = match face.squares_per_em() {
         // A face drawn on squares has each of them take a whole number of the panel's pixels.
         Some((squares, parts)) => {
             let (squares, parts) = (squares as f32, parts as f32);
@@ -93,8 +94,10 @@ fn strike(data: &[u8], weight: Option<f32>, squares_per_em: Option<(u32, u32)>, 
         }
         None => f32::from(em) / per_em,
     };
-    let held: Vec<(char, GlyphId)> = REPERTOIRE
-        .into_iter()
+    let held: Vec<(char, GlyphId)> = face
+        .repertoire()
+        .iter()
+        .cloned()
         .flatten()
         .filter_map(char::from_u32)
         .filter_map(|character| Some((character, font.glyph_index(character)?)))
