@@ -5,7 +5,7 @@ Voyagex turns a jailbroken **Kindle Voyage** into an offline **e-ink reader for 
 It is also **a base to fork**: a working architecture for your own software on a jailbroken Kindle, with this reader as the first thing built on it. [Make it yours](#fork-it).
 
 <p align="center">
-  <img src="docs/screenshots/kindle-voyage-front-page-classic-mac.png" width="32%" alt="Voyagex front page on a Kindle Voyage: a list of longform articles in the Classic Mac theme">
+  <img src="docs/screenshots/kindle-voyage-hacker-news-newspaper-theme.png" width="32%" alt="Hacker News on a Kindle Voyage: its stories as whole articles, with how far each is read, Newspaper theme">
   <img src="docs/screenshots/kindle-voyage-article-book-theme.png" width="32%" alt="A longform article with its lead image on the Kindle Voyage e-ink display, Book theme">
   <img src="docs/screenshots/kindle-voyage-ai-brief.png" width="32%" alt="AI brief of a magazine article on a Kindle Voyage: thesis and points, Newspaper theme">
 </p>
@@ -29,9 +29,9 @@ It is also **a base to fork**: a working architecture for your own software on a
 |---|---|---|---|
 | ![Kindle Voyage article page, Book theme](docs/screenshots/kindle-voyage-article-book-theme.png) | ![Kindle Voyage article page, Newspaper theme with a drop capital](docs/screenshots/kindle-voyage-article-newspaper-theme.png) | ![Kindle Voyage article page, Terminal theme in a monospace face](docs/screenshots/kindle-voyage-article-terminal-theme.png) | ![Kindle Voyage article page, Classic Mac theme with a window and a pixel font](docs/screenshots/kindle-voyage-article-classic-mac-theme.png) |
 
-| Aggregators & Archives | An archive | Old text with its table |
-|---|---|---|
-| ![Aggregators and archives on a Kindle Voyage: Hacker News, The Electric Typewriter, textfiles.com, and what was opened from them](docs/screenshots/kindle-voyage-aggregators-archives.png) | ![Browsing the sections of textfiles.com on a Kindle Voyage](docs/screenshots/kindle-voyage-archive.png) | ![A plain text file from a bulletin board with an 80-column table on a Kindle Voyage](docs/screenshots/kindle-voyage-text-file.png) |
+| Front page | Aggregators & Archives | An archive | Old text with its table |
+|---|---|---|---|
+| ![Voyagex front page on a Kindle Voyage: a list of longform articles in the Classic Mac theme](docs/screenshots/kindle-voyage-front-page-classic-mac.png) | ![Aggregators and archives on a Kindle Voyage: Hacker News, The Electric Typewriter, textfiles.com, and what was opened from them](docs/screenshots/kindle-voyage-aggregators-archives.png) | ![Browsing the sections of textfiles.com on a Kindle Voyage](docs/screenshots/kindle-voyage-archive.png) | ![A plain text file from a bulletin board with an 80-column table on a Kindle Voyage](docs/screenshots/kindle-voyage-text-file.png) |
 
 | Menu | Settings | Keyboard | Sleep screen |
 |---|---|---|---|
@@ -46,7 +46,7 @@ It is also **a base to fork**: a working architecture for your own software on a
 
 </details>
 
-The article and brief pages and the archives' front page show filler text from `fixtures/`.
+The article, brief and old text pages and the archives' front page show filler text from `fixtures/`.
 
 ## Requirements
 
@@ -91,7 +91,7 @@ Every screen says at the top where you are. The row under that says what is happ
 | Input | Does |
 |---|---|
 | tap the top, or swipe down from the top edge | the menu: `Fetch now`, light, text size, clock, battery, Wi-Fi, `Settings` |
-| tap the button in the row under the top | what it says: `Fetch now`, `Stop`, `Show`, `Refresh`, `Write brief`, `Try again`, `Join another` |
+| tap the button in the row under the top | what it says: `Fetch now`, `Stop`, `Show`, `Refresh`, `Write brief`, `Try again`, `Join one`, `Join another`, `Look again` |
 | tap a section's name at the foot of the front page | switches to it; to its first page where it is open |
 | tap an article | opens it where you left it |
 | tap the right two thirds of an article, the left third | next, previous page |
