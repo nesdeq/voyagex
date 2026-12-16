@@ -158,12 +158,12 @@ Keyboard                 over Wi-Fi's Join
 | swipe left, swipe right | next, previous page of the list | next, previous page; past the last page: back to where the text was opened from | |
 | swipe down from the top edge | the quick panel | the quick panel | the quick panel |
 | swipe up | | back to the front page; from a brief, to its article | closes the panel or the keyboard, goes a page of the settings back |
-| page keys | next, previous page of the list | next, previous page | |
+| page keys: right side, left side | next, previous page of the list | next, previous page; past the last page: back to where the text was opened from | |
 | power key, short | sleep | sleep | sleep |
 
 - A touch is the first contact of the panel's protocol B; further fingers are ignored.
 - A touch that ends within 9 mm (106 px at 300 px per inch) of where it began is a tap; one that travels further is a swipe along the axis it travelled most. Nothing that is tapped is smaller than 9 mm.
-- A tap that ends within 16 px of the left or right edge is dropped: a squeeze of a page key shows up as a touch that begins up to 35 px from the edge and ends within 5 px of it (measured).
+- A tap that ends within 16 px of the left or right edge is dropped: a squeeze of a page key shows up as a touch that begins up to 35 px from the edge and ends within 5 px of it (measured). What a finger does while a page key is down is the squeeze's too, wherever it ends.
 - The power key acts when it is let go.
 - The press of the power key that woke the Kindle is no request to sleep: it is the one whose event time is not later than the moment the write to `/sys/power/state` returned (*checked* on two wakes).
 

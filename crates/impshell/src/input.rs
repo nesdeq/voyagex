@@ -5,6 +5,7 @@ use std::sync::mpsc::Sender;
 use std::thread;
 
 use voyagex_funcore::input::evdev::Event;
+use voyagex_funcore::input::keys::MAPPING;
 
 use crate::{Message, sys};
 
@@ -13,9 +14,12 @@ const NODE_PREFIX: &str = "event";
 const CLASS: &str = "/sys/class/input";
 const KEYPAD: &str = "/dev/keypad";
 const KEYPAD_IOCTL_EVENT_ENABLE: u32 = sys::write_request::<u32>(b'B', 0x03);
+const KEY_MAPPING: &str = "/sys/bus/platform/devices/fsr_keypad.0/key_mapping";
 
-/// Has the page-press sensors send their keys, which Amazon's driver holds back until it is asked.
+/// Has the page-press sensors send their side's key, which Amazon's driver holds back until it is asked.
 pub fn enable_page_keys() -> io::Result<()> {
+    let path = Path::new(KEY_MAPPING);
+    sys::report(fs::write(path, MAPPING).map_err(sys::at(path)));
     let path = Path::new(KEYPAD);
     let keypad = File::open(path).map_err(sys::at(path))?;
     sys::ioctl(&keypad, KEYPAD_IOCTL_EVENT_ENABLE, &mut 1u32).map_err(sys::at(path))

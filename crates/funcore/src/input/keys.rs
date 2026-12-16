@@ -7,6 +7,9 @@ const KEY_POWER: u16 = 116;
 const RELEASED: i32 = 0;
 const PRESSED: i32 = 1;
 
+/// The page key driver's mapping in which both sensors of the left side send `KEY_PAGEUP` and both of the right `KEY_PAGEDOWN`.
+pub const MAPPING: &str = "2";
+
 /// A key by what it asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
@@ -60,9 +63,9 @@ mod tests {
         assert_eq!(Key::stroke(&Event { value: 0, ..press }), Some(Stroke::Released(Key::Power)), "and coming up");
         assert_eq!(Key::stroke(&Event { value: 2, ..press }), None, "a repeat is neither");
         let next = Event { code: KEY_PAGEDOWN, ..press };
-        assert_eq!(Key::stroke(&next), Some(Stroke::Pressed(Key::Next)), "the long page key");
+        assert_eq!(Key::stroke(&next), Some(Stroke::Pressed(Key::Next)), "a page key of the right side");
         let previous = Event { code: KEY_PAGEUP, ..press };
-        assert_eq!(Key::stroke(&previous), Some(Stroke::Pressed(Key::Previous)), "the short one");
+        assert_eq!(Key::stroke(&previous), Some(Stroke::Pressed(Key::Previous)), "and one of the left");
         assert_eq!(Key::stroke(&Event { code: 330, ..press }), None, "the panel's touch button is no key of ours");
         assert_eq!(Key::stroke(&Event { kind: 3, ..press }), None, "an axis with a key's code is none");
     }

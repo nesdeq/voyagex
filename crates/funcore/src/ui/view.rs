@@ -458,8 +458,15 @@ impl View {
                     Some(Stroke::Released(Key::Power)) if core::mem::take(&mut self.is_power_down) => {
                         self.take(Input::Key(Key::Power), now, picture, fonts)
                     }
-                    Some(Stroke::Pressed(key)) => self.take(Input::Key(key), now, picture, fonts),
-                    Some(Stroke::Released(_)) | None => Vec::new(),
+                    Some(Stroke::Pressed(key)) => {
+                        self.tracker.squeeze(true);
+                        self.take(Input::Key(key), now, picture, fonts)
+                    }
+                    Some(Stroke::Released(Key::Next | Key::Previous)) => {
+                        self.tracker.squeeze(false);
+                        Vec::new()
+                    }
+                    Some(Stroke::Released(Key::Power)) | None => Vec::new(),
                 }
             }
             Happening::Request(input) => self.take(input, now, picture, fonts),
@@ -1417,6 +1424,25 @@ mod tests {
         let back = bench.tap(500, 40);
         assert!(matches!(&back[1], Step::Write(path, _) if path == library::INDEX), "the progress is kept");
         assert!(matches!(bench.view.screen, Screen::Front), "and the front page shown");
+    }
+
+    #[test]
+    fn squeeze_of_a_page_key_turns_one_page() {
+        let mut bench = Bench::reading();
+        (0..3).for_each(|_| drop(bench.tap(900, 700)));
+        let event = |kind, code, value| Event { seconds: 0, micros: 0, kind, code, value };
+        let touched = [(3, 0x39, 1), (3, 0x35, 17), (3, 0x36, 883), (0, 0, 0)];
+        let lifted = [(3, 0x39, -1), (0, 0, 0)];
+        for (kind, code, value) in touched {
+            bench.feed(Happening::Event(Device::Panel, event(kind, code, value)), EVENING, 0);
+        }
+        bench.feed(Happening::Event(Device::Keys, event(1, 104, 1)), EVENING, 0);
+        bench.feed(Happening::Event(Device::Keys, event(1, 104, 0)), EVENING, 0);
+        for (kind, code, value) in lifted {
+            bench.feed(Happening::Event(Device::Panel, event(kind, code, value)), EVENING, 0);
+        }
+        let page = reading_of(&mut bench.view.screen).map(|reading| reading.pages.page);
+        assert_eq!(page, Some(2), "the touch a squeeze brings with it is no tap");
     }
 
     #[test]
