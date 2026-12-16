@@ -125,6 +125,7 @@ scripts/testpictures.py  writes the decoders' test pictures and the fixture lead
 fonts/            the fetched fonts (src) and the strikes baked from them (strikes); not in the repository
 hyphen/           the fetched hyphenation patterns; not in the repository
 fixtures/library  articles of filler text in the library's form, one with a drawn lead image, for the host renderer and for trying the reader
+docs/screenshots  the README's pictures: the front page, the quick panel and the settings from `vx shot`, the rest from the host renderer
 ```
 
 On the Kindle's userstore, in `voyagex/`: `voyagex` (the binary), `start.sh`, `dhcp.sh`, `voyagex.conf` (the job as installed), `boot` (the flag), `tries` (the count), `log` and `log.1` (this boot's sessions and the boot's before), `fonts/` (the strikes), `hyphen/` (the patterns), `library/` (the articles, their lead images and their briefs), `state/` (`settings`, `index`, `feeds`, `edition`), `secrets/` (`networks`: the Wi-Fi networks' names and passphrases; `openai`: the API key; both in the clear). On its root filesystem: `/etc/upstart/voyagex.conf`, nothing else.
