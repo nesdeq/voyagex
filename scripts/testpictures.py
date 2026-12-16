@@ -70,6 +70,13 @@ def jpeg(name: str, image: Image.Image, **options) -> None:
     (OUT / f"{name}.gray").write_bytes(decoded.convert("L").tobytes())
 
 
+def webp(name: str, image: Image.Image, **options) -> None:
+    held = io.BytesIO()
+    image.save(held, "WEBP", **options)
+    (OUT / f"{name}.webp").write_bytes(held.getvalue())
+    (OUT / f"{name}.gray").write_bytes(Image.open(io.BytesIO(held.getvalue())).convert("L").tobytes())
+
+
 def luma(red: int, green: int, blue: int) -> int:
     return (77 * red + 150 * green + 29 * blue) >> 8
 
@@ -140,6 +147,13 @@ def main() -> None:
     jpeg("progressive_420", image, subsampling="4:2:0", progressive=True)
     jpeg("progressive_restarts", image, subsampling="4:2:2", progressive=True, restart_marker_rows=1)
     jpeg("progressive_gray", image.convert("L"), progressive=True)
+    # In gray the light alone makes the picture, so that the decoder's is the same to the pixel.
+    gray = image.convert("L").convert("RGB")
+    webp("lossy_fine", gray, quality=90)
+    webp("lossy_coarse", gray, quality=10)
+    clear = gray.copy()
+    clear.putalpha(Image.linear_gradient("L").resize(JPEG_SIZE).point(lambda level: max(level, 1)))
+    webp("lossy_clear", clear, quality=60, exact=True)
     landscape().save(LEAD, "JPEG", quality=80, progressive=True)
 
     colour = lambda x, y: ((x * 31) % 256, (y * 41 + x) % 256, (x * y * 7) % 256)

@@ -1,13 +1,14 @@
 use std::collections::HashMap;
+use std::ops::RangeInclusive;
 use std::path::Path;
 use std::{fs, io};
 
 use ab_glyph_rasterizer::{Point, Rasterizer, point};
 use rustybuzz::ttf_parser::{GlyphId, OutlineBuilder, Tag};
 use rustybuzz::{Feature, UnicodeBuffer, Variation};
-use voyagex_funcore::domain::settings::Theme;
+use voyagex_funcore::domain::settings::{SIZES, Theme};
 use voyagex_funcore::gfx::face::{self, Face, PIXELS_PER_INCH, REPERTOIRE};
-use voyagex_funcore::gfx::font::{self, Drawn, Measures, PIXEL};
+use voyagex_funcore::gfx::font::{self, Drawn, PIXEL};
 use voyagex_funcore::gfx::picture::{FULL_COVER, Shape};
 use voyagex_funcore::ui::look::Type;
 use voyagex_funcore::ui::themes;
@@ -24,8 +25,8 @@ const BLACK: f32 = 900.0;
 const POINTS_PER_INCH: f32 = 72.0;
 /// The features that join or swap glyphs, switched off where two characters are shaped to find their kerning.
 const JOINING_FEATURES: [&[u8; 4]; 4] = [b"liga", b"clig", b"dlig", b"calt"];
-/// Characters past this one are symbols and lines, which are not kerned.
-const LAST_KERNED: char = '\u{203A}';
+/// The characters that are kerned: Latin and the typographic punctuation; the pairs of every other letter would double the strikes.
+const KERNED: [RangeInclusive<char>; 2] = [' '..='\u{17F}', '\u{2010}'..='\u{203A}'];
 
 /// The file a face is baked from and the weight it is set to where the file has a weight axis.
 fn source(face: Face) -> (&'static str, Option<f32>) {
@@ -43,6 +44,7 @@ fn source(face: Face) -> (&'static str, Option<f32>) {
         Face::PlexMonoBold => ("plexmono-bold.ttf", None),
         Face::ArkPixel10 => ("arkpixel10.ttf", None),
         Face::ArkPixel12 => ("arkpixel12.ttf", None),
+        Face::ArkPixelMono12 => ("arkpixel-mono12.ttf", None),
         Face::Jersey10 => ("jersey10.ttf", None),
     }
 }
@@ -54,7 +56,8 @@ pub fn bake(root: &Path) -> io::Result<()> {
         fs::remove_dir_all(&strikes)?;
     }
     fs::create_dir_all(&strikes)?;
-    let wanted: Vec<Type> = Theme::ALL.into_iter().flat_map(themes::strikes).collect();
+    let looks = Theme::ALL.into_iter().flat_map(|theme| (0..SIZES).map(move |size| (theme, size)));
+    let wanted: Vec<Type> = looks.flat_map(|(theme, size)| themes::strikes(theme, size)).collect();
     for face in Face::ALL {
         let mut sizes: Vec<u16> = wanted.iter().filter(|kind| kind.face == face).map(|kind| kind.em).collect();
         sizes.sort_unstable();
@@ -90,12 +93,6 @@ fn strike(data: &[u8], weight: Option<f32>, squares_per_em: Option<(u32, u32)>, 
         }
         None => f32::from(em) / per_em,
     };
-    let measures = Measures {
-        em,
-        ascent: (f32::from(font.ascender()) * scale).ceil() as i16,
-        descent: (-f32::from(font.descender()) * scale).ceil() as i16,
-        line_gap: (f32::from(font.line_gap()) * scale).round() as i16,
-    };
     let held: Vec<(char, GlyphId)> = REPERTOIRE
         .into_iter()
         .flatten()
@@ -110,8 +107,8 @@ fn strike(data: &[u8], weight: Option<f32>, squares_per_em: Option<(u32, u32)>, 
         held.iter().map(|(character, glyph)| draw(&font, *character, *glyph, advances[character], scale)).collect();
 
     let features: Vec<Feature> = JOINING_FEATURES.iter().map(|tag| Feature::new(Tag::from_bytes(tag), 0, ..)).collect();
-    let kerned: Vec<char> =
-        held.iter().map(|(character, _)| *character).filter(|character| *character <= LAST_KERNED).collect();
+    let is_kerned = |character: &char| KERNED.iter().any(|range| range.contains(character));
+    let kerned: Vec<char> = held.iter().map(|(character, _)| *character).filter(is_kerned).collect();
     let mut kerns = Vec::new();
     let mut buffer = UnicodeBuffer::new();
     for left in &kerned {
@@ -128,7 +125,7 @@ fn strike(data: &[u8], weight: Option<f32>, squares_per_em: Option<(u32, u32)>, 
             buffer = shaped.clear();
         }
     }
-    Some(font::write(&measures, &glyphs, &kerns))
+    Some(font::write(em, &glyphs, &kerns))
 }
 
 /// A glyph's cover at the scale, and its place from the pen.

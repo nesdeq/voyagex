@@ -32,10 +32,13 @@ fetch jersey10/OFL.txt jersey10.OFL.txt
 release=2026.11.10
 archive=$(mktemp)
 trap 'rm -f "$archive"' EXIT
-for size in 10 12; do
-    name=ark-pixel-font-${size}px-proportional-ttf-v$release.zip
+fetch_pixel() {
     curl --fail --silent --show-error --location --output "$archive" \
-        "https://github.com/TakWolf/ark-pixel-font/releases/download/$release/$name"
-    unzip -p "$archive" "ark-pixel-${size}px-proportional-latin.ttf" > "fonts/src/arkpixel$size.ttf"
+        "https://github.com/TakWolf/ark-pixel-font/releases/download/$release/ark-pixel-font-$1-ttf-v$release.zip"
+    unzip -p "$archive" "ark-pixel-$1-latin.ttf" > "fonts/src/$2"
     unzip -p "$archive" OFL.txt > fonts/src/arkpixel.OFL.txt
-done
+}
+
+fetch_pixel 10px-proportional arkpixel10.ttf
+fetch_pixel 12px-proportional arkpixel12.ttf
+fetch_pixel 12px-monospaced arkpixel-mono12.ttf

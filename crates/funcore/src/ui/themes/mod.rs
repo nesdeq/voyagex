@@ -3,74 +3,88 @@ mod art;
 use alloc::vec::Vec;
 
 use crate::domain::settings::{SIZES, Theme};
-use crate::gfx::face::{Face, TEXT_POINTS, pixels};
-use crate::gfx::{BLACK, WHITE, Waveform};
+use crate::gfx::face::{Face, MEDIUM, TEXT_POINTS, pixels};
+use crate::gfx::{BLACK, WHITE};
 use crate::ui::look::{Chrome, Look, Type};
 
-/// The pixel faces of the five text sizes, each with the pixels one of its squares takes.
-const MAC_TEXT: [(Face, u16, i32); SIZES] = [
-    (Face::ArkPixel12, 36, 3),
-    (Face::ArkPixel10, 40, 4),
-    (Face::ArkPixel12, 48, 4),
-    (Face::ArkPixel10, 50, 5),
-    (Face::ArkPixel12, 60, 5),
+/// The faces of the Mac's text, labels, titles and headlines at each text size, and the pixels one square of the text takes: a face of squares is set only where a square is whole pixels.
+const MAC: [(Type, Type, Type, Type, i32); SIZES] = [
+    (ark12(2), ark12(2), jersey(2), jersey(3), 2),
+    (ark10(3), ark12(2), jersey(2), jersey(3), 3),
+    (ark12(3), ark10(3), jersey(3), jersey(4), 3),
+    (ark10(4), ark10(3), jersey(3), jersey(4), 4),
+    (ark12(4), ark12(3), jersey(4), jersey(5), 4),
 ];
 
-fn set(face: Face, points: u32) -> Type {
-    Type { face, em: pixels(points) }
+const fn ark10(square: u16) -> Type {
+    Type { face: Face::ArkPixel10, em: 10 * square }
 }
 
-/// The look of a theme at a text size, counted from the smallest.
+const fn ark12(square: u16) -> Type {
+    Type { face: Face::ArkPixel12, em: 12 * square }
+}
+
+/// Jersey 10 has 56 squares in three ems.
+const fn jersey(square: u16) -> Type {
+    Type { face: Face::Jersey10, em: (56 * square + 1) / 3 }
+}
+
+/// The look of a theme at a text size, counted from the smallest. Text, labels, titles and headlines grow and shrink together; the masthead, the paper's own name, does not.
 pub fn look(theme: Theme, size: usize) -> Look {
-    let em = pixels(TEXT_POINTS[size.min(SIZES - 1)]);
+    let size = size.min(SIZES - 1);
+    let em = pixels(TEXT_POINTS[size]);
     let text = |face| Type { face, em };
     let line = |twentieths: i32| i32::from(em) * twentieths / 20;
+    // A face at these points where the text is medium, and in proportion elsewhere.
+    let scaled = |face, points: u32| {
+        let whole = u32::from(pixels(points)) * TEXT_POINTS[size];
+        Type { face, em: ((whole + TEXT_POINTS[MEDIUM] / 2) / TEXT_POINTS[MEDIUM]) as u16 }
+    };
+    // A margin that keeps the measure: larger text has a wider column.
+    let margin = |medium: i32, step: i32| medium - step * (size as i32 - MEDIUM as i32);
+    // The sizes 80, 64 and 48 columns of a typewriter's face fill the panel at.
+    let fixed = [21, 26, 34].map(|em| Type { face: Face::PlexMono, em });
     match theme {
-        Theme::Book | Theme::Night => {
-            let is_night = theme == Theme::Night;
-            Look {
-                ink: if is_night { WHITE } else { BLACK },
-                ground: if is_night { BLACK } else { WHITE },
-                regular: text(Face::Literata),
-                emphasis: text(Face::LiterataItalic),
-                strong: text(Face::LiterataBold),
-                smear: 0,
-                leading: line(29),
-                is_justified: true,
-                indent: i32::from(em),
-                gap: 0,
-                margin: 110,
-                capital: None,
-                headline: set(Face::LiterataBold, 22),
-                title: set(Face::LiterataBold, 12),
-                label: set(Face::Literata, 8),
-                masthead: set(Face::LiterataItalic, 14),
-                is_label_capitals: true,
-                chrome: Chrome::Bare,
-                turn: if is_night { Waveform::Gl16 } else { Waveform::Reagl },
-                art: art::book,
-            }
-        }
+        Theme::Book => Look {
+            ink: BLACK,
+            ground: WHITE,
+            regular: text(Face::Literata),
+            emphasis: text(Face::LiterataItalic),
+            strong: text(Face::LiterataBold),
+            fixed,
+            smear: 0,
+            leading: line(29),
+            is_justified: true,
+            indent: i32::from(em),
+            gap: 0,
+            margin: margin(110, 15),
+            capital: None,
+            headline: scaled(Face::LiterataBold, 22),
+            title: scaled(Face::LiterataBold, 12),
+            label: scaled(Face::Literata, 8),
+            masthead: Type { face: Face::LiterataItalic, em: pixels(14) },
+            chrome: Chrome::Bare,
+            art: art::book,
+        },
         Theme::Newspaper => Look {
             ink: BLACK,
             ground: WHITE,
             regular: text(Face::Newsreader),
             emphasis: text(Face::NewsreaderItalic),
             strong: text(Face::NewsreaderBold),
+            fixed,
             smear: 0,
             leading: line(27),
             is_justified: true,
             indent: i32::from(em),
             gap: 0,
-            margin: 64,
+            margin: margin(64, 8),
             capital: Some(Type { face: Face::Playfair, em: em * 29 / 10 }),
-            headline: set(Face::Playfair, 24),
-            title: set(Face::Playfair, 13),
-            label: set(Face::Newsreader, 8),
-            masthead: set(Face::Fraktur, 28),
-            is_label_capitals: true,
+            headline: scaled(Face::Playfair, 24),
+            title: scaled(Face::Playfair, 13),
+            label: scaled(Face::Newsreader, 8),
+            masthead: Type { face: Face::Fraktur, em: pixels(28) },
             chrome: Chrome::Ruled,
-            turn: Waveform::Reagl,
             art: art::newspaper,
         },
         Theme::Terminal => Look {
@@ -79,6 +93,7 @@ pub fn look(theme: Theme, size: usize) -> Look {
             regular: text(Face::PlexMono),
             emphasis: text(Face::PlexMonoItalic),
             strong: text(Face::PlexMonoBold),
+            fixed,
             smear: 0,
             leading: line(28),
             is_justified: false,
@@ -86,25 +101,24 @@ pub fn look(theme: Theme, size: usize) -> Look {
             gap: line(28),
             margin: 48,
             capital: None,
-            headline: set(Face::PlexMonoBold, 14),
-            title: set(Face::PlexMonoBold, 10),
-            label: set(Face::PlexMono, 8),
-            masthead: set(Face::PlexMonoBold, 10),
-            is_label_capitals: false,
+            headline: scaled(Face::PlexMonoBold, 14),
+            title: scaled(Face::PlexMonoBold, 10),
+            label: scaled(Face::PlexMono, 8),
+            masthead: Type { face: Face::PlexMonoBold, em: pixels(10) },
             chrome: Chrome::Inverse,
-            turn: Waveform::Reagl,
             art: art::terminal,
         },
         Theme::Mac => {
-            let (face, em, square) = MAC_TEXT[size.min(SIZES - 1)];
-            let text = Type { face, em };
-            let leading = i32::from(em) * 3 / 2;
+            let (text, label, title, headline, square) = MAC[size];
+            let leading = i32::from(text.em) * 3 / 2;
+            let mono = |square: u16| Type { face: Face::ArkPixelMono12, em: 12 * square };
             Look {
                 ink: BLACK,
                 ground: WHITE,
                 regular: text,
                 emphasis: text,
                 strong: text,
+                fixed: [mono(2), mono(2), mono(3)],
                 smear: square,
                 leading,
                 is_justified: false,
@@ -112,23 +126,21 @@ pub fn look(theme: Theme, size: usize) -> Look {
                 gap: leading / 2,
                 margin: 48,
                 capital: None,
-                headline: Type { face: Face::Jersey10, em: 75 },
-                title: Type { face: Face::Jersey10, em: 56 },
-                label: Type { face: Face::ArkPixel10, em: 30 },
-                masthead: Type { face: Face::Jersey10, em: 56 },
-                is_label_capitals: false,
+                headline,
+                title,
+                label,
+                masthead: jersey(3),
                 chrome: Chrome::Windows,
-                turn: Waveform::Reagl,
                 art: art::mac,
             }
         }
     }
 }
 
-/// Every face and size a theme sets something in, at any text size.
-pub fn strikes(theme: Theme) -> Vec<Type> {
+/// Every face and size a theme sets something in at a text size.
+pub fn strikes(theme: Theme, size: usize) -> Vec<Type> {
     let mut types: Vec<Type> = Vec::new();
-    for kind in (0..SIZES).flat_map(|size| look(theme, size).types().collect::<Vec<_>>()) {
+    for kind in look(theme, size).types() {
         if !types.contains(&kind) {
             types.push(kind);
         }
@@ -142,8 +154,8 @@ mod tests {
 
     #[test]
     fn pixel_faces_stand_on_whole_pixels() {
-        for theme in Theme::ALL {
-            for kind in strikes(theme) {
+        for (theme, size) in Theme::ALL.into_iter().flat_map(|theme| (0..SIZES).map(move |size| (theme, size))) {
+            for kind in strikes(theme, size) {
                 if let Some((squares, parts)) = kind.face.squares_per_em() {
                     let side = (u32::from(kind.em) * parts + squares / 2) / squares;
                     let em = (side * squares + parts / 2) / parts;
@@ -160,10 +172,23 @@ mod tests {
     }
 
     #[test]
-    fn every_theme_has_its_strikes() {
-        let book = strikes(Theme::Book);
-        assert!(book.contains(&Type { face: Face::Literata, em: 42 }), "the text at 10 pt");
+    fn everything_grows_with_the_text() {
+        for theme in Theme::ALL {
+            let looks: Vec<Look> = (0..SIZES).map(|size| look(theme, size)).collect();
+            for pair in looks.windows(2) {
+                let (small, large) = (&pair[0], &pair[1]);
+                assert!(small.regular.em < large.regular.em && small.leading < large.leading);
+                for (before, after) in
+                    [(small.label, large.label), (small.title, large.title), (small.headline, large.headline)]
+                {
+                    assert!(before.em <= after.em, "{} {} then {}", before.face.name(), before.em, after.em);
+                }
+                assert!(small.label.em <= small.regular.em && small.title.em > small.regular.em);
+                assert!(small.headline.em > small.title.em, "a headline stands out");
+            }
+        }
+        let book = strikes(Theme::Book, MEDIUM);
+        assert!(book.contains(&Type { face: Face::Literata, em: 38 }), "the text at 9 pt");
         assert!(book.contains(&Type { face: Face::LiterataBold, em: 92 }), "the headline at 22 pt");
-        assert_eq!(strikes(Theme::Night), book, "Night is set in Book's faces");
     }
 }

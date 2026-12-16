@@ -124,11 +124,11 @@ scripts/fetchhyphen.sh downloads the hyphenation patterns and their license into
 scripts/testpictures.py  writes the decoders' test pictures and the fixture lead image; run with uv
 fonts/            the fetched fonts (src) and the strikes baked from them (strikes); not in the repository
 hyphen/           the fetched hyphenation patterns; not in the repository
-fixtures/library  articles of filler text in the library's form, one with a drawn lead image, for the host renderer and for trying the reader
-docs/screenshots  the README's pictures: the front page, the quick panel and the settings from `vx shot`, the rest from the host renderer
+fixtures/         articles of filler text in the library's form, one with a drawn lead image, one a pick and one an old text with fixed lines, an index in which one is begun and one finished, and lists of the archives, for the host renderer and for trying the reader
+docs/screenshots  the README's pictures: the front page, an archive, the menu and the settings from `vx shot`, the rest from the host renderer
 ```
 
-On the Kindle's userstore, in `voyagex/`: `voyagex` (the binary), `start.sh`, `dhcp.sh`, `voyagex.conf` (the job as installed), `boot` (the flag), `tries` (the count), `log` and `log.1` (this boot's sessions and the boot's before), `fonts/` (the strikes), `hyphen/` (the patterns), `library/` (the articles, their lead images and their briefs), `state/` (`settings`, `index`, `feeds`, `edition`), `secrets/` (`networks`: the Wi-Fi networks' names and passphrases; `openai`: the API key; both in the clear). On its root filesystem: `/etc/upstart/voyagex.conf`, nothing else.
+On the Kindle's userstore, in `voyagex/`: `voyagex` (the binary), `start.sh`, `dhcp.sh`, `voyagex.conf` (the job as installed), `boot` (the flag), `tries` (the count), `log` and `log.1` (this boot's sessions and the boot's before), `fonts/` (the strikes), `hyphen/` (the patterns), `library/` (the articles, their lead images and their briefs), `state/` (`settings`, `index`, `feeds`, `edition`, `archive/` with the archives' lists that were looked at), `secrets/` (`networks`: the Wi-Fi networks' names and passphrases; `openai`: the API key; both in the clear). On its root filesystem: `/etc/upstart/voyagex.conf`, nothing else.
 
 ## Build
 
@@ -138,11 +138,11 @@ Any macOS or Linux with rustup builds everything; `rust-toolchain.toml` pins Rus
 cargo build --release -p voyagex-impshell --target armv7-unknown-linux-musleabihf
 ```
 
-The result is one static ELF of about 2.1 MB, three quarters of it TLS, at `target/armv7-unknown-linux-musleabihf/release/voyagex`. It is built for the Cortex-A9 and optimized as one program at link time, which takes 8 % off its size and 3 % off its computing time. NEON is off: measured on the Kindle, it takes 15 % off decryption, adds 4 % to page layout and gains nothing over all.
+The result is one static ELF of about 2.3 MB, three quarters of it TLS, at `target/armv7-unknown-linux-musleabihf/release/voyagex`. It is built for the Cortex-A9 and optimized as one program at link time, which takes 8 % off its size and 3 % off its computing time. NEON is off: measured on the Kindle, it takes 15 % off decryption, adds 4 % to page layout and gains nothing over all.
 
 The strikes are built once and after a change to a look's faces or sizes: `scripts/fetchfonts.sh`, then `cargo vx fonts`. The patterns are fetched once: `scripts/fetchhyphen.sh`.
 
-`cargo run --release -p voyagex-funcore --example shot -- DIRECTORY` walks the interface through the fixture library in every theme on the computer and writes each screen as a PNG.
+`cargo run --release -p voyagex-funcore --example shot -- DIRECTORY [SIZE]` walks the interface through the fixture library in every theme on the computer and writes each screen as a PNG, at the text size `SIZE` (`Smallest` to `Largest`, `Medium` unless it is given).
 
 ## Flash and control
 

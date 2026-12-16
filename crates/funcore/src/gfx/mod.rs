@@ -103,8 +103,6 @@ pub enum Waveform {
     /// All 16 grays at full fidelity.
     Gc16,
     /// 16 grays for text on white, without the flash.
-    Gl16,
-    /// As `Gl16`, with less of the page before left behind.
     Reagl,
     /// Black and white only, fast.
     Du,

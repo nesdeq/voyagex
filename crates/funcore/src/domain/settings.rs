@@ -3,6 +3,7 @@ use alloc::string::String;
 
 use crate::base::lines;
 use crate::base::time::Zone;
+use crate::domain::library::Section;
 use crate::domain::power::{BOOT_LIGHT, MOST_LIGHT};
 
 const THEME: &str = "theme";
@@ -12,8 +13,10 @@ const ZONE: &str = "zone";
 const MODEL: &str = "model";
 const EFFORT: &str = "effort";
 const LANGUAGE: &str = "language";
-/// The place of 10 pt among the text sizes.
-const DEFAULT_SIZE: usize = 1;
+const SECTION: &str = "section";
+/// The names of the text sizes, the smallest first, and the place of the one a reader begins with.
+pub const SIZE_NAMES: [&str; SIZES] = ["Smallest", "Small", "Medium", "Large", "Largest"];
+const DEFAULT_SIZE: usize = 2;
 /// How many text sizes there are.
 pub const SIZES: usize = 5;
 /// The model that writes the briefs unless another is chosen.
@@ -29,12 +32,11 @@ pub enum Theme {
     Book,
     Newspaper,
     Terminal,
-    Night,
     Mac,
 }
 
 impl Theme {
-    pub const ALL: [Self; 5] = [Self::Book, Self::Newspaper, Self::Terminal, Self::Night, Self::Mac];
+    pub const ALL: [Self; 4] = [Self::Book, Self::Newspaper, Self::Terminal, Self::Mac];
 
     /// The word the settings file names the theme by.
     pub fn name(self) -> &'static str {
@@ -42,7 +44,6 @@ impl Theme {
             Self::Book => "book",
             Self::Newspaper => "newspaper",
             Self::Terminal => "terminal",
-            Self::Night => "night",
             Self::Mac => "mac",
         }
     }
@@ -53,7 +54,6 @@ impl Theme {
             Self::Book => "Book",
             Self::Newspaper => "Newspaper",
             Self::Terminal => "Terminal",
-            Self::Night => "Night",
             Self::Mac => "Classic Mac",
         }
     }
@@ -93,6 +93,8 @@ pub struct Settings {
     pub model: String,
     pub effort: &'static str,
     pub language: Language,
+    /// The section of the front page that is open.
+    pub section: Section,
 }
 
 impl Default for Settings {
@@ -105,6 +107,7 @@ impl Default for Settings {
             model: DEFAULT_MODEL.into(),
             effort: DEFAULT_EFFORT,
             language: Language::default(),
+            section: Section::default(),
         }
     }
 }
@@ -118,7 +121,7 @@ impl Settings {
             theme: value(THEME)
                 .and_then(|name| Theme::ALL.into_iter().find(|theme| theme.name() == name))
                 .unwrap_or(first.theme),
-            size: value(SIZE).and_then(|size| size.parse().ok()).filter(|size| *size < SIZES).unwrap_or(first.size),
+            size: value(SIZE).and_then(|size| SIZE_NAMES.iter().position(|name| *name == size)).unwrap_or(first.size),
             light: value(LIGHT)
                 .and_then(|level| level.parse().ok())
                 .filter(|level| *level <= MOST_LIGHT)
@@ -131,6 +134,7 @@ impl Settings {
             language: value(LANGUAGE)
                 .and_then(|name| Language::ALL.into_iter().find(|language| language.name() == name))
                 .unwrap_or(first.language),
+            section: value(SECTION).and_then(Section::of_title).unwrap_or(first.section),
         }
     }
 
@@ -138,13 +142,14 @@ impl Settings {
     pub fn write(&self) -> String {
         let zone = if self.zone_rule.is_empty() { String::new() } else { format!("{ZONE} {}\n", self.zone_rule) };
         format!(
-            "{THEME} {}\n{SIZE} {}\n{LIGHT} {}\n{zone}{MODEL} {}\n{EFFORT} {}\n{LANGUAGE} {}\n",
+            "{THEME} {}\n{SIZE} {}\n{LIGHT} {}\n{zone}{MODEL} {}\n{EFFORT} {}\n{LANGUAGE} {}\n{SECTION} {}\n",
             self.theme.name(),
-            self.size,
+            SIZE_NAMES[self.size.min(SIZES - 1)],
             self.light,
             self.model,
             self.effort,
-            self.language.name()
+            self.language.name(),
+            self.section.title()
         )
     }
 
@@ -169,12 +174,13 @@ mod tests {
             model: "gpt-6.3-astra".into(),
             effort: "max",
             language: Language::German,
+            section: Section::Archives,
         };
         let text = settings.write();
         assert_eq!(
             text,
             format!(
-                "theme terminal\nsize 3\nlight 2047\nzone {RULE}\nmodel gpt-6.3-astra\neffort max\nlanguage German\n"
+                "theme terminal\nsize Large\nlight 2047\nzone {RULE}\nmodel gpt-6.3-astra\neffort max\nlanguage German\nsection Aggregators & Archives\n"
             ),
             "a line a setting"
         );
@@ -186,7 +192,7 @@ mod tests {
     fn what_is_not_read_is_as_at_first() {
         let first = Settings::default();
         assert_eq!(Settings::parse(""), first, "no file");
-        assert_eq!((first.theme, first.size, first.zone()), (Theme::Book, 1, Zone::UTC), "Book at 10 pt in UTC");
+        assert_eq!((first.theme, SIZE_NAMES[first.size], first.zone()), (Theme::Book, "Medium", Zone::UTC));
         assert_eq!(
             (first.model.as_str(), first.effort, first.language),
             (DEFAULT_MODEL, "high", Language::English),
@@ -199,14 +205,14 @@ mod tests {
         );
         assert_eq!(first.light, 512, "the light as a boot leaves it");
         assert_eq!(
-            Settings::parse("effort none\nlanguage Latin\n"),
+            Settings::parse("effort none\nlanguage Latin\nsection Sport\n"),
             first,
-            "an effort and a language that are not taken"
+            "an effort, a language and a section that are not taken"
         );
         assert_eq!(Settings::parse("zone Europe/Berlin\n").zone(), Zone::UTC, "a name is no rule");
         assert_eq!(
             first.write(),
-            "theme book\nsize 1\nlight 512\nmodel gpt-6.1-terra\neffort high\nlanguage English\n"
+            "theme book\nsize Medium\nlight 512\nmodel gpt-6.1-terra\neffort high\nlanguage English\nsection Magazines & Digests\n"
         );
     }
 }

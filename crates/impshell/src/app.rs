@@ -110,8 +110,8 @@ impl App {
                     let (free, total) = report(storage::space()).unwrap_or_default();
                     self.tell(Happening::Storage { free, total })
                 }
-                Step::LoadFonts(theme) => {
-                    self.fonts = load_fonts(theme);
+                Step::LoadFonts(theme, size) => {
+                    self.fonts = load_fonts(theme, size);
                     self.tell(Happening::FontsLoaded)
                 }
                 Step::End(ending) => return Ok(Some(ending)),
@@ -122,11 +122,11 @@ impl App {
     }
 }
 
-/// Reads the strikes a theme sets something in.
-fn load_fonts(theme: Theme) -> Fonts {
+/// Reads the strikes a theme sets something in at a text size.
+fn load_fonts(theme: Theme, size: usize) -> Fonts {
     let directory = Path::new(session::HOME).join(session::FONTS);
     let mut fonts = Fonts::default();
-    for kind in themes::strikes(theme) {
+    for kind in themes::strikes(theme, size) {
         let path = directory.join(face::file_name(kind.face, kind.em));
         if let Some(file) = report(fs::read(&path).map_err(sys::at(&path))) {
             fonts.add(kind.face, kind.em, file);
@@ -167,7 +167,7 @@ pub fn run() -> io::Result<Ending> {
     }
     let kinds: Vec<Option<Device>> = devices.iter().map(|(_, name)| Device::of_name(name)).collect();
     let mut app = App {
-        fonts: load_fonts(view.settings().theme),
+        fonts: load_fonts(view.settings().theme, view.settings().size),
         view,
         picture: Picture::new(geometry.width as usize, geometry.height as usize, WHITE),
         display,

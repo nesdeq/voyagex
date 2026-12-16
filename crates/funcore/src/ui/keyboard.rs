@@ -3,7 +3,6 @@ use alloc::vec::Vec;
 
 use crate::gfx::Rect;
 use crate::ui::elements::{Canvas, Frame, TARGET};
-use crate::ui::screens::menu::BACK;
 
 const PAD: i32 = 16;
 const LINE: i32 = 2;
@@ -40,8 +39,9 @@ pub struct Keyboard {
 /// Where a painted keyboard can be tapped.
 #[derive(Default)]
 pub struct Painted {
-    /// Above this a tap goes back.
+    /// Above this lies the top band.
     pub top: i32,
+    pub back: Rect,
     pub keys: Vec<(Rect, Key)>,
     /// What a key's tap changes: the line of what was typed, and the keys.
     pub field: Rect,
@@ -73,7 +73,8 @@ impl Keyboard {
     /// Paints the whole screen: what is asked for, what was typed, and the keys of the layer that is up.
     pub fn paint(&self, canvas: &mut Canvas, title: &str, asked: &str, enter: &str) -> Painted {
         let look = canvas.look;
-        let content = canvas.frame(&Frame { title, note: BACK, foot: [""; 3], is_closable: true }).content;
+        let framed = canvas.frame(&Frame { title, ..Frame::default() });
+        let content = framed.content;
         let line = canvas.line(look.title);
         let asked = canvas.fitted(look.title, asked, content.width);
         canvas.text(look.title, content.left, content.top + canvas.ascent(look.title), &asked);
@@ -82,7 +83,7 @@ impl Keyboard {
         let unit = area.width / ACROSS;
         let key_height = TARGET + PAD;
         let board = Rect { left: 0, top: content.bottom() - 4 * key_height, width: area.width, height: 4 * key_height };
-        let mut painted = Painted { top: content.top, keys: Vec::new(), field, board };
+        let mut painted = Painted { top: content.top, back: framed.foot[0], keys: Vec::new(), field, board };
         canvas.fill(&board, look.ground);
         self.paint_field(canvas, &painted);
         let rows = LAYERS[self.layer()];
@@ -104,7 +105,8 @@ impl Keyboard {
             for (key, word, halves) in row {
                 let width = halves * unit / 2;
                 let key_area = Rect { left, top: board.top + number as i32 * key_height, width, height: key_height };
-                canvas.button(&key_area, &word);
+                // A word is set smaller than a letter, so that it fits its key at every text size.
+                canvas.button(&key_area, if word.chars().count() > 1 { look.label } else { look.title }, &word);
                 painted.keys.push((key_area, key));
                 left += width;
             }

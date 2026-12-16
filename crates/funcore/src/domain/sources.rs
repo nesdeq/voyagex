@@ -1,4 +1,28 @@
-/// A publication the edition draws from.
+use alloc::string::String;
+
+use crate::format::html::{self, Token};
+use crate::format::rss::Item;
+use crate::net::http::Url;
+
+/// The category of 3 Quarks Daily's feed that its own essays stand in.
+const OWN_ESSAYS: &str = "Monday Magazine";
+/// How the text of the link begins by which 3 Quarks Daily sends its readers to the article it quotes.
+const ONWARD: &str = "here";
+/// Where n+1 files what is no article: dates of readings, and news of itself.
+const NOTICES: [&str; 2] = ["/online-only/events/", "/online-only/announcements/"];
+
+/// What a source is to its reader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// A publication, whose articles are its own.
+    Magazine,
+    /// One that points to articles of others, day by day.
+    Digest,
+    /// One whose lists of articles are looked through, and from which nothing comes unasked.
+    Archive,
+}
+
+/// Where the articles come from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Quanta,
@@ -6,10 +30,44 @@ pub enum Source {
     Noema,
     Aeon,
     NPlusOne,
+    ThreeQuarks,
+    ArtsLetters,
+    Typewriter,
+    TextFiles,
+    HackerNews,
+}
+
+/// Where an item of a feed has its article.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Lead {
+    /// On a page of the source's own.
+    Own(String),
+    /// On a page of somebody else's.
+    Pick(String),
 }
 
 impl Source {
-    pub const ALL: [Self; 5] = [Self::Quanta, Self::Nautilus, Self::Noema, Self::Aeon, Self::NPlusOne];
+    /// Every source, those of a kind side by side.
+    pub const ALL: [Self; 10] = [
+        Self::Quanta,
+        Self::Nautilus,
+        Self::Noema,
+        Self::Aeon,
+        Self::NPlusOne,
+        Self::ThreeQuarks,
+        Self::ArtsLetters,
+        Self::HackerNews,
+        Self::Typewriter,
+        Self::TextFiles,
+    ];
+
+    pub fn kind(self) -> Kind {
+        match self {
+            Self::Quanta | Self::Nautilus | Self::Noema | Self::Aeon | Self::NPlusOne => Kind::Magazine,
+            Self::ThreeQuarks | Self::ArtsLetters => Kind::Digest,
+            Self::Typewriter | Self::TextFiles | Self::HackerNews => Kind::Archive,
+        }
+    }
 
     /// The short name the library's directories and the index know the source by.
     pub fn name(self) -> &'static str {
@@ -19,10 +77,19 @@ impl Source {
             Self::Noema => "noema",
             Self::Aeon => "aeon",
             Self::NPlusOne => "nplusone",
+            Self::ThreeQuarks => "3quarks",
+            Self::ArtsLetters => "aldaily",
+            Self::Typewriter => "tetw",
+            Self::TextFiles => "textfiles",
+            Self::HackerNews => "hackernews",
         }
     }
 
-    /// The publication's name as a reader is shown it.
+    pub fn of_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|source| source.name() == name)
+    }
+
+    /// The source's name as a reader is shown it.
     pub fn title(self) -> &'static str {
         match self {
             Self::Quanta => "Quanta Magazine",
@@ -30,10 +97,36 @@ impl Source {
             Self::Noema => "Noema",
             Self::Aeon => "Aeon",
             Self::NPlusOne => "n+1",
+            Self::ThreeQuarks => "3 Quarks Daily",
+            Self::ArtsLetters => "Arts & Letters Daily",
+            Self::Typewriter => "The Electric Typewriter",
+            Self::TextFiles => "textfiles.com",
+            Self::HackerNews => "Hacker News",
         }
     }
 
-    /// The feed whose items the source's articles are.
+    /// The name a source that points to others goes by for short.
+    pub fn short(self) -> &'static str {
+        match self {
+            Self::ThreeQuarks => "3QD",
+            Self::ArtsLetters => "A&L Daily",
+            Self::Typewriter => "TETW",
+            Self::HackerNews => "HN",
+            _ => self.title(),
+        }
+    }
+
+    /// What an archive holds, for a reader who does not know it; nothing for any other source.
+    pub fn about(self) -> &'static str {
+        match self {
+            Self::Typewriter => "Great essays by subject and author",
+            Self::TextFiles => "Bulletin board texts, 1980 to 1995",
+            Self::HackerNews => "What programmers are reading now",
+            _ => "",
+        }
+    }
+
+    /// The feed that names the source's articles; an archive's first list.
     pub fn feed(self) -> &'static str {
         match self {
             Self::Quanta => "https://www.quantamagazine.org/feed/",
@@ -41,18 +134,131 @@ impl Source {
             Self::Noema => "https://www.noemamag.com/feed/",
             Self::Aeon => "https://aeon.co/feed.rss",
             Self::NPlusOne => "https://www.nplusonemag.com/feed/",
+            Self::ThreeQuarks => "https://3quarksdaily.com/feed",
+            Self::ArtsLetters => "https://www.aldaily.com/feed/",
+            Self::Typewriter => "https://tetw.org/menu",
+            Self::TextFiles => "http://textfiles.com/directory.html",
+            Self::HackerNews => "https://news.ycombinator.com/",
         }
     }
+
+    pub fn of_feed(address: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|source| source.feed() == address)
+    }
+
+    /// The source a page belongs to, by its site.
+    pub fn of_page(page: &Url) -> Option<Self> {
+        Self::ALL.into_iter().find(|source| Url::parse(source.feed()).is_some_and(|feed| feed.site() == page.site()))
+    }
+
+    /// Whether the titles the source gives are the articles' own, rather than what it says of them.
+    pub fn has_titles(self) -> bool {
+        self != Self::ArtsLetters
+    }
+
+    /// Where an item of the source's feed has its article; none where it has none, as a poem or a film that is shown has not.
+    pub fn lead(self, item: &Item) -> Option<Lead> {
+        match self {
+            Self::ThreeQuarks if item.categories.iter().any(|category| category == OWN_ESSAYS) => {
+                Some(Lead::Own(item.link.clone()))
+            }
+            Self::ThreeQuarks => onward(&item.content).map(Lead::Pick),
+            Self::NPlusOne if NOTICES.iter().any(|notices| item.link.contains(notices)) => None,
+            _ if self.kind() == Kind::Magazine => Some(Lead::Own(item.link.clone())),
+            _ => Some(Lead::Pick(item.link.clone())),
+        }
+    }
+}
+
+/// An address in the form it is asked for: over HTTPS, but for textfiles.com, which answers in the clear alone.
+pub fn reached(url: Url) -> Url {
+    if Source::of_page(&url) == Some(Source::TextFiles) { url } else { url.secured() }
+}
+
+/// Who wrote what a digest quotes, and where it appeared, where the first paragraph of its item says so: `A. Writer in Time:`.
+pub fn credit(item: &Item) -> Option<(String, String)> {
+    let (first, _) = item.content.split_once("</p>")?;
+    let told = html::text(first);
+    let told = told.strip_suffix(':')?;
+    let (author, publication) = [" in ", " at "].iter().filter_map(|between| told.split_once(between)).min()?;
+    Some((author.into(), publication.into()))
+}
+
+/// The address of the last link of a fragment whose text sends the reader onward.
+fn onward(fragment: &str) -> Option<String> {
+    let (mut address, mut found) = (None, None);
+    for token in html::tokens(fragment) {
+        match token {
+            Token::Open { name, attributes } if name.eq_ignore_ascii_case("a") => {
+                address = html::attribute(attributes, "href");
+            }
+            Token::Text(text) if text.trim_start().starts_with(ONWARD) => found = address.take().or(found),
+            Token::Close(name) if name.eq_ignore_ascii_case("a") => address = None,
+            _ => {}
+        }
+    }
+    found
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::net::http::Url;
 
     #[test]
     fn every_feed_is_a_secure_address() {
-        let is_secure = |source: Source| Url::parse(source.feed()).is_some_and(|url| url.is_secure);
-        assert!(Source::ALL.into_iter().all(is_secure), "each over HTTPS");
+        for source in Source::ALL {
+            let url = Url::parse(source.feed()).expect("an address");
+            assert_eq!(url.is_secure, source != Source::TextFiles, "{}: one site alone has no HTTPS", source.title());
+            assert_eq!(reached(url.clone()), url, "and is asked as it is named");
+            assert_eq!(source.about().is_empty(), source.kind() != Kind::Archive, "an archive says what it holds");
+        }
+        let plain = Url::parse("http://example.org/a").expect("an address");
+        assert!(reached(plain).is_secure, "any other page is asked over HTTPS");
+    }
+
+    #[test]
+    fn sources_by_name_and_by_page() {
+        for source in Source::ALL {
+            assert_eq!(Source::of_name(source.name()), Some(source));
+        }
+        let of_page = |address: &str| Url::parse(address).and_then(|url| Source::of_page(&url));
+        assert_eq!(of_page("https://nplusonemag.com/issue-54/reviews/a/"), Some(Source::NPlusOne), "without its www.");
+        assert_eq!(of_page("https://example.org/a"), None, "a page of nobody's here");
+    }
+
+    #[test]
+    fn items_lead_to_their_articles() {
+        let item = |category: &str, content: &str| Item {
+            link: "https://3quarksdaily.com/a.html".into(),
+            content: content.into(),
+            categories: [String::from(category)].into(),
+            ..Item::default()
+        };
+        let quoted = item(
+            "Recommended Reading",
+            "<p>A. Writer in <em>Time</em>:</p><p>Quoted, with <a href=\"https://example.org/aside\">a link</a>.</p><p>More <a href=\"https://time.com/a?x=1&amp;y=2\">here</a>.</p>",
+        );
+        assert_eq!(
+            Source::ThreeQuarks.lead(&quoted),
+            Some(Lead::Pick("https://time.com/a?x=1&y=2".into())),
+            "the article that is quoted"
+        );
+        assert_eq!(credit(&quoted), Some(("A. Writer".into(), "Time".into())), "with who wrote it, and where");
+        let film = item("Recommended Reading", "<iframe src=\"https://example.org/film\"></iframe>");
+        assert_eq!(Source::ThreeQuarks.lead(&film), None, "a film has no article");
+        let loose = item("Recommended Reading", "<p>Snow has a dozen words in the north.</p>");
+        assert_eq!((credit(&film), credit(&loose)), (None, None), "another paragraph credits nobody");
+        let essay = item("Monday Magazine", "<p>Look <a href=\"https://example.org/b\">here</a>.</p>");
+        let own = Some(Lead::Own("https://3quarksdaily.com/a.html".into()));
+        assert_eq!(Source::ThreeQuarks.lead(&essay), own, "an essay of its own");
+        assert_eq!(Source::Aeon.lead(&essay), own, "as a magazine's articles are");
+        let notice =
+            Item { link: "https://www.nplusonemag.com/online-only/events/a-reading/".into(), ..Item::default() };
+        assert_eq!(Source::NPlusOne.lead(&notice), None, "the date of a reading is no article");
+        assert_eq!(
+            Source::ArtsLetters.lead(&essay),
+            Some(Lead::Pick("https://3quarksdaily.com/a.html".into())),
+            "a digest's links lead to others"
+        );
     }
 }

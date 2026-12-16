@@ -3,9 +3,11 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::base::text;
-use crate::codec::{jpeg, png};
+use crate::codec::{jpeg, png, webp};
+use crate::domain::sources::{Kind, Source};
 use crate::gfx::picture::Picture;
 use crate::gfx::scale::scale;
+use crate::net::http::Url;
 
 /// The directory in the home that holds the articles, and the path of the index.
 pub const LIBRARY: &str = "library";
@@ -34,6 +36,35 @@ pub enum Progress {
     Read,
 }
 
+/// The two sections of the front page: what comes by itself, and what is looked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Section {
+    #[default]
+    Magazines,
+    Archives,
+}
+
+impl Section {
+    pub const ALL: [Self; 2] = [Self::Magazines, Self::Archives];
+
+    /// The section a source belongs to.
+    pub fn of(source: Source) -> Self {
+        if source.kind() == Kind::Archive { Self::Archives } else { Self::Magazines }
+    }
+
+    /// The section's name, as a reader is shown it and as the settings file has it.
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Magazines => "Magazines & Digests",
+            Self::Archives => "Aggregators & Archives",
+        }
+    }
+
+    pub fn of_title(title: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|section| section.title() == title)
+    }
+}
+
 /// What the index keeps of an article.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Entry {
@@ -46,6 +77,14 @@ pub struct Entry {
     pub words: u32,
     pub progress: Progress,
     pub has_brief: bool,
+    /// Where it appeared, where that is not its source.
+    pub publication: String,
+    /// What tells it from every other article: the key of its page's address, or its path where its file names none.
+    pub key: String,
+    /// When it was last opened, in seconds of UTC; 0 where it never was.
+    pub opened: i64,
+    /// The sources that picked it, which the index's file leaves to the feeds'.
+    pub picked: Vec<Source>,
 }
 
 /// Whether a file of the library is an article.
@@ -73,13 +112,15 @@ pub fn image_ending(image: &[u8]) -> Option<&'static str> {
     match image {
         [0xFF, 0xD8, ..] => Some(".jpg"),
         [0x89, b'P', b'N', b'G', ..] => Some(".png"),
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some(".webp"),
         _ => None,
     }
 }
 
 /// An image as it was fetched, made ready for a panel of a width: gray, no wider than the panel, as a PNG file.
 pub fn lead(image: &[u8], width: usize) -> Option<Vec<u8>> {
-    let (wide, high, pixels) = jpeg::decode(image, width).or_else(|_| png::decode(image)).ok()?;
+    let decoded = jpeg::decode(image, width).or_else(|_| png::decode(image)).or_else(|_| webp::decode(image));
+    let (wide, high, pixels) = decoded.ok()?;
     let picture = Picture::of(wide, high, pixels);
     let picture = if wide > width { scale(&picture, width, (high * width / wide).max(1)) } else { picture };
     Some(png::encode(picture.width(), picture.height(), picture.pixels()))
@@ -99,9 +140,12 @@ pub struct Article<'a> {
     pub title: &'a str,
     /// The source's short name.
     pub source: &'a str,
+    /// Where it appeared, where that is not its source.
+    pub publication: &'a str,
     pub author: &'a str,
-    /// The date as `yyyy-mm-dd`.
+    /// The date it appeared and the day its source brought it, both as `yyyy-mm-dd`.
     pub published: &'a str,
+    pub day: &'a str,
     pub url: &'a str,
     pub guid: &'a str,
     /// The name of the lead image's file beside the article's.
@@ -110,9 +154,9 @@ pub struct Article<'a> {
 }
 
 impl Article<'_> {
-    /// The path of the article's file from the home, without its ending: the library, the source, the date and the title's slug.
+    /// The path of the article's file from the home, without its ending: the library, the source, the day and the title's slug.
     pub fn stem(&self) -> String {
-        format!("{LIBRARY}/{}/{}-{}", self.source, self.published, text::slug(self.title))
+        format!("{LIBRARY}/{}/{}-{}", self.source, self.day, text::slug(self.title))
     }
 
     pub fn path(&self) -> String {
@@ -132,6 +176,9 @@ impl Article<'_> {
             line(self.guid),
             text::words(self.body),
         );
+        if !self.publication.is_empty() {
+            front += &format!("publication: {}\n", line(self.publication));
+        }
         front.extend(self.image.map(|image| format!("image: {image}\n")));
         format!("{front}{FENCE}\n\n{}\n", self.body.trim_end())
     }
@@ -149,8 +196,40 @@ impl Entry {
             title: field("title"),
             author: field("author"),
             words: field("words").parse().unwrap_or(0),
+            publication: field("publication"),
+            key: Url::parse(&field("url")).map_or_else(|| path.into(), |url| url.key()),
             ..Self::default()
         })
+    }
+
+    /// The day its source brought it, which its file's name begins with.
+    fn day(&self) -> &str {
+        text::day(self.path.rsplit('/').next().unwrap_or_default()).unwrap_or_default()
+    }
+
+    /// What the list is ordered by: the date it is shown with, then the day it came.
+    fn dates(&self) -> (&str, &str) {
+        (if self.published.is_empty() { self.day() } else { &self.published }, self.day())
+    }
+
+    /// Where it appeared, as a reader is shown it.
+    pub fn place(&self) -> &str {
+        match self.publication.is_empty() {
+            true => Source::of_name(&self.source).map_or(&self.source, |source| source.title()),
+            false => &self.publication,
+        }
+    }
+
+    /// Whether a source brought or picked it.
+    pub fn is_from(&self, source: Source) -> bool {
+        self.source == source.name() || self.picked.contains(&source)
+    }
+
+    /// The one section it stands in: the archives' where one of them brought it and no digest picked it.
+    pub fn section(&self) -> Section {
+        let is_sought = Source::of_name(&self.source).is_some_and(|source| Section::of(source) == Section::Archives);
+        let is_delivered = self.picked.iter().any(|source| Section::of(*source) == Section::Magazines);
+        if is_sought && !is_delivered { Section::Archives } else { Section::Magazines }
     }
 
     fn parse(line: &str) -> Option<Self> {
@@ -168,7 +247,23 @@ impl Entry {
             }
         };
         let has_brief = fields.next()? == HAS_BRIEF;
-        Some(Self { path, published, source, title, author, words, progress, has_brief })
+        let mut last = || fields.next().unwrap_or_default();
+        let (publication, key, opened) = (last().into(), last().into(), last().parse().unwrap_or(0));
+        let picked = Vec::new();
+        Some(Self {
+            path,
+            published,
+            source,
+            title,
+            author,
+            words,
+            progress,
+            has_brief,
+            publication,
+            key,
+            opened,
+            picked,
+        })
     }
 
     fn line(&self) -> String {
@@ -187,6 +282,9 @@ impl Entry {
             self.words.to_string(),
             progress,
             if self.has_brief { HAS_BRIEF.into() } else { String::new() },
+            clean(&self.publication),
+            clean(&self.key),
+            self.opened.to_string(),
         ];
         fields.join(&FIELD.to_string())
     }
@@ -201,7 +299,20 @@ pub struct Index {
 impl Index {
     /// Reads the index file; a line that is not an entry's is left out.
     pub fn parse(text: &str) -> Self {
-        Self { entries: text.lines().filter_map(Entry::parse).collect() }
+        let mut index = Self { entries: text.lines().filter_map(Entry::parse).collect() };
+        index.sort();
+        index
+    }
+
+    fn sort(&mut self) {
+        self.entries.sort_by(|a, b| b.dates().cmp(&a.dates()).then_with(|| a.title.cmp(&b.title)));
+    }
+
+    /// The place of the article to go on with in a section: of those that are begun the one opened last.
+    pub fn begun(&self, section: Section) -> Option<usize> {
+        let is_begun = |entry: &Entry| entry.opened > 0 && matches!(entry.progress, Progress::Begun(..));
+        let begun = self.entries.iter().enumerate().filter(|(_, entry)| is_begun(entry) && entry.section() == section);
+        begun.max_by_key(|(_, entry)| entry.opened).map(|(at, _)| at)
     }
 
     /// The index file's text.
@@ -209,17 +320,18 @@ impl Index {
         self.entries.iter().map(|entry| entry.line() + "\n").collect()
     }
 
-    /// The article files among the library's that the index does not know.
+    /// The article files among the library's that the index does not know, or whose key it does not.
     pub fn missing<'a>(&self, files: &'a [String]) -> Vec<&'a str> {
-        let is_known = |path: &str| self.entries.iter().any(|entry| entry.path == path);
+        let is_known = |path: &str| self.entries.iter().any(|entry| entry.path == path && !entry.key.is_empty());
         files.iter().map(String::as_str).filter(|path| is_article(path) && !is_known(path)).collect()
     }
 
-    /// Takes in an entry in place of the one of its path, and puts the newest first.
+    /// Takes in an entry in place of the one of its path, of which it keeps how far and when it was read, and puts the newest first.
     pub fn add(&mut self, entry: Entry) {
-        self.entries.retain(|known| known.path != entry.path);
-        self.entries.push(entry);
-        self.entries.sort_by(|a, b| b.published.cmp(&a.published).then_with(|| a.title.cmp(&b.title)));
+        let known = self.entries.iter().position(|known| known.path == entry.path).map(|at| self.entries.remove(at));
+        let (progress, opened) = known.map_or((entry.progress, entry.opened), |known| (known.progress, known.opened));
+        self.entries.push(Entry { progress, opened, ..entry });
+        self.sort();
     }
 
     /// Drops the entries whose files the library no longer holds.
@@ -248,8 +360,10 @@ mod tests {
         let article = Article {
             title: "The Long Way: Round",
             source: "aeon",
+            publication: "",
             author: "A. Writer",
             published: "2026-12-14",
+            day: "2026-12-14",
             url: "https://example.org/a",
             guid: "a1",
             image: Some("2026-12-14-the-long-way-round.jpg"),
@@ -264,6 +378,77 @@ mod tests {
         assert!(file.ends_with("image: 2026-12-14-the-long-way-round.jpg\n---\n\nFirst paragraph.\n\nSecond.\n"));
         let entry = Entry::of_file(&article.path(), &file).expect("an article file");
         assert_eq!((entry.title.as_str(), entry.words), ("The Long Way: Round", 3), "it reads back");
+        assert_eq!(
+            (entry.key.as_str(), entry.place()),
+            ("example.org/a", "Aeon"),
+            "told by its address, shown by its source"
+        );
+        let picked = Article { source: "3quarks", publication: "The Review", published: "1996-12-01", ..article };
+        assert_eq!(picked.path(), "library/3quarks/2026-12-14-the-long-way-round.md", "filed by the day it was picked");
+        let entry = Entry::of_file(&picked.path(), &picked.file()).expect("an article file");
+        assert_eq!(
+            (entry.place(), entry.published.as_str()),
+            ("The Review", "1996-12-01"),
+            "where and when it appeared"
+        );
+        let bare = Entry::of_file("library/aeon/b.md", "---\ntitle: B\n---\n\nText.\n").expect("an article file");
+        assert_eq!(bare.key, "library/aeon/b.md", "without an address its path tells it");
+    }
+
+    #[test]
+    fn list_is_ordered_by_the_date_an_article_is_shown_with() {
+        let entry =
+            |path: &str, published: &str| Entry { path: path.into(), published: published.into(), ..Entry::default() };
+        let mut index = Index::default();
+        index.add(entry("library/3quarks/2026-12-14-old.md", "1996-12-01"));
+        index.add(entry("library/aeon/2026-12-13-a.md", "2026-12-13"));
+        index.add(entry("library/aeon/2026-12-12-undated.md", ""));
+        index.add(entry("library/3quarks/2026-12-14-picked.md", "2026-12-13"));
+        let names = |index: &Index| index.entries.iter().map(|entry| entry.path.clone()).collect::<Vec<_>>();
+        let expected =
+            ["3quarks/2026-12-14-picked", "aeon/2026-12-13-a", "aeon/2026-12-12-undated", "3quarks/2026-12-14-old"];
+        assert_eq!(names(&index), expected.map(|name| format!("library/{name}.md")), "one without a date by its day");
+        let turned: String = index.write().lines().rev().map(|line| format!("{line}\n")).collect();
+        assert_eq!(names(&Index::parse(&turned)), names(&index), "whatever order its file is in");
+    }
+
+    #[test]
+    fn article_stands_in_one_section() {
+        let entry = |name: &str, source: Source, picked: &[Source], opened: i64| Entry {
+            path: format!("library/{}/2026-12-14-{name}.md", source.name()),
+            source: source.name().into(),
+            title: name.into(),
+            picked: picked.into(),
+            progress: Progress::Begun(Position::default(), 10),
+            opened,
+            ..Entry::default()
+        };
+        let mut index = Index::default();
+        index.add(entry("a", Source::Aeon, &[Source::Typewriter], 5));
+        index.add(entry("b", Source::ThreeQuarks, &[Source::ThreeQuarks], 9));
+        index.add(entry("c", Source::HackerNews, &[Source::HackerNews], 12));
+        index.add(entry("d", Source::HackerNews, &[Source::HackerNews, Source::ArtsLetters], 0));
+        let [magazines, archives] = Section::ALL;
+        let sections: Vec<Section> = index.entries.iter().map(Entry::section).collect();
+        assert_eq!(sections, [magazines, magazines, archives, magazines], "what a digest picks is delivered");
+        assert_eq!((index.begun(magazines), index.begun(archives)), (Some(1), Some(2)), "the one opened last");
+        index.entries[1].progress = Progress::Read;
+        assert_eq!(index.begun(magazines), Some(0), "a finished one is not gone on with");
+        for section in Section::ALL {
+            assert_eq!(Section::of_title(section.title()), Some(section));
+        }
+    }
+
+    #[test]
+    fn index_of_before_learns_its_keys() {
+        let line = "library/aeon/a.md\t2026-12-14\taeon\tA\tB. C.\t10\tread\t\n";
+        let mut index = Index::parse(line);
+        assert_eq!(index.entries[0].progress, Progress::Read, "a line without the later fields is read");
+        assert_eq!(index.missing(&["library/aeon/a.md".into()]), ["library/aeon/a.md"], "its file is asked for again");
+        index.add(Entry::of_file("library/aeon/a.md", FILE).expect("an article file"));
+        let entry = &index.entries[0];
+        assert_eq!((entry.key.as_str(), entry.progress), ("example.org/a", Progress::Read), "and its progress is kept");
+        assert!(index.missing(&["library/aeon/a.md".into()]).is_empty());
     }
 
     #[test]
@@ -273,6 +458,7 @@ mod tests {
         assert_eq!(entry.progress, Progress::Unread, "a new article is unread");
         entry.progress = Progress::Begun(Position { block: 12, byte: 40 }, 37);
         entry.has_brief = true;
+        entry.opened = 1_797_352_861;
         let older =
             Entry { path: "library/quanta/2026-12-01-b.md".into(), published: "2026-12-01".into(), ..Entry::default() };
         let read = Entry { progress: Progress::Read, ..older.clone() };
@@ -293,8 +479,8 @@ mod tests {
                 .map(String::from)
                 .into();
         let mut index = Index::default();
-        index.add(Entry { path: "library/aeon/a.md".into(), ..Entry::default() });
-        index.add(Entry { path: "library/aeon/gone.md".into(), ..Entry::default() });
+        index.add(Entry { path: "library/aeon/a.md".into(), key: "a".into(), ..Entry::default() });
+        index.add(Entry { path: "library/aeon/gone.md".into(), key: "gone".into(), ..Entry::default() });
         assert_eq!(
             index.missing(&files),
             ["library/aeon/b.md"],

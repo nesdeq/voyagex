@@ -1,3 +1,4 @@
+pub mod archive;
 pub mod brief;
 pub mod edition;
 pub mod library;

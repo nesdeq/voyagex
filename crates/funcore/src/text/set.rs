@@ -60,14 +60,15 @@ pub fn set(block: &Block, column: &Column, metrics: &impl Metrics) -> Vec<Vec<Ru
         push(Item::Box { width: column.indent }, None);
     }
     let text = block.text.as_str();
-    let mut at = 0;
+    let (mut at, mut is_begun) = (0, false);
     for word in text.split(' ') {
         let (start, end) = (at, at + word.len());
         at = end + 1;
         if word.is_empty() {
             continue;
         }
-        if start > 0 {
+        // A large first letter that is a word of its own leaves no space before the next.
+        if is_begun {
             let space = metrics.width(" ", block.style_at(start - 1));
             push(Item::Glue { width: space, stretch: space / STRETCH_PART, shrink: space / SHRINK_PART }, None);
         }
@@ -76,6 +77,7 @@ pub fn set(block: &Block, column: &Column, metrics: &impl Metrics) -> Vec<Vec<Ru
             .into_iter()
             .filter(|part| !part.range.is_empty())
         {
+            is_begun = true;
             let style = block.style_at(part.range.start);
             push(Item::Box { width: metrics.width(&text[part.range.clone()], style) }, Some((part.range, style)));
             if let Some(hyphen) = part.hyphen {
@@ -247,5 +249,6 @@ mod tests {
             set, expected,
             "the first line leaves out the letter and is 40 shorter, the next has the whole width"
         );
+        assert_eq!(lines("X aa bb", &column)[0][0], (0, "aa", false), "a letter that is a word leaves no space");
     }
 }

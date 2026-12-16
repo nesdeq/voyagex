@@ -1,4 +1,8 @@
+use alloc::format;
+use alloc::string::String;
+
 use crate::domain::power;
+use crate::domain::settings::{SIZE_NAMES, SIZES};
 use crate::gfx::Rect;
 use crate::ui::elements::{Canvas, TARGET};
 
@@ -6,39 +10,58 @@ const PAD: i32 = 16;
 const LINE: i32 = 2;
 const EDGE: i32 = 6;
 
-/// Where the quick panel lies, and the band of it that sets the light.
+/// Where the menu lies, and in it the bands that set the light and the text size, and the button that opens the settings.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Panel {
     pub area: Rect,
-    pub slider: Rect,
+    pub light: Rect,
+    pub size: Rect,
+    pub settings: Rect,
 }
 
-/// Paints the quick panel over the top of what is shown: the light's slider, and lines under it.
-pub fn paint(canvas: &mut Canvas, light: u16, lines: &[&str]) -> Panel {
+/// Paints the menu over the top of what is shown: the light, the text size, the Kindle's state, and the way to the settings.
+pub fn paint(canvas: &mut Canvas, light: u16, size: usize, state: &[String]) -> Panel {
     let (look, whole) = (canvas.look, canvas.area());
-    let step = canvas.line(look.title) + PAD;
-    let slider = Rect { left: look.margin, top: PAD, width: whole.width - 2 * look.margin, height: TARGET };
-    let height = slider.bottom() + lines.len() as i32 * step + 2 * PAD;
-    let area = Rect { height, ..whole };
+    let column = Rect { left: look.margin, top: PAD, width: whole.width - 2 * look.margin, height: TARGET };
+    let sizes = Rect { top: column.bottom() + PAD, ..column };
+    let state = canvas.facts(state, column.width);
+    let line = canvas.line(look.label);
+    let told = sizes.bottom() + PAD;
+    let settings = Rect { top: told + state.len() as i32 * line + PAD, height: TARGET + PAD, ..column };
+    let area = Rect { height: settings.bottom() + PAD + EDGE, ..whole };
     canvas.fill(&area, look.ground);
     canvas.fill(&Rect { top: area.bottom() - EDGE, height: EDGE, ..area }, look.ink);
-    let mut baseline = slider.bottom() + canvas.ascent(look.title);
-    for line in lines {
-        let shown = canvas.fitted(look.title, line, slider.width);
-        canvas.text(look.title, slider.left, baseline, &shown);
-        baseline += step;
+    for (place, shown) in state.iter().enumerate() {
+        canvas.text(look.label, column.left, told + place as i32 * line + canvas.ascent(look.label), shown);
     }
-    paint_slider(canvas, &slider, light);
-    Panel { area, slider }
+    paint_light(canvas, &column, light);
+    let name = format!("Text size: {}", SIZE_NAMES[size]);
+    paint_bar(canvas, &sizes, &name, SIZES as i32, (size as i32 + 1) * column.width / SIZES as i32);
+    canvas.button(&settings, look.title, "Settings");
+    Panel { area, light: column, size: sizes, settings }
 }
 
-/// Paints the slider: its name over a bar that is filled as far as the level's place on it.
-pub fn paint_slider(canvas: &mut Canvas, slider: &Rect, light: u16) {
+/// Paints the band of the light, filled as far as the level's place on it.
+pub fn paint_light(canvas: &mut Canvas, area: &Rect, light: u16) {
+    paint_bar(canvas, area, "Light", 1, power::place_of(light, area.width));
+}
+
+/// The size whose step of its band lies at this many pixels from its left.
+pub fn size_at(place: i32, width: i32) -> usize {
+    place.clamp(0, width - 1) as usize * SIZES / width as usize
+}
+
+/// Paints a band that sets something: its name over a bar of so many steps that is filled this far.
+fn paint_bar(canvas: &mut Canvas, area: &Rect, name: &str, steps: i32, filled: i32) {
     let look = canvas.look;
-    canvas.fill(slider, look.ground);
-    let name = canvas.label("Light");
-    canvas.text(look.label, slider.left, slider.top + canvas.ascent(look.label), &name);
-    let bar = Rect { top: slider.top + slider.height / 2, height: slider.height / 3, ..*slider };
+    canvas.fill(area, look.ground);
+    canvas.text(look.label, area.left, area.top + canvas.ascent(look.label), name);
+    let bar = Rect { top: area.top + area.height / 2, height: area.height / 3, ..*area };
     canvas.picture.frame(&bar, LINE, look.ink);
-    canvas.fill(&Rect { width: power::place_of(light, bar.width), ..bar }, look.ink);
+    canvas.fill(&Rect { width: filled, ..bar }, look.ink);
+    for step in 1..steps {
+        let left = bar.width * step / steps;
+        let gray = if left < filled { look.ground } else { look.ink };
+        canvas.fill(&Rect { left: bar.left + left, width: LINE, ..bar }, gray);
+    }
 }

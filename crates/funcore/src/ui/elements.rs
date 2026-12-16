@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 
 use crate::format::markdown::Style;
 use crate::gfx::Rect;
-use crate::gfx::face::Fonts;
+use crate::gfx::face::{Face, Fonts};
 use crate::gfx::font::{PIXEL, Strike};
 use crate::gfx::picture::Picture;
 use crate::ui::look::{Chrome, Look, Type};
@@ -14,6 +14,13 @@ const HAIRLINE: i32 = 2;
 const RULE: i32 = 6;
 const PAD: i32 = 16;
 const ELLIPSIS: char = '\u{2026}';
+/// What stands between two facts of a line.
+pub const BETWEEN: &str = " \u{B7} ";
+/// What a tap on the top band of every screen opens, and what one at the left of its foot does.
+const MENU: &str = "Menu";
+const BACK: &str = "Back";
+/// The most lines the name of a section takes in its half of the foot.
+const SECTION_LINES: usize = 2;
 
 /// A picture being painted in a look.
 pub struct Canvas<'a> {
@@ -22,19 +29,37 @@ pub struct Canvas<'a> {
     pub look: &'a Look,
 }
 
-/// What a screen's chrome leaves for its content, and where each word of its foot is tapped.
+/// What a screen's chrome leaves for its content, between its margins and as wide as the chrome lets anything be, and where the left and the right of its foot are tapped; what is not there is empty.
 pub struct Framed {
     pub content: Rect,
-    pub foot: [Rect; 3],
+    pub wide: Rect,
+    pub foot: [Rect; 2],
+}
+
+/// What stands at a screen's foot.
+#[derive(Clone, Copy, Debug)]
+pub enum Foot<'a> {
+    /// The way back, the page that is shown, and what the screen does.
+    Back { turn: &'a str, action: &'a str },
+    /// The front page's two sections, the one at this place open.
+    Sections([&'a str; 2], usize),
+}
+
+impl Default for Foot<'_> {
+    fn default() -> Self {
+        Self::Back { turn: "", action: "" }
+    }
 }
 
 /// The words of a screen's chrome.
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Frame<'a> {
     pub title: &'a str,
+    /// What stands before the menu's name in the top band.
     pub note: &'a str,
-    pub foot: [&'a str; 3],
-    /// Whether the screen is one that is left by closing it.
-    pub is_closable: bool,
+    pub foot: Foot<'a>,
+    /// How far the text it shows is read, in hundredths, which its foot's rule shows.
+    pub progress: Option<u8>,
 }
 
 impl Canvas<'_> {
@@ -56,13 +81,14 @@ impl Canvas<'_> {
         (self.measure(kind, text) + PIXEL - 1) / PIXEL
     }
 
-    /// From a baseline up to the top of the tallest letters, and down to the next baseline as the face's designer set it.
+    /// From a baseline up to the top of the tallest letters, and from one baseline to the next: alike for every face, as the faces' own measures of them lie far apart.
     pub fn ascent(&self, kind: Type) -> i32 {
-        self.strike(kind).map_or(i32::from(kind.em), |strike| strike.ascent())
+        // Jersey's letters fill half of its em.
+        i32::from(kind.em) * if kind.face == Face::Jersey10 { 4 } else { 5 } / 5
     }
 
     pub fn line(&self, kind: Type) -> i32 {
-        self.strike(kind).map_or(i32::from(kind.em), |strike| strike.line_height())
+        self.ascent(kind) * 5 / 4
     }
 
     /// Sets text from a pixel on a baseline in a gray, and returns the pixel it ends at.
@@ -137,9 +163,18 @@ impl Canvas<'_> {
         lines
     }
 
-    /// A label's text as the look sets labels.
-    pub fn label(&self, text: &str) -> String {
-        if self.look.is_label_capitals { text.to_uppercase() } else { text.into() }
+    /// Facts as lines of labels with dots between them, an empty one left out; a line ends between two facts, and a fact wider than a line is cut.
+    pub fn facts(&self, facts: &[String], width: i32) -> Vec<String> {
+        let label = self.look.label;
+        let mut lines: Vec<String> = Vec::new();
+        for fact in facts.iter().filter(|fact| !fact.is_empty()) {
+            let joined = lines.last().map(|line| [line.as_str(), BETWEEN, fact].concat());
+            match joined.filter(|joined| self.width(label, joined) <= width) {
+                Some(joined) => *lines.last_mut().expect("a line was joined to") = joined,
+                None => lines.push(self.fitted(label, fact, width)),
+            }
+        }
+        lines
     }
 
     pub fn fill(&mut self, area: &Rect, gray: u8) {
@@ -147,8 +182,8 @@ impl Canvas<'_> {
     }
 
     /// A box to tap, its word in the middle.
-    pub fn button(&mut self, area: &Rect, word: &str) {
-        let (look, kind) = (self.look, self.look.title);
+    pub fn button(&mut self, area: &Rect, kind: Type, word: &str) {
+        let look = self.look;
         let inner = Rect {
             left: area.left + PAD / 2,
             top: area.top + PAD / 2,
@@ -186,47 +221,54 @@ impl Canvas<'_> {
         self.picture.fill(&area, look.ground);
         let label = look.label;
         let (label_line, label_ascent) = (self.line(label), self.ascent(label));
-        let foot_height = label_line + 2 * PAD;
         let column = Rect { left: look.margin, top: 0, width: area.width - 2 * look.margin, height: area.height };
-        let foot: [String; 3] = [self.label(frame.foot[0]), self.label(frame.foot[1]), self.label(frame.foot[2])];
-        let (top, bottom) = match look.chrome {
+        let note = if frame.note.is_empty() { MENU.into() } else { [frame.note, BETWEEN, MENU].concat() };
+        // The masthead's face is the paper's name's alone, which the front page has.
+        let (face, names, foot_height) = match frame.foot {
+            Foot::Back { .. } => (look.title, Vec::new(), label_line + 2 * PAD),
+            Foot::Sections(names, _) => {
+                let width = (area.width - look.margin) / 2 - 2 * PAD;
+                let names = Vec::from(names.map(|name| self.wrapped(label, name, width, SECTION_LINES)));
+                let lines = names.iter().map(Vec::len).max().unwrap_or(0);
+                (look.masthead, names, TARGET.max(lines as i32 * label_line + PAD))
+            }
+        };
+        let beside = if look.chrome == Chrome::Ruled { 0 } else { self.width(label, &note) + 2 * PAD };
+        let title = self.fitted(face, frame.title, column.width - beside);
+        // The floor is what the foot lies on, and the bar what a text's progress fills, in this gray.
+        let floor = Rect { top: area.height - foot_height, height: foot_height, ..area };
+        let edge = Rect { top: floor.top, height: HAIRLINE, ..if names.is_empty() { column } else { area } };
+        let rule = |bottom: i32| Rect { top: bottom - (RULE - HAIRLINE) / 2, height: RULE, ..column };
+        let (top, floor, bar, gray) = match look.chrome {
             Chrome::Bare => {
                 let top = TARGET + PAD;
-                let baseline = (top + self.ascent(look.masthead)) / 2;
-                self.text(look.masthead, column.left, baseline, frame.title);
-                let note = self.label(frame.note);
+                let baseline = (top + self.ascent(face)) / 2 - self.ascent(face) / 6;
+                self.text(face, column.left, baseline, &title);
                 self.flush_right(label, column.right(), baseline, &note);
                 self.picture.fill(&Rect { top: top - HAIRLINE, height: HAIRLINE, ..column }, look.ink);
-                let bottom = area.height - foot_height;
-                self.picture.fill(&Rect { top: bottom, height: HAIRLINE, ..column }, look.ink);
-                (top + PAD, bottom)
+                self.picture.fill(&edge, look.ink);
+                (top + PAD, floor, rule(floor.top), look.ink)
             }
             Chrome::Ruled => {
-                let masthead_line = self.line(look.masthead);
-                let title_baseline = PAD + self.ascent(look.masthead);
-                self.centred(look.masthead, &column, title_baseline, frame.title);
-                let rule_top = PAD + masthead_line;
+                self.centred(face, &column, PAD + self.ascent(face), &title);
+                let rule_top = PAD + self.line(face) + PAD / 2;
                 self.picture.fill(&Rect { top: rule_top, height: RULE, ..column }, look.ink);
                 let note_baseline = rule_top + RULE + PAD / 2 + label_ascent;
-                let note = self.label(frame.note);
                 self.centred(label, &column, note_baseline, &note);
                 let top = rule_top + RULE + label_line + PAD;
                 self.picture.fill(&Rect { top: top - HAIRLINE, height: HAIRLINE, ..column }, look.ink);
-                let bottom = area.height - foot_height;
-                self.picture.fill(&Rect { top: bottom, height: HAIRLINE, ..column }, look.ink);
-                (top + PAD, bottom)
+                self.picture.fill(&edge, look.ink);
+                (top + PAD, floor, rule(floor.top), look.ink)
             }
             Chrome::Inverse => {
                 let top = TARGET;
                 self.picture.fill(&Rect { height: top, ..area }, look.ink);
-                let baseline = (top + self.ascent(look.masthead)) / 2;
-                self.text_in(look.masthead, look.margin, baseline, frame.title, look.ground);
-                let note = self.label(frame.note);
+                let baseline = (top + self.ascent(face)) / 2 - self.ascent(face) / 6;
+                self.text_in(face, look.margin, baseline, &title, look.ground);
                 let left = column.right() - self.width(label, &note);
                 self.text_in(label, left, baseline, &note, look.ground);
-                let bottom = area.height - foot_height;
-                self.picture.fill(&Rect { top: bottom, height: foot_height, ..area }, look.ink);
-                (top + PAD, bottom)
+                self.picture.fill(if names.is_empty() { &floor } else { &edge }, look.ink);
+                (top + PAD, floor, Rect { top: floor.top + HAIRLINE, height: RULE, ..column }, look.ground)
             }
             Chrome::Windows => {
                 let square = look.smear;
@@ -240,7 +282,6 @@ impl Canvas<'_> {
                 self.picture.fill(&Rect { top: menu.bottom(), height: square, ..area }, look.ink);
                 let menu_baseline = menu.top + PAD / 2 + self.ascent(look.title);
                 self.text(look.title, look.margin, menu_baseline, "Voyagex");
-                let note = self.label(frame.note);
                 self.flush_right(label, area.width - look.margin, menu_baseline, &note);
 
                 let inset = look.margin / 2;
@@ -261,7 +302,7 @@ impl Canvas<'_> {
                     self.picture.fill(&stripe, look.ink);
                 }
                 self.picture.fill(&Rect { top: bar.bottom() - square, height: square, ..bar }, look.ink);
-                let title = self.fitted(look.title, frame.title, bar.width - 4 * TARGET);
+                let title = self.fitted(look.title, frame.title, bar.width - 2 * TARGET);
                 let title_width = self.width(look.title, &title) + 2 * PAD;
                 let patch = Rect {
                     left: bar.left + (bar.width - title_width) / 2,
@@ -272,35 +313,109 @@ impl Canvas<'_> {
                 self.picture.fill(&patch, look.ground);
                 let bar_baseline = bar.top + (bar.height + self.ascent(look.title)) / 2 - self.ascent(look.title) / 6;
                 self.centred(look.title, &bar, bar_baseline, &title);
-                if frame.is_closable {
-                    let side = TARGET / 2;
-                    let close = Rect { left: bar.left + side / 2, top: bar.top + side / 2, width: side, height: side };
-                    self.picture
-                        .fill(&Rect { left: close.left - square, width: side + 2 * square, ..close }, look.ground);
-                    self.picture.frame(&close, square, look.ink);
-                }
                 let bottom = window.bottom() - foot_height;
                 self.picture.fill(&Rect { top: bottom, height: square, ..window }, look.ink);
-                (bar.bottom() + PAD, bottom)
+                // The window's line over its foot is a square thick, of which the floor holds a hairline.
+                let top = bottom + square - HAIRLINE;
+                let width = window.width - 2 * square;
+                let floor = Rect { left: window.left + square, top, width, height: window.bottom() - square - top };
+                (bar.bottom() + PAD, floor, Rect { top: bottom - square, height: 3 * square, ..window }, look.ink)
             }
         };
-        let foot_baseline = bottom + PAD + label_ascent;
-        let foot_ink = if look.chrome == Chrome::Inverse { look.ground } else { look.ink };
-        let foot_column = if look.chrome == Chrome::Windows {
+        let bottom = floor.top;
+        if let Some(far) = frame.progress {
+            self.picture.fill(&Rect { width: bar.width * i32::from(far) / 100, ..bar }, gray);
+        }
+        let inner = if look.chrome == Chrome::Windows {
             Rect { left: column.left + look.margin / 2, width: column.width - look.margin, ..column }
         } else {
             column
         };
-        // At the column's left edge, in its middle and at its right edge; a finger has the margin's width on either side.
-        let foot = [0, 1, 2].map(|slot| {
-            let width = self.width(label, &foot[slot]);
-            let left = foot_column.left + (foot_column.width - width) * slot as i32 / 2;
-            self.text_in(label, left, foot_baseline, &foot[slot], foot_ink);
-            Rect { left: left - look.margin, top: area.height - TARGET, width: width + 2 * look.margin, height: TARGET }
-        });
-        Framed {
-            content: Rect { left: foot_column.left, top, width: foot_column.width, height: bottom - PAD - top },
-            foot,
+        let foot = match frame.foot {
+            Foot::Back { turn, action } => {
+                let baseline = bottom + PAD + label_ascent;
+                let ink = if look.chrome == Chrome::Inverse { look.ground } else { look.ink };
+                // At the column's left edge, in its middle and at its right edge, none over another; a finger has the margin's width on either side.
+                let side = (inner.width - self.width(label, turn)) / 2 - PAD;
+                let words = [self.fitted(label, BACK, side), turn.into(), self.fitted(label, action, side)];
+                let areas = [0, 1, 2].map(|slot| {
+                    let word = &words[slot];
+                    let width = self.width(label, word);
+                    let left = inner.left + (inner.width - width) * slot as i32 / 2;
+                    self.text_in(label, left, baseline, word, ink);
+                    let (top, width) = (area.height - TARGET, width + 2 * look.margin);
+                    let reach = Rect { left: left - look.margin, top, width, height: TARGET };
+                    if word.is_empty() { Rect::default() } else { reach }
+                });
+                [areas[0], areas[2]]
+            }
+            Foot::Sections(_, open) => [0, 1].map(|place| {
+                let half = floor.width / 2;
+                // The rule over the foot stays.
+                let top = floor.top + HAIRLINE;
+                let area =
+                    Rect { left: floor.left + place as i32 * half, top, width: half, height: floor.bottom() - top };
+                let (ink, ground) = if place == open { (look.ground, look.ink) } else { (look.ink, look.ground) };
+                self.picture.fill(&area, ground);
+                let lines = &names[place];
+                let further = (lines.len() as i32 - 1) * label_line;
+                let mut baseline = area.top + (area.height - further + label_ascent) / 2 - label_ascent / 6;
+                for line in lines {
+                    self.text_in(label, area.left + (half - self.width(label, line)) / 2, baseline, line, ink);
+                    baseline += label_line;
+                }
+                Rect { height: foot_height.max(TARGET), ..area }
+            }),
+        };
+        let content = Rect { left: inner.left, top, width: inner.width, height: bottom - PAD - top };
+        // A window stands in from the panel's edge by half a margin.
+        let edge = if look.chrome == Chrome::Windows { look.margin / 2 + PAD } else { PAD };
+        Framed { content, wide: Rect { left: edge, width: area.width - 2 * edge, ..content }, foot }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::settings::Theme;
+    use crate::gfx::WHITE;
+    use crate::gfx::face::MEDIUM;
+    use crate::gfx::font::samples;
+    use crate::ui::themes;
+
+    #[test]
+    fn facts_break_between_facts() {
+        let (mut picture, mut fonts, look) =
+            (Picture::new(1072, 1448, WHITE), Fonts::default(), themes::look(Theme::Terminal, MEDIUM));
+        // Every character but a, b and c is half an em wide, which is 4 pixels in the sample.
+        fonts.add(look.label.face, look.label.em, samples::strike());
+        let canvas = Canvas { picture: &mut picture, fonts: &fonts, look: &look };
+        let facts = ["No One", "", "12 w", "via X"].map(String::from);
+        assert_eq!(canvas.facts(&facts, 400), ["No One \u{B7} 12 w \u{B7} via X"], "an empty one is left out");
+        assert_eq!(canvas.facts(&facts, 60), ["No One \u{B7} 12 w", "via X"], "one that does not fit begins a line");
+        assert_eq!(canvas.facts(&facts[..1], 16), ["No\u{2026}"], "one wider than a line is cut");
+    }
+
+    #[test]
+    fn foot_is_wide_enough_for_a_finger() {
+        let names = ["Magazines & Digests", "Aggregators & Archives"];
+        for theme in Theme::ALL {
+            let (mut picture, fonts, look) =
+                (Picture::new(1072, 1448, WHITE), Fonts::default(), themes::look(theme, MEDIUM));
+            let mut canvas = Canvas { picture: &mut picture, fonts: &fonts, look: &look };
+            let front = canvas.frame(&Frame { foot: Foot::Sections(names, 1), ..Frame::default() });
+            let [left, right] = front.foot;
+            assert!(left.width == right.width && left.width >= 4 * TARGET && left.height >= TARGET, "{left:?}");
+            assert!(left.right() <= right.left && front.content.bottom() < left.top, "halves under the content");
+            let dark = |canvas: &Canvas, area: &Rect| {
+                canvas.picture.pixels()[(area.top as usize + 20) * 1072 + area.left as usize + 20]
+            };
+            assert_eq!((dark(&canvas, &left), dark(&canvas, &right)), (WHITE, 0), "the open one is inverted");
+            let [back, action] = canvas.frame(&Frame::default()).foot;
+            assert!(
+                back.width >= TARGET / 2 && back.height >= TARGET && action.is_empty(),
+                "no action, nothing to tap"
+            );
         }
     }
 }

@@ -12,19 +12,17 @@ pub struct Row {
     pub line: usize,
     /// How many lines its block has.
     pub lines: usize,
-    pub is_heading: bool,
+    /// Whether it stays on a page with the line that follows it, as a heading does and a line beside a large first letter.
+    pub is_kept: bool,
     pub height: i32,
     /// The space above it where it does not begin a page.
     pub gap: i32,
 }
 
-/// The rows of each page: whole lines, no heading last on a page, no line of a longer paragraph alone at a page's top or foot. A first page too short for the first row holds none.
+/// The rows of each page: whole lines, no line last on a page that is kept with the next, no line of a longer paragraph alone at a page's top or foot. A first page that is shorter than the others, and too short for the rows that belong together at its top, holds none.
 pub fn paginate(rows: &[Row], first_height: i32, height: i32) -> Vec<Range<usize>> {
     let mut pages = Vec::new();
     let mut start = 0;
-    if rows.first().is_some_and(|row| row.height > first_height) {
-        pages.push(0..0);
-    }
     while start < rows.len() {
         let room = if pages.is_empty() { first_height } else { height };
         let mut used = 0;
@@ -38,27 +36,32 @@ pub fn paginate(rows: &[Row], first_height: i32, height: i32) -> Vec<Range<usize
             used += needed;
             end += 1;
         }
-        let end = settle(rows, start, end);
+        let is_short = pages.is_empty() && first_height < height;
+        let end = match settle(rows, start, end) {
+            Some(end) if !is_short || rows[0].height <= first_height => end,
+            None if !is_short => end,
+            _ => start,
+        };
         pages.push(start..end);
         start = end;
     }
     pages
 }
 
-/// Moves a page's end back until it parts nothing that belongs together, as long as the page keeps a row.
-fn settle(rows: &[Row], start: usize, end: usize) -> usize {
+/// Moves a page's end back until it parts nothing that belongs together; none where no row is left on the page then.
+fn settle(rows: &[Row], start: usize, end: usize) -> Option<usize> {
     let mut at = end;
-    while at < rows.len() && at > start + 1 {
+    while at < rows.len() && at > start {
         let (last, next) = (&rows[at - 1], &rows[at]);
         let is_long = |row: &Row| row.lines > SHORT_PARAGRAPH;
         let is_widow = is_long(next) && next.block == last.block && next.line + 1 == next.lines;
         let is_orphan = is_long(last) && last.line == 0 && next.block == last.block;
-        if !(last.is_heading || is_widow || is_orphan) {
-            return at;
+        if !(last.is_kept || is_widow || is_orphan) {
+            break;
         }
         at -= 1;
     }
-    if at > start + 1 || at == rows.len() { at } else { end }
+    (at > start).then_some(at)
 }
 
 #[cfg(test)]
@@ -70,7 +73,7 @@ mod tests {
         let mut rows = Vec::new();
         for (block, count) in blocks.iter().enumerate() {
             let lines = count.unsigned_abs() as usize;
-            let row = |line| Row { block, line, lines, is_heading: *count < 0, height: 10, gap: 0 };
+            let row = |line| Row { block, line, lines, is_kept: *count < 0, height: 10, gap: 0 };
             rows.extend((0..lines).map(row));
         }
         rows
@@ -99,6 +102,10 @@ mod tests {
         assert_eq!(paginate(&rows(&[2, 5]), 60, 60), [0..5, 5..7], "a last line takes the one before it along");
         assert_eq!(paginate(&rows(&[2, 5]), 30, 60), [0..2, 2..7], "a first line does not stay behind alone");
         assert_eq!(paginate(&rows(&[2, 3]), 30, 30), [0..3, 3..5], "a paragraph of three lines may part anywhere");
-        assert_eq!(paginate(&rows(&[-1, -1, 4]), 20, 40), [0..2, 2..6], "a page of headings alone is left as it is");
+        assert_eq!(paginate(&rows(&[-1, -1, 4]), 20, 40), [0..0, 0..4, 4..6], "headings go over to their text");
+        assert_eq!(paginate(&rows(&[-1, -1, -1]), 20, 20), [0..2, 2..3], "a page of headings alone is left as it is");
+        let mut beside = rows(&[5]);
+        beside[0].is_kept = true;
+        assert_eq!(paginate(&beside, 10, 60), [0..0, 0..5], "the lines beside a large letter stay together");
     }
 }

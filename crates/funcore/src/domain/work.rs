@@ -5,6 +5,9 @@ use alloc::vec::Vec;
 use crate::net::http::{Response, Url};
 use crate::net::wpa::Network;
 
+/// Why work that a reader waits for brought nothing.
+pub const NO_NETWORK: &str = "No known Wi-Fi network took the Kindle in.";
+
 /// What a piece of work on the network has the shell do next.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {

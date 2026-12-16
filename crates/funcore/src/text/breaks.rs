@@ -9,11 +9,10 @@ pub const FILL: i32 = 1 << 24;
 /// A glue's whole stretch or shrink, as a ratio.
 pub const WHOLE: i32 = 1024;
 
-/// Plain TeX's `\linepenalty`, `\tolerance` (as the ratio whose badness it is), `\doublehyphendemerits`, and the badness TeX counts no higher than.
+/// Plain TeX's `\linepenalty`, `\tolerance` (as the ratio whose badness it is) and `\doublehyphendemerits`.
 const LINE_COST: i64 = 10;
 const TOLERANCE: i64 = 1290;
 const TWO_HYPHENS: i64 = 10_000;
-const AWFUL: i64 = 10_000;
 /// The ratio of a line that no glue can fill.
 const WORST: i64 = 100 * WHOLE as i64;
 
@@ -127,10 +126,11 @@ fn fit(items: &[Item], width: i32, tolerance: i64) -> Option<Vec<Line>> {
             let node = &nodes[*index];
             let ratio = sums.ratio(items, node.next, at, width);
             if let Some(ratio) = ratio.filter(|ratio| *ratio <= tolerance) {
-                let badness = (100 * ratio.abs().pow(3) / i64::from(WHOLE).pow(3)).min(AWFUL);
+                // TeX counts every badness above 10000 as that; here each counts whole, so that a paragraph no way breaks well is broken the least badly.
+                let badness = 100 * ratio.abs().pow(3) / i64::from(WHOLE).pow(3);
                 let line = (LINE_COST + badness + cost.max(0)).pow(2);
                 let hyphens = if is_flagged && node.is_flagged { TWO_HYPHENS } else { 0 };
-                let demerits = node.demerits + line + hyphens;
+                let demerits = node.demerits.saturating_add(line + hyphens);
                 if best.as_ref().is_none_or(|best| demerits < best.demerits) {
                     let next = after(items, at);
                     best = Some(Node { at, next, ratio, is_flagged, demerits, previous: Some(*index) });
@@ -253,6 +253,18 @@ mod tests {
         assert_eq!(boxes(&items, &lines), [vec![60, 25], vec![45]], "the word breaks at its hyphen");
         assert_eq!(lines[0].ratio, 0, "60 + 10 + 25 + 5 for the hyphen fill the line");
         assert_eq!(items[lines[0].end], hyphen, "the line ends at the penalty");
+    }
+
+    #[test]
+    fn least_loose_of_very_loose_lines() {
+        let items = words(&[20, 20, 20, 10, 20, 95, 95]);
+        let lines = total_fit(&items, 100);
+        assert_eq!(
+            boxes(&items, &lines),
+            [vec![20, 20], vec![20, 10, 20], vec![95], vec![95]],
+            "one space stretched five times is better than one stretched six times"
+        );
+        assert_eq!((lines[0].ratio, lines[1].ratio), (5 * WHOLE, 3 * WHOLE / 2));
     }
 
     #[test]

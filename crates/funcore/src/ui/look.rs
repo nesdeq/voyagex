@@ -1,5 +1,4 @@
 use crate::format::markdown::Style;
-use crate::gfx::Waveform;
 use crate::gfx::face::Face;
 use crate::ui::elements::Canvas;
 
@@ -30,6 +29,8 @@ pub struct Look {
     pub regular: Type,
     pub emphasis: Type,
     pub strong: Type,
+    /// What is kept in the lines it was written in, where the widest of them has up to 80, 64 and 48 columns.
+    pub fixed: [Type; 3],
     /// For a face with one cut alone, the pixels by which strong text is set a second time and emphasis is underlined; 0 where the cuts are real.
     pub smear: i32,
     /// From one baseline of the text to the next.
@@ -45,10 +46,7 @@ pub struct Look {
     pub title: Type,
     pub label: Type,
     pub masthead: Type,
-    pub is_label_capitals: bool,
     pub chrome: Chrome,
-    /// The waveform of a page turn.
-    pub turn: Waveform,
     /// Paints the picture the Kindle sleeps with.
     pub art: fn(&mut Canvas),
 }
@@ -65,6 +63,6 @@ impl Look {
     /// Every face and size the look sets something in.
     pub fn types(&self) -> impl Iterator<Item = Type> {
         let fixed = [self.regular, self.emphasis, self.strong, self.headline, self.title, self.label, self.masthead];
-        fixed.into_iter().chain(self.capital)
+        fixed.into_iter().chain(self.fixed).chain(self.capital)
     }
 }

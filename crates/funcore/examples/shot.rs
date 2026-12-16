@@ -4,14 +4,16 @@ use std::path::{Path, PathBuf};
 use std::{env, fs};
 
 use voyagex_funcore::codec::png;
-use voyagex_funcore::domain::library::{self, LIBRARY};
-use voyagex_funcore::domain::settings::Theme;
+use voyagex_funcore::domain::library::{self, INDEX, LIBRARY};
+use voyagex_funcore::domain::settings::{SIZE_NAMES, Theme};
 use voyagex_funcore::gfx::WHITE;
-use voyagex_funcore::gfx::face::{Fonts, file_name};
+use voyagex_funcore::gfx::face::{Fonts, MEDIUM, file_name};
 use voyagex_funcore::gfx::picture::Picture;
 use voyagex_funcore::input::Input;
+use voyagex_funcore::input::keys::Key;
+use voyagex_funcore::input::touch::{Gesture, Point};
 use voyagex_funcore::session::{EXCEPTIONS, FONTS, HYPHEN, PATTERNS};
-use voyagex_funcore::ui::elements::Canvas;
+use voyagex_funcore::ui::elements::{Canvas, TARGET};
 use voyagex_funcore::ui::keyboard::Keyboard;
 use voyagex_funcore::ui::themes;
 use voyagex_funcore::ui::view::{Happening, Now, Setup, Stamp, Step, View};
@@ -25,31 +27,61 @@ const LEAD: &str = ".lead.png";
 const IMAGE: &str = ".jpg";
 /// 2026-12-15 16:41:01 UTC.
 const MOMENT: i64 = 1_797_352_861;
-/// The inputs that walk through the screens, each with the name of the picture that is kept after it.
-const WALK: [(&str, &str); 22] = [
-    ("tap 500 440", "article-1"),
-    ("key next", "article-2"),
-    ("tap 110 1400", "brief-offer"),
-    ("swipe 500 1200 500 300", "article-again"),
-    ("swipe 500 1200 500 300", "front-again"),
+const TOP: &str = "tap 500 40";
+const LEFT: &str = "tap 60 1400";
+const RIGHT: &str = "tap 1000 1400";
+const SETTINGS: &str = "settings";
+/// The inputs that walk through the screens, each with the name of the picture that is kept after it, where it has one; `row` taps a row of the list that is shown, counted from 1 with the groups' names, and `settings` the menu's button.
+const WALK: [(&str, &str); 44] = [
+    ("", "front"),
+    ("row 5", "article"),
+    (RIGHT, "brief-offer"),
+    (LEFT, ""),
+    (LEFT, "front-read"),
     ("key power", "sleep"),
     ("key power", "awake"),
-    ("tap 500 280", "long-1"),
+    ("row 4", "long-1"),
     ("swipe 900 700 200 700", "long-2"),
-    ("tap 900 700", "long-3"),
-    ("tap 962 1400", "long-sized"),
-    ("tap 110 1400", "brief-1"),
+    (RIGHT, "brief-1"),
     ("key next", "brief-2"),
-    ("tap 900 700", "brief-3"),
-    ("key previous", "brief-2-again"),
-    ("swipe 500 20 500 600", "panel"),
-    ("tap 800 60", "panel-light"),
-    ("swipe 500 400 500 100", "panel-closed"),
-    ("swipe 500 1200 500 300", "long-again"),
-    ("swipe 500 1200 500 300", "front-last"),
-    ("tap 500 40", "settings"),
-    ("tap 500 300", "settings-page"),
+    (LEFT, ""),
+    (TOP, "menu"),
+    ("tap 800 60", "menu-light"),
+    ("tap 500 1200", "menu-closed"),
+    (LEFT, "front-begun"),
+    ("key next", "front-2"),
+    (RIGHT, "archives"),
+    ("row 5", "text-1"),
+    (LEFT, ""),
+    ("row 1", "shelf-hackernews"),
+    (RIGHT, "archive-hackernews"),
+    (LEFT, ""),
+    (LEFT, ""),
+    ("row 2", "archive-typewriter"),
+    ("row 1", "shelf-typewriter"),
+    (LEFT, ""),
+    (LEFT, ""),
+    ("row 3", "archive-textfiles"),
+    ("row 1", "shelf-textfiles"),
+    (LEFT, ""),
+    (LEFT, ""),
+    (TOP, ""),
+    (SETTINGS, "settings"),
+    ("row 1", "settings-theme"),
+    (LEFT, ""),
+    ("row 2", "settings-sources"),
+    ("row 2", "settings-source"),
+    (LEFT, ""),
+    (LEFT, ""),
+    ("row 4", "settings-wifi"),
+    (LEFT, ""),
+    ("row 5", "settings-device"),
+    (LEFT, ""),
 ];
+/// The columns a rule crosses that parts two rows, its most pixels, and the lightest gray it is drawn in.
+const ACROSS: core::ops::Range<usize> = 200..872;
+const THICK: usize = 8;
+const RULE: u8 = 0x66;
 /// The bytes free on a userstore and those it holds, as on the Kindle.
 const STORAGE: (u64, u64) = (2_890_000_000, 3_260_000_000);
 
@@ -93,8 +125,8 @@ impl Shell {
                     let (free, total) = STORAGE;
                     self.view.feed(Happening::Storage { free, total }, &now, &mut self.picture, &self.fonts)
                 }
-                Step::LoadFonts(theme) => {
-                    self.fonts = strikes(theme);
+                Step::LoadFonts(theme, size) => {
+                    self.fonts = strikes(theme, size);
                     self.view.feed(Happening::FontsLoaded, &now, &mut self.picture, &self.fonts)
                 }
                 Step::Log(line) => {
@@ -105,6 +137,45 @@ impl Shell {
             };
             steps.extend(next.into_iter().rev());
         }
+    }
+
+    /// Taps a row of the list that is shown, a little above the rule that ends it; one that the page does not hold is looked for on the next.
+    fn tap_row(&mut self, theme: Theme, row: usize) {
+        let is_ruled = |line: &[u8]| line[ACROSS].iter().all(|pixel| *pixel <= RULE);
+        let lines: Vec<bool> = self.picture.pixels().chunks(WIDTH).map(is_ruled).collect();
+        let mut rules = Vec::new();
+        let mut at = 0;
+        for run in lines.chunk_by(|one, other| one == other) {
+            at += run.len();
+            // Terminal's title band is no rule, nor is what its words leave of it.
+            let is_band = theme == Theme::Terminal && at <= TARGET as usize;
+            if run[0] && run.len() <= THICK && !is_band {
+                rules.push(at as i32);
+            }
+        }
+        // The rules of the chrome over the list and under it; Terminal's foot has one where it holds the sections, which leave half of the last line light.
+        let (above, below) = match theme {
+            Theme::Terminal => (0, usize::from(!lines[HEIGHT - 1])),
+            Theme::Book => (1, 1),
+            Theme::Newspaper => (2, 1),
+            Theme::Mac => (3, 1),
+        };
+        let held = rules.len().saturating_sub(above + below);
+        assert!(held > 0, "{}: a list is shown", theme.name());
+        if row > held {
+            self.feed(Happening::Request(Input::Key(Key::Next)));
+            return self.tap_row(theme, row - held);
+        }
+        let at = Point { x: WIDTH as i32 / 2, y: rules[above + row - 1] - TARGET / 3 };
+        self.feed(Happening::Request(Input::Gesture(Gesture::Tap(at))));
+    }
+
+    /// Taps the menu's button, which stands over the black edge the menu ends in.
+    fn tap_settings(&mut self) {
+        let is_edge = |line: &[u8]| line.iter().all(|pixel| *pixel == 0);
+        let edge = self.picture.pixels().chunks(WIDTH).position(is_edge).expect("the menu is open");
+        let at = Point { x: WIDTH as i32 / 2, y: edge as i32 - TARGET / 2 };
+        self.feed(Happening::Request(Input::Gesture(Gesture::Tap(at))));
     }
 
     fn keep(&self, file: &Path) {
@@ -121,10 +192,10 @@ fn files_under(directory: &Path, found: &mut Vec<PathBuf>) {
     }
 }
 
-/// The strikes a theme sets something in, from the workspace.
-fn strikes(theme: Theme) -> Fonts {
+/// The strikes a theme sets something in at a text size, from the workspace.
+fn strikes(theme: Theme, size: usize) -> Fonts {
     let mut fonts = Fonts::default();
-    for kind in themes::strikes(theme) {
+    for kind in themes::strikes(theme, size) {
         let path = Path::new(STRIKES).join(file_name(kind.face, kind.em));
         let file = fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
         fonts.add(kind.face, kind.em, file);
@@ -145,28 +216,40 @@ fn main() {
         .collect();
     let hyphen = |name: &str| fs::read_to_string(Path::new(HYPHEN).join(name)).unwrap_or_default();
     let (patterns, exceptions) = (hyphen(PATTERNS), hyphen(EXCEPTIONS));
-    let size = env::args().nth(2).unwrap_or_else(|| "1".into());
+    let index = fs::read_to_string(Path::new(FIXTURES).join(INDEX)).expect("the fixtures' index");
+    let name = env::args().nth(2).unwrap_or_else(|| SIZE_NAMES[MEDIUM].into());
+    let size = SIZE_NAMES.iter().position(|known| *known == name).expect("the name of a text size");
     assert_eq!(FONTS, "fonts", "the strikes lie in the workspace as on the Kindle");
     for theme in Theme::ALL {
         println!("{}", theme.name());
-        let settings = format!("theme {}\nsize {size}\nzone CET-1CEST,M3.5.0,M10.5.0/3\n", theme.name());
-        let edition = format!("fetched {MOMENT}\n");
-        let setup =
-            Setup { settings: &settings, index: "", edition: &edition, patterns: &patterns, exceptions: &exceptions };
+        let settings = format!("theme {}\nsize {name}\nzone CET-1CEST,M3.5.0,M10.5.0/3\n", theme.name());
+        let edition = format!("fetched {MOMENT}\nkept 6\nfailed 0\nclosed 2\n");
+        let setup = Setup {
+            settings: &settings,
+            index: &index,
+            edition: &edition,
+            patterns: &patterns,
+            exceptions: &exceptions,
+        };
         let mut shell = Shell {
             view: View::new(&setup, WIDTH as i32),
             picture: Picture::new(WIDTH, HEIGHT, WHITE),
-            fonts: strikes(theme),
+            fonts: strikes(theme, size),
             files: files.clone(),
         };
         shell.feed(Happening::Started);
-        shell.keep(&out.join(format!("{}-front.png", theme.name())));
         for (line, name) in WALK {
-            shell.feed(Happening::Request(Input::parse(line).expect("an input's line")));
-            shell.keep(&out.join(format!("{}-{name}.png", theme.name())));
+            match line.strip_prefix("row ") {
+                Some(row) => shell.tap_row(theme, row.parse().expect("a row's number")),
+                None if line == SETTINGS => shell.tap_settings(),
+                None => Input::parse(line).into_iter().for_each(|input| shell.feed(Happening::Request(input))),
+            }
+            if !name.is_empty() {
+                shell.keep(&out.join(format!("{}-{name}.png", theme.name())));
+            }
         }
         // The keyboard stands behind a scan, which the host has none of.
-        let look = themes::look(theme, 1);
+        let look = themes::look(theme, shell.view.settings().size);
         let mut canvas = Canvas { picture: &mut shell.picture, fonts: &shell.fonts, look: &look };
         let mut keyboard = Keyboard::default();
         keyboard.typed = "opensesame".into();

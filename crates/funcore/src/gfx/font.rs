@@ -4,8 +4,9 @@ use crate::codec::bytes::{le16, le32};
 use crate::gfx::Rect;
 use crate::gfx::picture::{Picture, Shape};
 
-const MAGIC: &[u8; 4] = b"VXF1";
-const HEADER_BYTES: usize = 20;
+const MAGIC: &[u8; 4] = b"VXF2";
+/// The magic, the em, and how many glyphs and kerning pairs follow.
+const HEADER_BYTES: usize = 14;
 const GLYPH_BYTES: usize = 20;
 const KERN_BYTES: usize = 12;
 
@@ -18,9 +19,6 @@ const BOX_LINES_PER_EM: i32 = 12;
 #[derive(Clone, Copy)]
 pub struct Strike<'a> {
     em: u16,
-    ascent: i32,
-    descent: i32,
-    line_gap: i32,
     glyphs: &'a [u8],
     kerns: &'a [u8],
     cover: &'a [u8],
@@ -37,15 +35,6 @@ pub struct Glyph<'a> {
     pub shape: Shape<'a>,
 }
 
-/// A strike's measures as its file opens with them, in pixels.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Measures {
-    pub em: u16,
-    pub ascent: i16,
-    pub descent: i16,
-    pub line_gap: i16,
-}
-
 /// A glyph on its way into a strike's file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Drawn {
@@ -58,14 +47,11 @@ pub struct Drawn {
     pub cover: Vec<u8>,
 }
 
-/// A strike's file: the measures, the glyphs in the order of their characters, the kerning pairs in the order of theirs.
-pub fn write(measures: &Measures, glyphs: &[Drawn], kerns: &[(char, char, i32)]) -> Vec<u8> {
+/// A strike's file: the size in pixels, the glyphs in the order of their characters, the kerning pairs in the order of theirs.
+pub fn write(em: u16, glyphs: &[Drawn], kerns: &[(char, char, i32)]) -> Vec<u8> {
     let mut file = Vec::new();
     file.extend_from_slice(MAGIC);
-    file.extend_from_slice(&measures.em.to_le_bytes());
-    for measure in [measures.ascent, measures.descent, measures.line_gap] {
-        file.extend_from_slice(&measure.to_le_bytes());
-    }
+    file.extend_from_slice(&em.to_le_bytes());
     file.extend_from_slice(&(glyphs.len() as u32).to_le_bytes());
     file.extend_from_slice(&(kerns.len() as u32).to_le_bytes());
     let mut offset = 0u32;
@@ -95,14 +81,10 @@ impl<'a> Strike<'a> {
         if file.get(..MAGIC.len())? != MAGIC {
             return None;
         }
-        let signed = |at| le16(file, at).map(|measure| i32::from(measure as i16));
-        let glyphs_end = HEADER_BYTES + le32(file, 12)? as usize * GLYPH_BYTES;
-        let kerns_end = glyphs_end + le32(file, 16)? as usize * KERN_BYTES;
+        let glyphs_end = HEADER_BYTES + le32(file, 6)? as usize * GLYPH_BYTES;
+        let kerns_end = glyphs_end + le32(file, 10)? as usize * KERN_BYTES;
         Some(Self {
             em: le16(file, 4)?,
-            ascent: signed(6)?,
-            descent: signed(8)?,
-            line_gap: signed(10)?,
             glyphs: file.get(HEADER_BYTES..glyphs_end)?,
             kerns: file.get(glyphs_end..kerns_end)?,
             cover: file.get(kerns_end..)?,
@@ -112,21 +94,6 @@ impl<'a> Strike<'a> {
     /// The size the face is set at: the height of its em in pixels.
     pub fn em(&self) -> i32 {
         i32::from(self.em)
-    }
-
-    /// Pixels from the baseline up to the top of the tallest letters.
-    pub fn ascent(&self) -> i32 {
-        self.ascent
-    }
-
-    /// Pixels from the baseline down to the foot of the deepest letters.
-    pub fn descent(&self) -> i32 {
-        self.descent
-    }
-
-    /// Pixels from one baseline to the next as the face's designer set them.
-    pub fn line_height(&self) -> i32 {
-        self.ascent + self.descent + self.line_gap
     }
 
     pub fn glyph(&self, character: char) -> Option<Glyph<'a>> {
@@ -213,13 +180,12 @@ pub mod samples {
 
     /// A strike of three letters: `a` a full 2x2 block, `b` a half-covered 3x1 bar, `c` with no shape; `a` then `b` stand a pixel closer.
     pub fn strike() -> Vec<u8> {
-        let measures = Measures { em: 8, ascent: 6, descent: 2, line_gap: 1 };
         let glyphs = [
             Drawn { character: 'a', advance: 3 * PIXEL, left: 0, top: 2, width: 2, height: 2, cover: vec![0xFF, 0xFF] },
             Drawn { character: 'b', advance: 4 * PIXEL, left: 1, top: 1, width: 3, height: 1, cover: vec![0x88, 0x80] },
             Drawn { character: 'c', advance: 2 * PIXEL, left: 0, top: 0, width: 0, height: 0, cover: vec![] },
         ];
-        write(&measures, &glyphs, &[('a', 'b', -PIXEL)])
+        write(8, &glyphs, &[('a', 'b', -PIXEL)])
     }
 }
 
@@ -232,11 +198,7 @@ mod tests {
     fn file_round_trip() {
         let file = samples::strike();
         let strike = Strike::read(&file).expect("a strike's file");
-        assert_eq!(
-            (strike.em(), strike.ascent(), strike.descent(), strike.line_height()),
-            (8, 6, 2, 9),
-            "the measures"
-        );
+        assert_eq!(strike.em(), 8, "the size");
         let b = strike.glyph('b').expect("the second glyph");
         assert_eq!((b.advance, b.left, b.top), (4 * PIXEL, 1, 1), "a glyph's place");
         assert_eq!(b.shape, Shape { width: 3, height: 1, cover: &[0x88, 0x80] }, "and its cover, found by its offset");

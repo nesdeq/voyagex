@@ -8,33 +8,53 @@ const RAW: [&str; 2] = ["script", "style"];
 /// The elements that stand within a line of text.
 const INLINE: [&str; 14] =
     ["a", "abbr", "b", "cite", "code", "em", "i", "mark", "small", "span", "strong", "sub", "sup", "u"];
-/// The names of the character references the sources' pages use besides the numbered ones.
-const ENTITIES: [(&str, char); 24] = [
+/// The names of the characters from U+00A0 to U+00FF in their order (HTML 4.01, section 24.2.1).
+#[rustfmt::skip]
+const LATIN: [&str; 96] = [
+    "nbsp", "iexcl", "cent", "pound", "curren", "yen", "brvbar", "sect", "uml", "copy", "ordf", "laquo",
+    "not", "shy", "reg", "macr", "deg", "plusmn", "sup2", "sup3", "acute", "micro", "para", "middot",
+    "cedil", "sup1", "ordm", "raquo", "frac14", "frac12", "frac34", "iquest",
+    "Agrave", "Aacute", "Acirc", "Atilde", "Auml", "Aring", "AElig", "Ccedil", "Egrave", "Eacute", "Ecirc", "Euml",
+    "Igrave", "Iacute", "Icirc", "Iuml", "ETH", "Ntilde", "Ograve", "Oacute", "Ocirc", "Otilde", "Ouml", "times",
+    "Oslash", "Ugrave", "Uacute", "Ucirc", "Uuml", "Yacute", "THORN", "szlig",
+    "agrave", "aacute", "acirc", "atilde", "auml", "aring", "aelig", "ccedil", "egrave", "eacute", "ecirc", "euml",
+    "igrave", "iacute", "icirc", "iuml", "eth", "ntilde", "ograve", "oacute", "ocirc", "otilde", "ouml", "divide",
+    "oslash", "ugrave", "uacute", "ucirc", "uuml", "yacute", "thorn", "yuml",
+];
+const FIRST_LATIN: u32 = 0xA0;
+/// The names of further characters that pages use.
+const ENTITIES: [(&str, char); 21] = [
     ("amp", '&'),
     ("lt", '<'),
     ("gt", '>'),
     ("quot", '"'),
     ("apos", '\''),
-    ("nbsp", ' '),
     ("mdash", '\u{2014}'),
     ("ndash", '\u{2013}'),
     ("hellip", '\u{2026}'),
     ("lsquo", '\u{2018}'),
     ("rsquo", '\u{2019}'),
+    ("sbquo", '\u{201A}'),
     ("ldquo", '\u{201C}'),
     ("rdquo", '\u{201D}'),
-    ("copy", '\u{A9}'),
-    ("eacute", '\u{E9}'),
-    ("egrave", '\u{E8}'),
-    ("agrave", '\u{E0}'),
-    ("ccedil", '\u{E7}'),
-    ("ouml", '\u{F6}'),
-    ("uuml", '\u{FC}'),
-    ("auml", '\u{E4}'),
-    ("szlig", '\u{DF}'),
-    ("iuml", '\u{EF}'),
-    ("ntilde", '\u{F1}'),
+    ("bdquo", '\u{201E}'),
+    ("bull", '\u{2022}'),
+    ("dagger", '\u{2020}'),
+    ("prime", '\u{2032}'),
+    ("trade", '\u{2122}'),
+    ("euro", '\u{20AC}'),
+    ("oelig", '\u{153}'),
+    ("scaron", '\u{161}'),
 ];
+
+/// The character a reference's name stands for; a space that breaks no line is a space.
+fn named(name: &str) -> Option<char> {
+    let latin = || {
+        let at = LATIN.iter().position(|known| *known == name)?;
+        char::from_u32(FIRST_LATIN + at as u32).map(|character| if at == 0 { ' ' } else { character })
+    };
+    ENTITIES.iter().find(|(known, _)| *known == name).map(|(_, character)| *character).or_else(latin)
+}
 
 /// A piece of a page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +69,8 @@ pub enum Token<'a> {
     Text(&'a str),
     /// Text that is meant letter for letter.
     Raw(&'a str),
+    /// What a script or a style holds.
+    Code(&'a str),
 }
 
 /// The tags and texts of a page of HTML or XML, comments and declarations left out.
@@ -82,8 +104,11 @@ pub fn tokens(page: &str) -> Vec<Token<'_>> {
                     tag.split_once(|character: char| character.is_whitespace()).unwrap_or((tag, ""));
                 tokens.push(Token::Open { name, attributes });
                 if RAW.iter().any(|raw| name.eq_ignore_ascii_case(raw)) {
-                    let lower = rest.to_ascii_lowercase();
-                    let end = lower.find(&["</", &name.to_ascii_lowercase()].concat()).unwrap_or(rest.len());
+                    let is_end = |at: &usize| {
+                        rest[at + 2..].get(..name.len()).is_some_and(|word| word.eq_ignore_ascii_case(name))
+                    };
+                    let end = rest.match_indices("</").map(|(at, _)| at).find(is_end).unwrap_or(rest.len());
+                    tokens.push(Token::Code(&rest[..end]));
                     rest = &rest[end..];
                 }
             }
@@ -152,7 +177,7 @@ pub fn decode(text: &str) -> String {
                     };
                     code.and_then(char::from_u32)
                 }
-                None => ENTITIES.iter().find(|(known, _)| *known == name).map(|(_, character)| *character),
+                None => named(name),
             }
         });
         match (character, end) {
@@ -182,6 +207,7 @@ pub fn text(fragment: &str) -> String {
         match token {
             Token::Text(text) => joined.push_str(&decode(text)),
             Token::Raw(text) => joined.push_str(text),
+            Token::Code(_) => {}
             Token::Open { name, .. } | Token::Close(name) if is_inline(name) => {}
             Token::Open { .. } | Token::Close(_) => joined.push(' '),
         }
@@ -203,10 +229,16 @@ mod tests {
             Token::Open { name: "br", attributes: "" },
             Token::Close("p"),
             Token::Open { name: "script", attributes: "" },
+            Token::Code("if (a < b) {}"),
             Token::Close("script"),
             Token::Raw("<raw>"),
         ];
-        assert_eq!(tokens(page), expected, "no declaration, no comment, no script's code; a quoted > ends no tag");
+        assert_eq!(
+            tokens(page),
+            expected,
+            "no declaration, no comment, a script's code as no markup; a quoted > ends no tag"
+        );
+        assert_eq!(text(page), "One & two <raw>", "and as no words");
     }
 
     #[test]
@@ -226,9 +258,10 @@ mod tests {
     #[test]
     fn character_references() {
         assert_eq!(
-            decode("Tom &amp; Zo&euml;&#8217;s caf&eacute; &#x2014; &lt;here&gt;"),
-            "Tom & Zo&euml;\u{2019}s caf\u{E9} \u{2014} <here>"
+            decode("Tom &amp; Zo&euml;&#8217;s caf&eacute; &#x2014; &lt;here&gt; &unheard;"),
+            "Tom & Zo\u{EB}\u{2019}s caf\u{E9} \u{2014} <here> &unheard;"
         );
+        assert_eq!(decode("&iexcl;&yuml;&nbsp;&bdquo;"), "\u{A1}\u{FF} \u{201E}", "the first names and the last");
         assert_eq!(decode("AT&T & co"), "AT&T & co", "an ampersand that begins no reference stays");
         assert_eq!(text("<p>One  <em>two</em>\n three&nbsp;four</p>"), "One two three four", "the words of a fragment");
     }

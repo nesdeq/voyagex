@@ -10,8 +10,22 @@ const SECURE: &str = "https://";
 const PLAIN: &str = "http://";
 const SECURE_PORT: u16 = 443;
 const PLAIN_PORT: u16 = 80;
+/// What the parts of a query that tell where a reader came from begin with.
+const TRACKER: &str = "utm_";
 const LINE_END: &str = "\r\n";
-const AGENT: &str = concat!("voyagex/", env!("CARGO_PKG_VERSION"));
+/// The program by its name, in the form servers know programs by that read pages as browsers do.
+const AGENT: &str = concat!("Mozilla/5.0 (compatible; voyagex/", env!("CARGO_PKG_VERSION"), ")");
+/// The headers every request carries where it is given no other of the name: who asks, and what it can read.
+const OWN: [(&str, &str); 5] = [
+    ("User-Agent", AGENT),
+    (
+        "Accept",
+        "text/html,application/xhtml+xml,application/rss+xml,application/xml;q=0.9,text/plain;q=0.8,image/jpeg,image/png,*/*;q=0.5",
+    ),
+    ("Accept-Language", "en,*;q=0.5"),
+    ("Accept-Encoding", "gzip"),
+    ("Connection", "close"),
+];
 /// The statuses that send the client to another address.
 const REDIRECTS: [u16; 5] = [301, 302, 303, 307, 308];
 
@@ -26,7 +40,9 @@ pub struct Url {
 }
 
 impl Url {
+    /// The address a text is; the place within the page it may name after a `#` is not part of it.
     pub fn parse(text: &str) -> Option<Self> {
+        let text = text.trim().split('#').next().unwrap_or_default();
         let (is_secure, rest) = match text.strip_prefix(SECURE) {
             Some(rest) => (true, rest),
             None => (false, text.strip_prefix(PLAIN)?),
@@ -45,6 +61,7 @@ impl Url {
 
     /// The address a `Location` header names from this one: whole, from the host's root, or beside this path.
     pub fn join(&self, location: &str) -> Option<Self> {
+        let location = location.split('#').next().unwrap_or_default();
         let scheme = if self.is_secure { SECURE } else { PLAIN };
         if location.starts_with(SECURE) || location.starts_with(PLAIN) {
             Self::parse(location)
@@ -62,6 +79,24 @@ impl Url {
             Some(Self { path: format!("{folder}/{location}"), ..self.clone() })
         }
     }
+
+    /// The same address over HTTPS, where it named the plain port.
+    pub fn secured(self) -> Self {
+        if self.port == PLAIN_PORT { Self { is_secure: true, port: SECURE_PORT, ..self } } else { self }
+    }
+
+    /// The host's name without its `www.`.
+    pub fn site(&self) -> &str {
+        self.host.strip_prefix("www.").unwrap_or(&self.host)
+    }
+
+    /// What tells the page from every other: its address without the scheme, the `www.`, a closing slash and the trackers.
+    pub fn key(&self) -> String {
+        let (path, query) = self.path.split_once('?').unwrap_or((&self.path, ""));
+        let named: Vec<&str> = query.split('&').filter(|part| !part.is_empty() && !part.starts_with(TRACKER)).collect();
+        let mark = if named.is_empty() { "" } else { "?" };
+        format!("{}{}{mark}{}", self.site(), path.trim_end_matches('/'), named.join("&"))
+    }
 }
 
 impl fmt::Display for Url {
@@ -77,9 +112,8 @@ impl fmt::Display for Url {
 /// The bytes of a request of one connection: the method's line, the headers every request carries, the given ones, and the body with its type.
 pub fn request(method: &str, url: &Url, headers: &[(&str, &str)], body: Option<(&str, &[u8])>) -> Vec<u8> {
     let mut text = format!("{method} {} HTTP/1.1{LINE_END}Host: {}{LINE_END}", url.path, url.host);
-    let own = [("User-Agent", AGENT), ("Accept-Encoding", "gzip"), ("Connection", "close")];
     let is_given = |name: &str| headers.iter().any(|(given, _)| given.eq_ignore_ascii_case(name));
-    for (name, value) in own.iter().filter(|(name, _)| !is_given(name)).chain(headers) {
+    for (name, value) in OWN.iter().filter(|(name, _)| !is_given(name)).chain(headers) {
         text += &format!("{name}: {value}{LINE_END}");
     }
     if let Some((kind, body)) = body {
@@ -169,15 +203,36 @@ mod tests {
         assert_eq!(to("//cdn.org/a").as_deref(), Some("https://cdn.org/a"), "a host with this scheme");
         assert_eq!(to("/top").as_deref(), Some("https://example.org/top"), "from the root");
         assert_eq!(to("next").as_deref(), Some("https://example.org/feed/next"), "beside this path");
+        assert_eq!(to("/a#notes").as_deref(), Some("https://example.org/a"), "a place within the page is not sent");
+    }
+
+    #[test]
+    fn addresses_of_one_page_have_one_key() {
+        let key = |text: &str| Url::parse(text).map(|url| url.key());
+        let page = key("https://www.example.org/essays/a");
+        assert_eq!(page.as_deref(), Some("example.org/essays/a"));
+        for other in [
+            "http://example.org/essays/a/",
+            "https://Example.org/essays/a?utm_source=rss&utm_medium=feed",
+            " https://example.org/essays/a#comments\n",
+        ] {
+            assert_eq!(key(other), page, "{other}");
+        }
+        assert_eq!(
+            key("https://example.org/?p=12&utm_source=rss").as_deref(),
+            Some("example.org?p=12"),
+            "a page told by its query"
+        );
+        let plain = Url::parse("http://example.org/a").expect("an address");
+        assert_eq!(plain.secured().to_string(), "https://example.org/a");
     }
 
     #[test]
     fn request_bytes() {
         let url = Url::parse("https://example.org/a").expect("an address");
         let get = String::from_utf8(request("GET", &url, &[("If-None-Match", "\"x\"")], None)).expect("text");
-        let expected = format!(
-            "GET /a HTTP/1.1\r\nHost: example.org\r\nUser-Agent: {AGENT}\r\nAccept-Encoding: gzip\r\nConnection: close\r\nIf-None-Match: \"x\"\r\n\r\n"
-        );
+        let own: String = OWN.iter().map(|(name, value)| format!("{name}: {value}\r\n")).collect();
+        let expected = format!("GET /a HTTP/1.1\r\nHost: example.org\r\n{own}If-None-Match: \"x\"\r\n\r\n");
         assert_eq!(get, expected, "the line, the host, the headers of every request, then the given one");
         let post =
             String::from_utf8(request("POST", &url, &[("User-Agent", "other")], Some(("application/json", b"{}"))))

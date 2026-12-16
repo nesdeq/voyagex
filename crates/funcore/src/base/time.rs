@@ -44,12 +44,17 @@ pub fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (year_of_era + era * 400 + i64::from(month <= 2), month, day)
 }
 
+/// The month a name begins like, from 1 on: its first three letters tell it.
+pub fn month(name: &str) -> Option<usize> {
+    let short = name.get(..3)?;
+    Some(MONTHS.iter().position(|month| month[..3].eq_ignore_ascii_case(short))? + 1)
+}
+
 /// The date of a feed's `Mon, 14 Dec 2026 15:18:38 +0000`, as `2026-12-14`.
 pub fn feed_date(written: &str) -> Option<String> {
     let mut words = written.split_whitespace().skip_while(|word| word.ends_with(','));
-    let (day, month, year) = (words.next()?.parse::<u32>().ok()?, words.next()?, words.next()?.parse::<u32>().ok()?);
-    let month =
-        MONTHS.iter().position(|name| name.get(..3).is_some_and(|short| short.eq_ignore_ascii_case(month)))? + 1;
+    let (day, name, year) = (words.next()?.parse::<u32>().ok()?, words.next()?, words.next()?.parse::<u32>().ok()?);
+    let month = month(name)?;
     Some(format!("{year:04}-{month:02}-{day:02}"))
 }
 

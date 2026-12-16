@@ -2,7 +2,7 @@ use crate::gfx::Rect;
 use crate::ui::elements::Canvas;
 
 const NAME: &str = "Voyagex";
-const LINE: &str = "The edition comes at half past six.";
+const LINE: &str = "New articles come at half past six.";
 
 fn inset(area: &Rect, by: i32) -> Rect {
     Rect { left: area.left + by, top: area.top + by, width: area.width - 2 * by, height: area.height - 2 * by }
@@ -30,8 +30,7 @@ pub fn book(canvas: &mut Canvas) {
             canvas.fill(&square, look.ink);
         }
     }
-    let line = canvas.label(LINE);
-    canvas.centred(look.label, &area, area.height * 3 / 4, &line);
+    canvas.centred(look.label, &area, area.height * 3 / 4, LINE);
 }
 
 /// A front page gone quiet: the masthead over columns of gray lines.
@@ -44,8 +43,7 @@ pub fn newspaper(canvas: &mut Canvas) {
     canvas.centred(look.masthead, &area, column.top + canvas.ascent(look.masthead), NAME);
     canvas.fill(&Rect { top, height: 8, ..column }, look.ink);
     canvas.fill(&Rect { top: top + 14, height: 2, ..column }, look.ink);
-    let line = canvas.label(LINE);
-    canvas.centred(look.label, &area, top + 22 + canvas.line(look.label), &line);
+    canvas.centred(look.label, &area, top + 22 + canvas.line(look.label), LINE);
     let (columns, gutter) = (3, 32);
     let width = (column.width - (columns - 1) * gutter) / columns;
     for (index, gray) in (0..columns).zip(GRAYS) {

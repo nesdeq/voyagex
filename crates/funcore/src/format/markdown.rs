@@ -1,4 +1,6 @@
+use alloc::format;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
 const HEADING: &str = "## ";
@@ -6,6 +8,8 @@ const QUOTE: &str = "> ";
 const ITEM: &str = "- ";
 const MARK: char = '*';
 const ESCAPE: char = '\\';
+/// The line before and after text that is kept in its own lines.
+const FENCE: &str = "```";
 
 /// What a block of an article is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,6 +18,8 @@ pub enum Kind {
     Heading,
     Quote,
     Item,
+    /// Text whose lines and spaces are its form, as a table's, a poem's or a program's.
+    Fixed,
 }
 
 /// How a stretch of text is set.
@@ -40,17 +46,58 @@ impl Block {
     }
 }
 
-/// The blocks of an article's body: paragraphs apart by empty lines, `##` headings, `>` quotes, `-` items, `*emphasis*`, `**strong**`.
+/// Text with a backslash before each character that would be read as a mark.
+pub fn escape(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        if matches!(character, MARK | ESCAPE) {
+            escaped.push(ESCAPE);
+        }
+        escaped.push(character);
+    }
+    escaped
+}
+
+/// A block as it is written, from its text with its marks; that of a fixed one is taken as it is.
+pub fn write(kind: Kind, text: &str) -> String {
+    match kind {
+        Kind::Paragraph if [HEADING, QUOTE, ITEM, FENCE].iter().any(|mark| text.starts_with(mark)) => {
+            format!("{ESCAPE}{text}")
+        }
+        Kind::Paragraph => text.into(),
+        Kind::Heading => format!("{HEADING}{text}"),
+        Kind::Quote => format!("{QUOTE}{text}"),
+        Kind::Item => format!("{ITEM}{text}"),
+        Kind::Fixed => format!("{FENCE}\n{}\n{FENCE}", text.replace(FENCE, "'''")),
+    }
+}
+
+/// The blocks of an article's body: paragraphs apart by empty lines, `##` headings, `>` quotes, `-` items, lines kept as they are between fences, `*emphasis*`, `**strong**`.
 pub fn parse(markdown: &str) -> Vec<Block> {
     let mut blocks = Vec::new();
     let mut lines: Vec<&str> = Vec::new();
-    for line in markdown.lines().map(str::trim).chain([""]) {
+    let mut fixed: Option<Vec<&str>> = None;
+    for line in markdown.lines().chain([""]) {
+        if let Some(kept) = &mut fixed {
+            if line.trim_end() != FENCE {
+                kept.push(line);
+                continue;
+            }
+            let text = kept.join("\n");
+            blocks.push(Block { kind: Kind::Fixed, spans: vec![(text.len(), Style::Regular)], text });
+            fixed = None;
+            continue;
+        }
+        let line = line.trim();
+        let is_fence = line == FENCE;
         let starts_item = line.starts_with(ITEM) && !lines.is_empty();
-        if (line.is_empty() || starts_item) && !lines.is_empty() {
+        if (line.is_empty() || starts_item || is_fence) && !lines.is_empty() {
             blocks.push(block(&lines));
             lines.clear();
         }
-        if !line.is_empty() {
+        if is_fence {
+            fixed = Some(Vec::new());
+        } else if !line.is_empty() {
             lines.push(line);
         }
     }
@@ -107,6 +154,23 @@ mod tests {
         );
         let texts: Vec<&str> = blocks.iter().map(|block| block.text.as_str()).collect();
         assert_eq!(texts, ["First line and its second.", "A heading", "Said once.", "one", "two"], "without the marks");
+    }
+
+    #[test]
+    fn written_blocks_read_back() {
+        let table = "a  *b*\n\n  ## c   \\d";
+        let written = [
+            write(Kind::Paragraph, &escape("- 2 * 3 \\ 4")),
+            write(Kind::Fixed, table),
+            write(Kind::Quote, "Said."),
+            write(Kind::Item, "one"),
+        ];
+        let blocks = parse(&written.join("\n\n"));
+        let read: Vec<(Kind, &str)> = blocks.iter().map(|block| (block.kind, block.text.as_str())).collect();
+        let expected =
+            [(Kind::Paragraph, "- 2 * 3 \\ 4"), (Kind::Fixed, table), (Kind::Quote, "Said."), (Kind::Item, "one")];
+        assert_eq!(read, expected, "what is fixed keeps its spaces, its empty lines and its marks");
+        assert_eq!(parse("One.\n```\nx\n```\nTwo.").len(), 3, "a fence ends the paragraph before it");
     }
 
     #[test]

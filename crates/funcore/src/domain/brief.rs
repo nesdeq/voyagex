@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 
 use crate::domain::library;
 use crate::domain::settings::{Language, Settings};
-use crate::domain::work::{Outcome, Step, Work};
+use crate::domain::work::{NO_NETWORK, Outcome, Step, Work};
 use crate::format::json::{self, Value};
 use crate::format::markdown;
 use crate::net::http::{Response, Url};
@@ -25,7 +25,6 @@ const PATIENCE: u64 = 600;
 const OK: u16 = 200;
 const SCHEMA: &str = "brief";
 const NO_KEY: &str = "No OpenAI key is kept. Give one from the computer: vx key openai";
-const NO_NETWORK: &str = "No known Wi-Fi network took the Kindle in.";
 const NO_ANSWER: &str = "OpenAI did not answer.";
 const UNREAD: &str = "OpenAI\u{2019}s answer is not read.";
 const EMPTY: &str = "OpenAI\u{2019}s answer holds no brief.";
@@ -108,11 +107,11 @@ pub fn models(answer: &str) -> Vec<String> {
 pub fn request(key: &str, settings: &Settings, article: &str) -> (Vec<(String, String)>, Vec<u8>) {
     let (fields, text) = library::split(article).unwrap_or_default();
     let field = |name: &str| fields.iter().find(|(key, _)| *key == name).map_or("", |(_, value)| value);
+    let source = if field("publication").is_empty() { field("source") } else { field("publication") };
     let input = format!(
-        "Title: {}\nAuthor: {}\nSource: {}\nPublished: {}\n\n{text}",
+        "Title: {}\nAuthor: {}\nSource: {source}\nPublished: {}\n\n{text}",
         field("title"),
         field("author"),
-        field("source"),
         field("published")
     );
     let format = Value::object([
@@ -349,6 +348,9 @@ mod tests {
             ),
             "what the article is, then its text"
         );
+        let picked = ARTICLE.replace("source: aeon\n", "source: 3quarks\npublication: The Review\n");
+        let (_, sent) = request("sk-test", &Settings::default(), &picked);
+        assert!(String::from_utf8_lossy(&sent).contains("Source: The Review\\n"), "a picked one by where it appeared");
         assert_eq!(
             body.get("reasoning").and_then(|reasoning| reasoning.get("effort")).and_then(Value::as_text),
             Some("high")

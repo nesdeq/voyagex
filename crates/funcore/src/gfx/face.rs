@@ -14,8 +14,9 @@ pub const fn pixels(points: u32) -> u16 {
     ((points * PIXELS_PER_INCH + POINTS_PER_INCH / 2) / POINTS_PER_INCH) as u16
 }
 
-/// The sizes text can be set at, in points.
-pub const TEXT_POINTS: [u32; 5] = [9, 10, 11, 12, 14];
+/// The sizes text can be set at, in points, and the place of the one the looks are drawn for.
+pub const TEXT_POINTS: [u32; 5] = [7, 8, 9, 10, 11];
+pub const MEDIUM: usize = 2;
 
 /// A typeface in one style.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,11 +34,12 @@ pub enum Face {
     PlexMonoBold,
     ArkPixel10,
     ArkPixel12,
+    ArkPixelMono12,
     Jersey10,
 }
 
 impl Face {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Literata,
         Self::LiterataItalic,
         Self::LiterataBold,
@@ -51,6 +53,7 @@ impl Face {
         Self::PlexMonoBold,
         Self::ArkPixel10,
         Self::ArkPixel12,
+        Self::ArkPixelMono12,
         Self::Jersey10,
     ];
 
@@ -70,6 +73,7 @@ impl Face {
             Self::PlexMonoBold => "plexmono-bold",
             Self::ArkPixel10 => "arkpixel10",
             Self::ArkPixel12 => "arkpixel12",
+            Self::ArkPixelMono12 => "arkpixel-mono12",
             Self::Jersey10 => "jersey10",
         }
     }
@@ -78,7 +82,7 @@ impl Face {
     pub fn squares_per_em(self) -> Option<(u32, u32)> {
         match self {
             Self::ArkPixel10 => Some((10, 1)),
-            Self::ArkPixel12 => Some((12, 1)),
+            Self::ArkPixel12 | Self::ArkPixelMono12 => Some((12, 1)),
             Self::Jersey10 => Some((56, 3)),
             _ => None,
         }
@@ -98,17 +102,23 @@ pub fn parse_file_name(name: &str) -> Option<(Face, u16)> {
     Some((Face::ALL.into_iter().find(|candidate| candidate.name() == face)?, em.parse().ok()?))
 }
 
-/// The characters a strike holds where its face has them: Latin with its accents, the typographic punctuation, arrows, the minus, box lines and blocks, the f-ligatures.
-pub const REPERTOIRE: [RangeInclusive<u32>; 11] = [
+/// The characters a strike holds where its face has them: Latin with its accents, the modifier letters, Greek, the typographic punctuation, raised and lowered figures, arrows, the signs of formulas, box lines and blocks, the f-ligatures.
+pub const REPERTOIRE: [RangeInclusive<u32>; 17] = [
     0x0020..=0x007E,
     0x00A0..=0x00FF,
     0x0100..=0x017F,
+    0x02BC..=0x02DD,
+    0x0384..=0x03CE,
+    0x1E80..=0x1EF9,
     0x2010..=0x2027,
     0x2030..=0x203A,
+    0x2070..=0x208E,
     0x20AC..=0x20AC,
     0x2122..=0x2122,
-    0x2190..=0x2193,
-    0x2212..=0x2212,
+    0x2190..=0x2199,
+    0x2202..=0x221E,
+    0x2248..=0x2248,
+    0x2260..=0x2265,
     0x2500..=0x259F,
     0xFB01..=0xFB02,
 ];
@@ -137,7 +147,7 @@ mod tests {
 
     #[test]
     fn points_to_pixels() {
-        assert_eq!(TEXT_POINTS.map(pixels), [38, 42, 46, 50, 58], "300 pixels an inch over 72 points an inch, rounded");
+        assert_eq!(TEXT_POINTS.map(pixels), [29, 33, 38, 42, 46], "300 pixels an inch over 72 points an inch, rounded");
     }
 
     #[test]
