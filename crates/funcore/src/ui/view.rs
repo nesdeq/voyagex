@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 
 use crate::codec::png;
 use crate::domain::edition::{self, Edition, Feeds};
-use crate::domain::library::{self, Entry, Index, Progress};
+use crate::domain::library::{self, Entry, Index, Position, Progress};
 use crate::domain::power::{self, Supply};
 use crate::domain::settings::{SIZES, Settings, Theme};
 use crate::gfx::face::Fonts;
@@ -38,11 +38,9 @@ const FULL_EVERY: u32 = 6;
 const IMAGE: &str = "image";
 /// A wake this many seconds before the alarm's time is the alarm's: the clock that wakes the Kindle and the system's count whole seconds and stand up to one apart (measured: a wake in the second before).
 const ALARM_SLACK: i64 = 1;
-/// The bars over an article's page and over its brief's.
-const ARTICLE_BAR: [(Button, &str); 3] =
-    [(Button::Back, "Back"), (Button::Brief, "Brief"), (Button::Size, "Text size")];
-const BRIEF_BAR: [(Button, &str); 1] = [(Button::Back, "Back")];
 const BRIEF: &str = "Brief";
+/// The words to tap at the foot of an article's page.
+const ARTICLE_FOOT: [(Button, &str); 2] = [(Button::Brief, BRIEF), (Button::Size, "Text size")];
 const NO_BRIEF: &str = "No brief of this piece is kept.";
 const WRITING: &str = "The brief is being written.";
 const BUSY: &str = "The network is in use. Try again in a while.";
@@ -156,7 +154,7 @@ fn is_way(input: Input, way: Way) -> bool {
 /// What an input makes of the pages it meets.
 enum Move {
     Nothing,
-    /// Another page, or the bar, is to be shown.
+    /// Another page is to be shown.
     Shown,
     Pressed(Button),
     Left,
@@ -166,35 +164,31 @@ enum Move {
 struct Pages {
     layout: Layout,
     page: usize,
-    has_bar: bool,
+    /// Where the page the reader last turned to began, which a change of the text size keeps.
+    place: Position,
     painted: Painted,
 }
 
 impl Pages {
-    fn paint(&mut self, canvas: &mut Canvas, bar: &[(Button, &str)]) {
-        self.painted = self.layout.paint(canvas, self.page, if self.has_bar { bar } else { &[] });
+    fn at(layout: Layout, page: usize) -> Self {
+        Self { place: layout.position_of(page), layout, page, painted: Painted::default() }
     }
 
-    /// Takes an input: turns the page, shows or hides the bar, or tells of the button it pressed or that it leaves the text, as a turn past the last page does.
+    fn paint(&mut self, canvas: &mut Canvas, words: &[(Button, &str)]) {
+        self.painted = self.layout.paint(canvas, self.page, words);
+    }
+
+    /// Takes an input: turns the page, or tells of the word it pressed or that it leaves the text, as a turn past the last page does.
     fn take(&mut self, input: Input, width: i32) -> Move {
-        let button =
-            |at: Point| self.painted.buttons.iter().find(|(area, _)| contains(area, at)).map(|(_, button)| *button);
-        let is_closed = |at: Point| self.painted.close.as_ref().is_some_and(|area| contains(area, at));
         let page = match input {
-            Input::Gesture(Gesture::Tap(at)) if self.has_bar => match button(at) {
-                Some(button) => return Move::Pressed(button),
-                None => {
-                    self.has_bar = false;
-                    self.page
+            Input::Gesture(Gesture::Tap(at)) if at.y < self.painted.top => return Move::Left,
+            Input::Gesture(Gesture::Tap(at)) => {
+                match self.painted.buttons.iter().find(|(area, _)| contains(area, at)) {
+                    Some((_, button)) => return Move::Pressed(*button),
+                    None if at.x < width / 3 => self.page.saturating_sub(1),
+                    None => self.page + 1,
                 }
-            },
-            Input::Gesture(Gesture::Tap(at)) if is_closed(at) => return Move::Left,
-            Input::Gesture(Gesture::Tap(at)) if at.y < self.painted.top => {
-                self.has_bar = true;
-                self.page
             }
-            Input::Gesture(Gesture::Tap(at)) if at.x < width / 3 => self.page.saturating_sub(1),
-            Input::Gesture(Gesture::Tap(_)) => self.page + 1,
             _ if is_way(input, Way::Up) => return Move::Left,
             _ => match turned(input, self.page) {
                 Some(page) => page,
@@ -205,12 +199,10 @@ impl Pages {
         if page >= self.layout.pages() {
             return Move::Left;
         }
-        let is_turn = page != self.page;
-        if !is_turn && !matches!(input, Input::Gesture(Gesture::Tap(_))) {
+        if page == self.page {
             return Move::Nothing;
         }
-        self.has_bar &= !is_turn;
-        self.page = page;
+        (self.page, self.place) = (page, self.layout.position_of(page));
         Move::Shown
     }
 }
@@ -617,8 +609,8 @@ impl View {
                 self.front = Some(front);
             }
             Screen::Article(reading) => match &mut reading.brief {
-                None => reading.pages.paint(&mut canvas, &ARTICLE_BAR),
-                Some(Brief::Shown(pages)) => pages.paint(&mut canvas, &BRIEF_BAR),
+                None => reading.pages.paint(&mut canvas, &ARTICLE_FOOT),
+                Some(Brief::Shown(pages)) => pages.paint(&mut canvas, &[]),
                 Some(Brief::Missing { cause, is_writing, painted }) => {
                     let title = self.index.entries.get(reading.at).map_or("", |entry| entry.title.as_str());
                     let sends = format!(
@@ -929,8 +921,8 @@ impl View {
             Progress::Begun(position, _) => layout.page_of(position),
             Progress::Unread | Progress::Read => 0,
         };
-        let painted = layout.paint(&mut canvas, page, &[]);
-        let pages = Pages { layout, page, has_bar: false, painted };
+        let mut pages = Pages::at(layout, page);
+        pages.paint(&mut canvas, &ARTICLE_FOOT);
         self.screen = Screen::Article(Box::new(Reading { at, pages, body, lead, brief: None }));
         self.current = Some(at);
         self.arrived();
@@ -973,11 +965,11 @@ impl View {
                 self.paint(now, picture, fonts);
                 vec![self.turn(picture)]
             }
-            (false, Move::Left | Move::Pressed(Button::Back)) => self.leave(now, picture, fonts),
+            (false, Move::Left) => self.leave(now, picture, fonts),
             (false, Move::Pressed(Button::Size)) => self.resize(picture, fonts),
             (false, Move::Pressed(Button::Brief)) => self.open_brief(now, picture, fonts),
             (true, Move::Pressed(Button::Brief)) => self.ask_brief(now, picture, fonts),
-            (true, Move::Left | Move::Pressed(_)) => {
+            (true, Move::Left | Move::Pressed(Button::Size)) => {
                 if let Some(reading) = reading_of(&mut self.screen) {
                     reading.brief = None;
                 }
@@ -1002,19 +994,17 @@ impl View {
         self.settings.size = (self.settings.size + 1) % SIZES;
         self.look = themes::look(self.settings.theme, self.settings.size);
         let pages = &mut reading.pages;
-        let position = pages.layout.position_of(pages.page);
         let mut canvas = Canvas { picture, fonts, look: &self.look };
         let head = head(&self.index.entries[reading.at]);
         pages.layout = Layout::new(&mut canvas, &head, &reading.body, Some(&self.patterns), reading.lead.as_ref());
-        pages.page = pages.layout.page_of(position);
-        pages.paint(&mut canvas, &ARTICLE_BAR);
+        pages.page = pages.layout.page_of(pages.place);
+        pages.paint(&mut canvas, &ARTICLE_FOOT);
         vec![Step::Write(session::SETTINGS.into(), self.settings.write()), self.full(picture)]
     }
 
     /// Shows the open article's brief where one is kept, and the page that offers one where none is.
     fn open_brief(&mut self, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
-        let Screen::Article(reading) = &mut self.screen else { return Vec::new() };
-        reading.pages.has_bar = false;
+        let Screen::Article(reading) = &self.screen else { return Vec::new() };
         let entry = self.index.entries.get(reading.at).filter(|entry| entry.has_brief);
         match entry.and_then(|entry| library::brief_path(&entry.path)) {
             Some(path) => {
@@ -1064,8 +1054,7 @@ impl View {
         let head = Head { title: &entry.title, source: &entry.source, facts: [BRIEF, &entry.source, &entry.published] };
         let layout = Layout::new(&mut canvas, &head, text, Some(&self.patterns), None);
         let is_new = reading.brief.is_none();
-        let pages = Pages { layout, page: 0, has_bar: false, painted: Painted::default() };
-        reading.brief = Some(Brief::Shown(Box::new(pages)));
+        reading.brief = Some(Brief::Shown(Box::new(Pages::at(layout, 0))));
         self.paint(now, picture, fonts);
         vec![if is_new { self.full(picture) } else { self.turn(picture) }]
     }
@@ -1168,10 +1157,10 @@ fn reading_of(screen: &mut Screen) -> Option<&mut Reading> {
 
 /// What an input makes of the page of a brief that is not there.
 fn offered(page: &Offer, input: Input) -> Move {
-    let is_in = |area: &Option<crate::gfx::Rect>, at: Point| area.as_ref().is_some_and(|area| contains(area, at));
+    let is_pressed = |at: Point| page.button.as_ref().is_some_and(|area| contains(area, at));
     match input {
-        Input::Gesture(Gesture::Tap(at)) if is_in(&page.button, at) => Move::Pressed(Button::Brief),
-        Input::Gesture(Gesture::Tap(at)) if at.y < page.top || is_in(&page.close, at) => Move::Left,
+        Input::Gesture(Gesture::Tap(at)) if is_pressed(at) => Move::Pressed(Button::Brief),
+        Input::Gesture(Gesture::Tap(at)) if at.y < page.top => Move::Left,
         Input::Gesture(swipe) if swipe.way() == Some(Way::Up) => Move::Left,
         _ => Move::Nothing,
     }
@@ -1258,11 +1247,10 @@ mod tests {
             bench
         }
 
-        /// The same, the page that offers its brief opened from the bar.
+        /// The same, the page that offers its brief opened from the foot.
         fn offered() -> Self {
             let mut bench = Self::reading();
-            bench.tap(500, 40);
-            let steps = bench.tap(535, 60);
+            let steps = bench.tap(110, 1400);
             assert_eq!(steps[1], whole(&bench.picture, Waveform::Gc16, true), "the brief's page is a new screen");
             bench
         }
@@ -1410,16 +1398,25 @@ mod tests {
     }
 
     #[test]
-    fn bar_goes_back_and_changes_the_size() {
+    fn foot_changes_the_size_and_the_top_band_goes_back() {
         let mut bench = Bench::reading();
-        assert_eq!(bench.tap(500, 40).len(), 3, "a tap in the top band shows the bar");
-        let sized = bench.tap(800, 60);
-        assert!(
-            matches!(&sized[1], Step::Write(path, settings) if path == session::SETTINGS && settings.contains("size 2")),
-            "the third button sets the next size and keeps it"
-        );
-        let back = bench.tap(200, 60);
-        assert!(matches!(&back[1], Step::Write(path, _) if path == library::INDEX), "the first goes back");
+        for size in ["size 2\n", "size 3\n"] {
+            let sized = bench.tap(962, 1400);
+            assert!(
+                matches!(&sized[1], Step::Write(path, settings) if path == session::SETTINGS && settings.contains(size)),
+                "each tap on the right word sets the next size and keeps it"
+            );
+        }
+        let turned = bench.tap(536, 1400);
+        assert_eq!(turned[1], whole(&bench.picture, Waveform::Reagl, false), "between the words the page turns");
+        let page = |bench: &mut Bench| reading_of(&mut bench.view.screen).map(|reading| reading.pages.page);
+        (0..3).for_each(|_| drop(bench.tap(900, 700)));
+        assert_eq!(page(&mut bench), Some(4));
+        (0..SIZES).for_each(|_| drop(bench.tap(962, 1400)));
+        assert_eq!(page(&mut bench), Some(4), "once through the sizes is the page the reader was on");
+        let back = bench.tap(500, 40);
+        assert!(matches!(&back[1], Step::Write(path, _) if path == library::INDEX), "the progress is kept");
+        assert!(matches!(bench.view.screen, Screen::Front), "and the front page shown");
     }
 
     #[test]
@@ -1443,12 +1440,10 @@ mod tests {
         let article = whole(&bench.picture, Waveform::Gc16, true);
         let past = bench.feed(Happening::Request(Input::Key(Key::Next)), EVENING, 0);
         assert_eq!(past[1], article, "a turn past the brief's last page goes back to the article");
-        bench.tap(500, 40);
-        let again = bench.tap(535, 60);
+        let again = bench.tap(110, 1400);
         assert_eq!(again[1], Step::Read(KEPT_BRIEF.into()), "a brief that is kept is read, not asked for again");
         bench.feed(Happening::Loaded { path: KEPT_BRIEF, bytes: text.as_bytes() }, EVENING, 0);
-        bench.tap(500, 40);
-        assert_eq!(bench.tap(200, 60)[1], article, "and its bar goes back to the article");
+        assert_eq!(bench.tap(500, 40)[1], article, "and its top band goes back to the article");
     }
 
     #[test]

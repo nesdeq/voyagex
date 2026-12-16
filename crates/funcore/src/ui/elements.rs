@@ -22,10 +22,10 @@ pub struct Canvas<'a> {
     pub look: &'a Look,
 }
 
-/// What a screen's chrome leaves for its content, and where a tap closes the screen.
+/// What a screen's chrome leaves for its content, and where each word of its foot is tapped.
 pub struct Framed {
     pub content: Rect,
-    pub close: Option<Rect>,
+    pub foot: [Rect; 3],
 }
 
 /// The words of a screen's chrome.
@@ -189,7 +189,7 @@ impl Canvas<'_> {
         let foot_height = label_line + 2 * PAD;
         let column = Rect { left: look.margin, top: 0, width: area.width - 2 * look.margin, height: area.height };
         let foot: [String; 3] = [self.label(frame.foot[0]), self.label(frame.foot[1]), self.label(frame.foot[2])];
-        let (top, bottom, close) = match look.chrome {
+        let (top, bottom) = match look.chrome {
             Chrome::Bare => {
                 let top = TARGET + PAD;
                 let baseline = (top + self.ascent(look.masthead)) / 2;
@@ -199,7 +199,7 @@ impl Canvas<'_> {
                 self.picture.fill(&Rect { top: top - HAIRLINE, height: HAIRLINE, ..column }, look.ink);
                 let bottom = area.height - foot_height;
                 self.picture.fill(&Rect { top: bottom, height: HAIRLINE, ..column }, look.ink);
-                (top + PAD, bottom, None)
+                (top + PAD, bottom)
             }
             Chrome::Ruled => {
                 let masthead_line = self.line(look.masthead);
@@ -214,7 +214,7 @@ impl Canvas<'_> {
                 self.picture.fill(&Rect { top: top - HAIRLINE, height: HAIRLINE, ..column }, look.ink);
                 let bottom = area.height - foot_height;
                 self.picture.fill(&Rect { top: bottom, height: HAIRLINE, ..column }, look.ink);
-                (top + PAD, bottom, None)
+                (top + PAD, bottom)
             }
             Chrome::Inverse => {
                 let top = TARGET;
@@ -226,7 +226,7 @@ impl Canvas<'_> {
                 self.text_in(label, left, baseline, &note, look.ground);
                 let bottom = area.height - foot_height;
                 self.picture.fill(&Rect { top: bottom, height: foot_height, ..area }, look.ink);
-                (top + PAD, bottom, None)
+                (top + PAD, bottom)
             }
             Chrome::Windows => {
                 let square = look.smear;
@@ -272,17 +272,16 @@ impl Canvas<'_> {
                 self.picture.fill(&patch, look.ground);
                 let bar_baseline = bar.top + (bar.height + self.ascent(look.title)) / 2 - self.ascent(look.title) / 6;
                 self.centred(look.title, &bar, bar_baseline, &title);
-                let close = frame.is_closable.then(|| {
+                if frame.is_closable {
                     let side = TARGET / 2;
-                    let drawn = Rect { left: bar.left + side / 2, top: bar.top + side / 2, width: side, height: side };
+                    let close = Rect { left: bar.left + side / 2, top: bar.top + side / 2, width: side, height: side };
                     self.picture
-                        .fill(&Rect { left: drawn.left - square, width: side + 2 * square, ..drawn }, look.ground);
-                    self.picture.frame(&drawn, square, look.ink);
-                    Rect { left: bar.left, top: bar.top, width: TARGET + side, height: TARGET }
-                });
+                        .fill(&Rect { left: close.left - square, width: side + 2 * square, ..close }, look.ground);
+                    self.picture.frame(&close, square, look.ink);
+                }
                 let bottom = window.bottom() - foot_height;
                 self.picture.fill(&Rect { top: bottom, height: square, ..window }, look.ink);
-                (bar.bottom() + PAD, bottom, close)
+                (bar.bottom() + PAD, bottom)
             }
         };
         let foot_baseline = bottom + PAD + label_ascent;
@@ -292,14 +291,16 @@ impl Canvas<'_> {
         } else {
             column
         };
-        self.text_in(label, foot_column.left, foot_baseline, &foot[0], foot_ink);
-        let centre = foot_column.left + (foot_column.width - self.width(label, &foot[1])) / 2;
-        self.text_in(label, centre, foot_baseline, &foot[1], foot_ink);
-        let right = foot_column.right() - self.width(label, &foot[2]);
-        self.text_in(label, right, foot_baseline, &foot[2], foot_ink);
+        // At the column's left edge, in its middle and at its right edge; a finger has the margin's width on either side.
+        let foot = [0, 1, 2].map(|slot| {
+            let width = self.width(label, &foot[slot]);
+            let left = foot_column.left + (foot_column.width - width) * slot as i32 / 2;
+            self.text_in(label, left, foot_baseline, &foot[slot], foot_ink);
+            Rect { left: left - look.margin, top: area.height - TARGET, width: width + 2 * look.margin, height: TARGET }
+        });
         Framed {
             content: Rect { left: foot_column.left, top, width: foot_column.width, height: bottom - PAD - top },
-            close,
+            foot,
         }
     }
 }

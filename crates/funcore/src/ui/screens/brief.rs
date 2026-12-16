@@ -1,9 +1,13 @@
+use alloc::format;
+
 use crate::gfx::Rect;
 use crate::ui::elements::{Canvas, Frame, TARGET};
 use crate::ui::look::Chrome;
+use crate::ui::screens::menu::BACK;
 
 const NAME: &str = "Voyagex";
 const NOTE: &str = "Brief";
+const DOT: char = '\u{B7}';
 const PAD: i32 = 16;
 const BUTTON_WIDTH: i32 = 5 * TARGET;
 
@@ -12,7 +16,6 @@ const BUTTON_WIDTH: i32 = 5 * TARGET;
 pub struct Offer {
     /// Above this a tap goes back to the article.
     pub top: i32,
-    pub close: Option<Rect>,
     pub button: Option<Rect>,
 }
 
@@ -20,8 +23,8 @@ pub struct Offer {
 pub fn paint(canvas: &mut Canvas, title: &str, paragraphs: &[&str], button: Option<&str>) -> Offer {
     let look = canvas.look;
     let title = if look.chrome == Chrome::Windows { title } else { NAME };
-    let framed = canvas.frame(&Frame { title, note: NOTE, foot: [""; 3], is_closable: true });
-    let content = framed.content;
+    let note = format!("{NOTE} {DOT} {BACK}");
+    let content = canvas.frame(&Frame { title, note: &note, foot: [""; 3], is_closable: true }).content;
     let mut y = content.top + look.leading;
     for paragraph in paragraphs {
         for line in canvas.wrapped(look.regular, paragraph, content.width, usize::MAX) {
@@ -35,5 +38,5 @@ pub fn paint(canvas: &mut Canvas, title: &str, paragraphs: &[&str], button: Opti
         canvas.button(&area, word);
         area
     });
-    Offer { top: content.top, close: framed.close, button }
+    Offer { top: content.top, button }
 }

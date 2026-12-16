@@ -14,8 +14,9 @@ use crate::gfx::scale::scale;
 use crate::text::hyphen::Patterns;
 use crate::text::pages::{self, Row};
 use crate::text::set::{self, Column, Drop, Metrics, Run};
-use crate::ui::elements::{Canvas, Frame, TARGET};
+use crate::ui::elements::{Canvas, Frame};
 use crate::ui::look::Chrome;
+use crate::ui::screens::menu::BACK;
 
 const NAME: &str = "Voyagex";
 const PAD: i32 = 16;
@@ -27,12 +28,10 @@ const CAPITAL_LINES: usize = 2;
 const CAPITAL_LEAST: usize = 300;
 /// A cap's height is about this many tenths of the em in the text faces.
 const CAP_TENTHS: i32 = 7;
-const BUTTON_WIDTH: i32 = 3 * TARGET;
 
-/// What a tap on the bar over a page asks for.
+/// What a tap on a word at a page's foot asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Button {
-    Back,
     Brief,
     Size,
 }
@@ -62,7 +61,8 @@ pub struct Layout {
     head: Vec<String>,
     byline: String,
     title: String,
-    source: String,
+    /// What the top band says: the source, and that a tap on it goes back.
+    note: String,
     /// The first letter where it is set large, with the block it begins.
     capital: Option<(usize, String)>,
 }
@@ -70,9 +70,8 @@ pub struct Layout {
 /// Where a painted page can be tapped, and whether it shows a picture.
 #[derive(Default)]
 pub struct Painted {
-    /// Above this the tap asks for the bar.
+    /// Above this a tap goes back.
     pub top: i32,
-    pub close: Option<Rect>,
     pub buttons: Vec<(Rect, Button)>,
     pub has_picture: bool,
 }
@@ -85,9 +84,9 @@ impl Metrics for Faces<'_, '_> {
     }
 }
 
-fn frame<'a>(canvas: &Canvas, layout_title: &'a str, source: &'a str, foot: &'a str) -> Frame<'a> {
+fn frame<'a>(canvas: &Canvas, layout_title: &'a str, note: &'a str, foot: [&'a str; 3]) -> Frame<'a> {
     let title = if canvas.look.chrome == Chrome::Windows { layout_title } else { NAME };
-    Frame { title, note: source, foot: ["", foot, ""], is_closable: true }
+    Frame { title, note, foot, is_closable: true }
 }
 
 impl Layout {
@@ -100,7 +99,8 @@ impl Layout {
         lead: Option<&Picture>,
     ) -> Self {
         let look = canvas.look;
-        let content = canvas.frame(&frame(canvas, head.title, head.source, "")).content;
+        let note = format!("{} {DOT} {BACK}", head.source);
+        let content = canvas.frame(&frame(canvas, head.title, &note, [""; 3])).content;
         let em = i32::from(look.regular.em);
         let mut blocks = markdown::parse(body);
         let (mut lines, mut rows, mut capital) = (Vec::new(), Vec::new(), None);
@@ -161,7 +161,7 @@ impl Layout {
             head: canvas.wrapped(look.headline, head.title, content.width, usize::MAX),
             byline: canvas.label(&facts.join(&format!(" {DOT} "))),
             title: head.title.into(),
-            source: head.source.into(),
+            note,
             capital,
         };
         // The picture takes the column's width, or as much of it as leaves the headline its place on the page.
@@ -216,12 +216,13 @@ impl Layout {
         }
     }
 
-    /// Paints a page, with a bar of these buttons over its top where there are any.
-    pub fn paint(&self, canvas: &mut Canvas, page: usize, bar: &[(Button, &str)]) -> Painted {
+    /// Paints a page, with these words to tap, two at most, left and right of its number.
+    pub fn paint(&self, canvas: &mut Canvas, page: usize, words: &[(Button, &str)]) -> Painted {
         let look = canvas.look;
         let page = page.min(self.pages.len() - 1);
         let turn = format!("{} / {}", page + 1, self.pages.len());
-        let framed = canvas.frame(&frame(canvas, &self.title, &self.source, &turn));
+        let word = |at: usize| words.get(at).map_or("", |(_, word)| *word);
+        let framed = canvas.frame(&frame(canvas, &self.title, &self.note, [word(0), &turn, word(1)]));
         let content = framed.content;
         let mut y = content.top;
         if page == 0 {
@@ -258,23 +259,8 @@ impl Layout {
             }
             y += row.height;
         }
-        let mut buttons = Vec::new();
-        if !bar.is_empty() {
-            let width = canvas.area().width;
-            canvas.fill(&Rect { left: 0, top: 0, width, height: content.top }, look.ground);
-            let count = bar.len() as i32;
-            let each = ((width - 2 * look.margin - (count - 1) * PAD) / count).min(BUTTON_WIDTH);
-            for (place, (button, word)) in bar.iter().enumerate() {
-                let area = Rect {
-                    left: look.margin + place as i32 * (each + PAD),
-                    top: (content.top - TARGET) / 2,
-                    width: each,
-                    height: TARGET,
-                };
-                canvas.button(&area, word);
-                buttons.push((area, *button));
-            }
-        }
-        Painted { top: content.top, close: framed.close, buttons, has_picture: page == 0 && self.lead.is_some() }
+        let [left, _, right] = framed.foot;
+        let buttons = [left, right].into_iter().zip(words).map(|(area, (button, _))| (area, *button)).collect();
+        Painted { top: content.top, buttons, has_picture: page == 0 && self.lead.is_some() }
     }
 }

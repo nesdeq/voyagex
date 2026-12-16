@@ -26,20 +26,19 @@ const IMAGE: &str = ".jpg";
 /// 2026-12-15 16:41:01 UTC.
 const MOMENT: i64 = 1_797_352_861;
 /// The inputs that walk through the screens, each with the name of the picture that is kept after it.
-const WALK: [(&str, &str); 23] = [
+const WALK: [(&str, &str); 22] = [
     ("tap 500 440", "article-1"),
     ("key next", "article-2"),
-    ("tap 500 40", "bar"),
-    ("tap 535 100", "brief-offer"),
+    ("tap 110 1400", "brief-offer"),
     ("swipe 500 1200 500 300", "article-again"),
     ("swipe 500 1200 500 300", "front-again"),
     ("key power", "sleep"),
     ("key power", "awake"),
-    ("tap 500 240", "long-1"),
+    ("tap 500 280", "long-1"),
     ("swipe 900 700 200 700", "long-2"),
     ("tap 900 700", "long-3"),
-    ("tap 500 40", "long-bar"),
-    ("tap 535 100", "brief-1"),
+    ("tap 962 1400", "long-sized"),
+    ("tap 110 1400", "brief-1"),
     ("key next", "brief-2"),
     ("tap 900 700", "brief-3"),
     ("key previous", "brief-2-again"),

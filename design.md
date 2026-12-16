@@ -136,9 +136,9 @@ Keyboard                 over Wi-Fi's Join
 
 **Front page.** One list of every article, newest first, in pages. A line holds the source and date, the title, the author and the word count, and its marks: unread, begun (with how far), read, has a brief. A tap opens the article at its position. The top band holds the name of the paper in the theme's manner, the date and the word `Settings`, and a tap on the band opens them; the bottom band holds the page of the list and the count of unread pieces.
 
-**Article.** The first page carries the lead image at the column's width, the headline, the author, the source and the date; the text follows in pages. The bottom band shows the page of the article and the source. A tap in the top band shows the article's bar for as long as it is needed: `Back`, `Brief`, `Text size`. A turn past the last page goes back to the front page.
+**Article.** The first page carries the lead image at the column's width, the headline, the author, the source and the date; the text follows in pages. The top band holds the source and the word `Back`, and a tap on the band goes back to the front page, as a turn past the last page does. The bottom band holds `Brief`, the page of the article and `Text size`, each tap on which sets the next of the five sizes.
 
-**Brief.** The brief in pages of its own, in this order: thesis, points, evidence, contested, why it matters, quotes. Its bar holds `Back`, and a turn past its last page goes back to the article. Where none is kept, the page says what a tap on `Write the brief` will send where, and writes it; while the request runs, the page says so.
+**Brief.** The brief in pages of its own, in this order: thesis, points, evidence, contested, why it matters, quotes. Its top band goes back to the article, as a turn past its last page does. Where none is kept, the page says what a tap on `Write the brief` will send where, and writes it; while the request runs, the page says so.
 
 **Settings.** Pages of rows, each row with what stands for it now or, for a choice, a mark on the one taken. A tap on the top band or a swipe up goes one page back, from the first to the front page. A choice is kept and shown at once; a theme's strikes are read from the userstore when it is chosen. What a page has the network do (a scan, the joining of a network, the list of models, a fetch) it says over its rows while that runs, and why it failed where it did; one piece of work runs at a time. `Forget` is on the page of a known network. Power's `Kindle` leads to a page that says what it does before it does it.
 
@@ -154,7 +154,7 @@ Keyboard                 over Wi-Fi's Join
 
 | Input | On the front page | In an article or brief | Elsewhere |
 |---|---|---|---|
-| tap | opens the line's article; top band: Settings | right two thirds: next page; left third: previous page; top band: the bar | activates what it hits; top band: back |
+| tap | opens the line's article; top band: Settings | right two thirds: next page; left third: previous page; top band: back; a word of the bottom band: what it says | activates what it hits; top band: back |
 | swipe left, swipe right | next, previous page of the list | next, previous page; past the last page: back to where the text was opened from | |
 | swipe down from the top edge | the quick panel | the quick panel | the quick panel |
 | swipe up | | back to the front page; from a brief, to its article | closes the panel or the keyboard, goes a page of the settings back |
