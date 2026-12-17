@@ -20,6 +20,12 @@ pub enum Chrome {
     Inverse,
     /// A menu bar over a desktop, and a window with a title bar.
     Windows,
+    /// A large name at the left over a bar that runs off the page.
+    Poster,
+    /// A double frame with stepped corners around the page, and double lines with a diamond in their middle.
+    Gilded,
+    /// A band of dots with boxes on it, and a panel around each entry.
+    Panels,
 }
 
 /// A theme's style values: what every element is set and drawn with.
@@ -63,6 +69,11 @@ impl Look {
             Style::Strong => self.strong,
             Style::Raised | Style::Lowered => self.script,
         }
+    }
+
+    /// What is typed is set as a title is, but where that does not tell small letters from capitals as strong text.
+    pub fn typed(&self) -> Type {
+        if self.title.face.has_small_letters() { self.title } else { self.strong }
     }
 
     /// Every face and size the look sets something in, with the signs of formulas at the sizes an article's text is set in.

@@ -16,8 +16,14 @@ pub const TARGET: i32 = 106;
 pub const HAIRLINE: i32 = 2;
 pub const PAD: i32 = 16;
 /// How wide the bracket before an entry of a list is.
-pub const BRACKET: i32 = 3 * PAD / 2;
+const BRACKET: i32 = 3 * PAD / 2;
 const RULE: i32 = 6;
+/// How far a frame around the page keeps everything from the panel's edge, and how far its corners step in.
+const RIM: i32 = 3 * PAD / 2;
+const STEP: i32 = PAD;
+/// The squares a band of dots is made of, each with a dot in its middle and a quarter of one in each corner, and a dot's radius.
+const DOTS: i32 = PAD;
+const DOT: i32 = 5;
 const ELLIPSIS: char = '\u{2026}';
 /// What stands between two facts of a line.
 pub const BETWEEN: &str = " \u{B7} ";
@@ -285,28 +291,143 @@ impl Canvas<'_> {
         self.picture.fill(area, gray);
     }
 
-    /// Paints over an area, at its left, the bracket that holds its lines together: a brace as print has it, or a square one.
+    /// How far what a bracket holds stands in from its area's left and from its right.
+    pub fn held(&self) -> [i32; 2] {
+        [BRACKET + PAD / 2, if self.look.chrome == Chrome::Panels { BRACKET } else { 0 }]
+    }
+
+    /// Paints over an area, at its left, the bracket that holds its lines together, in the theme's manner.
     pub fn bracket(&mut self, area: &Rect) {
-        let look = self.look;
-        let pen = look.smear.max(RULE / 2) as f32;
-        let (left, right, stem) = (pen / 2.0, BRACKET as f32, BRACKET as f32 * 5.0 / 8.0);
-        let (top, middle, bottom) = (left, area.height as f32 / 2.0, area.height as f32 - left);
-        let path = match look.chrome {
-            Chrome::Bare | Chrome::Ruled => {
-                // Each of its four bends is as high as the brace is wide.
-                let [first, second, third, fourth] = [top + right, middle - right, middle + right, bottom - right];
-                format!(
-                    "M{right} {top}C{stem} {top} {stem} {top} {stem} {first}V{second}C{stem} {middle} {stem} {middle} 0 {middle}C{stem} {middle} {stem} {middle} {stem} {third}V{fourth}C{stem} {bottom} {stem} {bottom} {right} {bottom}"
-                )
+        let (ink, arm) = (self.look.ink, BRACKET * 5 / 8);
+        match self.look.chrome {
+            Chrome::Bare => self.brace(area),
+            // The thick and the thin line that stand between a newspaper's columns.
+            Chrome::Ruled => {
+                for (from, width) in [(0, RULE), (2 * RULE - HAIRLINE, HAIRLINE)] {
+                    self.picture.fill(&Rect { left: area.left + from, width, ..*area }, ink);
+                }
             }
-            Chrome::Inverse | Chrome::Windows => format!("M{stem} {top}H{left}V{bottom}H{stem}"),
+            // A dash for each line of text, the first and the last with a corner.
+            Chrome::Inverse => {
+                const DASHES: i32 = 4;
+                let pen = RULE * 2 / 3;
+                for dash in 0..DASHES {
+                    let [top, bottom] = [dash, dash + 1].map(|dash| area.top + (area.height + PAD / 2) * dash / DASHES);
+                    self.picture.fill(&Rect { left: area.left, top, width: pen, height: bottom - top - PAD / 2 }, ink);
+                }
+                for top in [area.top, area.bottom() - pen] {
+                    self.picture.fill(&Rect { left: area.left, top, width: arm, height: pen }, ink);
+                }
+            }
+            // A scroll bar, as wide as whole squares let it be.
+            Chrome::Windows => {
+                let square = self.look.smear;
+                let bar = Rect { width: (BRACKET - square) / square * square, ..*area };
+                self.weave(&bar, |x, y| ((x - bar.left) / square + (y - bar.top) / square) % 2 == 0);
+                self.picture.frame(&bar, square, ink);
+            }
+            Chrome::Poster => self.picture.fill(&Rect { width: RULE, ..*area }, ink),
+            // One square bracket within another.
+            Chrome::Gilded => {
+                for (by, line) in [(0, RULE / 2), (RULE, RULE / 2)] {
+                    let (left, height) = (area.left + by, area.height - 2 * by);
+                    self.picture.fill(&Rect { left, top: area.top + by, width: line, height }, ink);
+                    for top in [area.top + by, area.bottom() - by - line] {
+                        self.picture.fill(&Rect { left, top, width: arm - by, height: line }, ink);
+                    }
+                }
+            }
+            Chrome::Panels => {
+                let room = 3 * PAD / 4;
+                self.panel(&Rect { top: area.top - room, height: area.height + 2 * room + RULE, ..*area });
+            }
+        }
+    }
+
+    /// Paints a brace at the left of an area, which swells in the middle of each half and tapers to its ends and its point.
+    fn brace(&mut self, area: &Rect) {
+        // The line around its shape lies half outside of that.
+        let (line, height, swell) = (HAIRLINE as f32 / 2.0, area.height as f32, RULE as f32 / 2.0);
+        let (right, top, middle, bottom) = (BRACKET as f32 - line, line, height / 2.0, height - line);
+        // Down one side of it and up the other, over the heights at which its curves meet and those of their handles.
+        let heights = [0.1, 0.25, 0.4, 0.6, 0.75, 0.9].map(|part| height * part);
+        let side = |x: f32, [a, b, c, d, e, f]: [f32; 6], [from, to]: [f32; 2]| {
+            format!(
+                "C{x} {from} {x} {a} {x} {b}C{x} {c} {x} {middle} 0 {middle}C{x} {middle} {x} {d} {x} {e}C{x} {f} {x} {to} {right} {to}"
+            )
         };
+        let stem = right * 5.0 / 8.0;
+        let mut back = heights;
+        back.reverse();
+        let path = [side(stem - swell, heights, [top, bottom]), side(stem + swell, back, [bottom, top])].concat();
         let file = format!(
-            "<svg viewBox=\"0 0 {} {}\"><path d=\"{path}\" fill=\"none\" stroke=\"black\" stroke-width=\"{pen}\"/></svg>",
-            area.width, area.height
+            "<svg viewBox=\"0 0 {} {height}\"><path d=\"M{right} {top}{path}Z\" stroke=\"black\" stroke-width=\"{HAIRLINE}\"/></svg>",
+            area.width
         );
         if let Some(drawn) = drawing::paint(&file, area.width as usize, &|_, _, _| None) {
             self.picture.draw(area.left, area.top, &drawn);
+        }
+    }
+
+    /// Paints an empty box with a thick line around it, which throws a shadow within the area.
+    pub fn panel(&mut self, area: &Rect) {
+        let look = self.look;
+        let sheet = Rect { width: area.width - RULE, height: area.height - RULE, ..*area };
+        self.picture.fill(&Rect { left: sheet.left + RULE, top: sheet.top + RULE, ..sheet }, look.ink);
+        self.picture.fill(&sheet, look.ground);
+        self.picture.frame(&sheet, RULE * 2 / 3, look.ink);
+    }
+
+    /// Paints dots over an area, in rows that stand between each other.
+    pub fn dots(&mut self, area: &Rect) {
+        let near = |x: i32, y: i32, shift: i32| {
+            let off = |place: i32| (place + shift).rem_euclid(DOTS) - DOTS / 2;
+            off(x) * off(x) + off(y) * off(y) <= DOT * DOT
+        };
+        self.weave(area, |x, y| near(x, y, 0) || near(x, y, DOTS / 2));
+    }
+
+    /// Paints a pattern over an area: the pixels that are dark in it.
+    fn weave(&mut self, area: &Rect, is_dark: impl Fn(i32, i32) -> bool) {
+        let (look, area) = (self.look, area.meet(&self.area()));
+        let width = self.picture.width();
+        let pixels = self.picture.pixels_mut();
+        for y in area.rows() {
+            for x in area.columns().filter(|x| is_dark(*x, y)) {
+                pixels[y as usize * width + x as usize] = look.ink;
+            }
+        }
+    }
+
+    /// Paints a diamond around a point.
+    fn diamond(&mut self, (x, y): (i32, i32), radius: i32, gray: u8) {
+        for row in -radius..=radius {
+            let reach = radius - row.abs();
+            self.picture.fill(&Rect { left: x - reach, top: y + row, width: 2 * reach + 1, height: 1 }, gray);
+        }
+    }
+
+    /// Paints the double frame around the page.
+    pub fn rim(&mut self) {
+        self.stepped(RIM - 2 * RULE, RULE / 2);
+        self.stepped(RIM - RULE / 2, HAIRLINE);
+    }
+
+    /// Paints a frame around the page that far from the panel's edge, its corners stepped in.
+    fn stepped(&mut self, by: i32, line: i32) {
+        let (area, ink) = (self.area(), self.look.ink);
+        let (right, bottom) = (area.width - by, area.height - by);
+        for top in [by, bottom - line] {
+            self.picture.fill(&Rect { left: by + STEP, top, width: right - by - 2 * STEP, height: line }, ink);
+        }
+        for left in [by, right - line] {
+            self.picture.fill(&Rect { left, top: by + STEP, width: line, height: bottom - by - 2 * STEP }, ink);
+        }
+        for (left, across) in [(by + STEP, by), (right - STEP - line, right - STEP)] {
+            for (top, down) in [(by + STEP, by), (bottom - STEP - line, bottom - STEP)] {
+                self.picture.fill(&Rect { left, top: down, width: line, height: STEP }, ink);
+                self.picture.fill(&Rect { left: across, top, width: STEP, height: line }, ink);
+            }
         }
     }
 
@@ -324,7 +445,20 @@ impl Canvas<'_> {
             _ => (look.ink, look.ground),
         };
         self.picture.fill(&inner, ground);
-        self.picture.frame(&inner, if look.chrome == Chrome::Bare { HAIRLINE } else { RULE / 2 }, look.ink);
+        match look.chrome {
+            Chrome::Panels => self.panel(&inner),
+            Chrome::Bare => self.picture.frame(&inner, HAIRLINE, look.ink),
+            _ => self.picture.frame(&inner, RULE / 2, look.ink),
+        }
+        if look.chrome == Chrome::Gilded {
+            let within = Rect {
+                left: inner.left + RULE,
+                top: inner.top + RULE,
+                width: inner.width - 2 * RULE,
+                height: inner.height - 2 * RULE,
+            };
+            self.picture.frame(&within, HAIRLINE, look.ink);
+        }
         if look.chrome == Chrome::Windows {
             // A rounded button: its corners are taken off.
             for (x, y) in [(0, 0), (1, 0), (0, 1)] {
@@ -403,8 +537,25 @@ impl Canvas<'_> {
 
     /// Paints the line that parts what a screen is run with from what it shows, or two kinds of the latter, down to a place.
     pub fn part(&mut self, column: &Rect, bottom: i32) {
-        let height = if self.look.chrome == Chrome::Ruled { RULE } else { HAIRLINE };
-        self.picture.fill(&Rect { top: bottom - height, height, ..*column }, self.look.ink);
+        let look = self.look;
+        match look.chrome {
+            Chrome::Ruled | Chrome::Panels => {
+                self.picture.fill(&Rect { top: bottom - RULE, height: RULE, ..*column }, look.ink);
+            }
+            Chrome::Poster => {
+                let bar = Rect { top: bottom - 2 * RULE, width: TARGET, height: 2 * RULE, ..*column };
+                self.picture.fill(&bar, look.ink);
+            }
+            Chrome::Gilded => {
+                for top in [bottom - HAIRLINE, bottom - HAIRLINE - RULE] {
+                    self.picture.fill(&Rect { top, height: HAIRLINE, ..*column }, look.ink);
+                }
+                let middle = (column.left + column.width / 2, bottom - HAIRLINE - RULE / 2);
+                self.diamond(middle, 2 * RULE + HAIRLINE, look.ground);
+                self.diamond(middle, 3 * RULE / 2, look.ink);
+            }
+            _ => self.picture.fill(&Rect { top: bottom - HAIRLINE, height: HAIRLINE, ..*column }, look.ink),
+        }
     }
 
     /// Paints a screen's chrome over the whole picture, and returns what it leaves for the content.
@@ -417,6 +568,8 @@ impl Canvas<'_> {
         // A window stands in from the panel's edge by half a margin, and its content from the window's by as much.
         let inset = if look.chrome == Chrome::Windows { look.margin / 2 } else { 0 };
         let inner = Rect { left: column.left + inset, width: column.width - 2 * inset, ..column };
+        // What a frame around the page takes above and below, and at its sides.
+        let (rim, side) = if look.chrome == Chrome::Gilded { (RIM, RIM + STEP) } else { (0, 0) };
         // The front page tells its state where the date stands, so that nothing on it moves.
         let is_front = matches!(frame.foot, Foot::Sections { .. });
         let state = frame.status.filter(|_| !is_front);
@@ -428,38 +581,74 @@ impl Canvas<'_> {
         let (face, names, foot_height) = match frame.foot {
             Foot::Back { .. } => (look.title, Vec::new(), label_line + 2 * PAD),
             Foot::Sections { names, .. } => {
-                let width = (area.width - 2 * inset - gap) / 2 - PAD;
+                let width = (area.width - 2 * (inset + side) - gap) / 2 - PAD;
                 let names = Vec::from(names.map(|name| self.wrapped(label, name, width, SECTION_LINES)));
                 let lines = names.iter().map(Vec::len).max().unwrap_or(0);
                 (look.masthead, names, lines as i32 * label_line + 2 * PAD)
             }
         };
-        let is_masthead = look.chrome == Chrome::Ruled && is_front;
+        let is_masthead = matches!(look.chrome, Chrome::Ruled | Chrome::Gilded) && is_front;
         let beside = if is_masthead { 0 } else { self.width(label, &note) + 2 * PAD };
         let title = self.fitted(face, frame.title, column.width - beside);
         // What the foot lies on, and the line over it.
-        let floor = Rect { top: area.height - foot_height, height: foot_height, ..area };
-        let edge = Rect { top: floor.top, height: HAIRLINE, ..if is_front { area } else { column } };
+        let floor = Rect {
+            left: side,
+            top: area.height - rim - foot_height,
+            width: area.width - 2 * side,
+            height: foot_height,
+        };
+        let brink = if look.chrome == Chrome::Panels { RULE } else { HAIRLINE };
+        let edge = Rect { top: floor.top, height: brink, ..if is_front { floor } else { column } };
         let mut status = [Rect::default(); 2];
         let (header, floor) = match look.chrome {
-            Chrome::Bare | Chrome::Ruled => {
-                let mut bottom = TARGET + PAD;
+            Chrome::Bare | Chrome::Ruled | Chrome::Poster | Chrome::Gilded => {
+                let mut bottom = rim + (TARGET + PAD).max(self.line(face) + PAD);
+                if look.chrome == Chrome::Gilded {
+                    self.rim();
+                }
                 if is_masthead {
-                    self.centred(face, &column, PAD + self.ascent(face), &title);
-                    let top = PAD + self.line(face);
+                    self.centred(face, &column, rim + PAD + self.ascent(face), &title);
+                    let top = rim + PAD + self.line(face);
                     self.text(label, column.left, top + label_ascent, dated);
                     self.flush_right(label, column.right(), top + label_ascent, MENU);
                     bottom = top + label_line + PAD / 2 + RULE;
                 } else {
-                    let baseline = self.middle(face, &Rect { height: bottom, ..column }, 0);
+                    let baseline = self.middle(face, &Rect { top: rim, height: bottom - rim, ..column }, 0);
                     self.text(face, column.left, baseline, &title);
                     self.flush_right(label, column.right(), baseline, &note);
                 }
                 if let Some(state) = state {
-                    let (row, taps) = self.status(&Rect { top: TARGET, ..column }, state, false);
+                    let (row, taps) = self.status(&Rect { top: bottom - PAD, ..column }, state, false);
                     (bottom, status) = (row.bottom(), taps);
                 }
-                self.part(&column, bottom);
+                match look.chrome {
+                    // The bar runs off the page at its right.
+                    Chrome::Poster => {
+                        let (top, width) = (bottom - 2 * RULE, area.width - column.left);
+                        self.picture.fill(&Rect { top, width, height: 2 * RULE, ..column }, look.ink);
+                    }
+                    _ => self.part(&column, bottom),
+                }
+                self.picture.fill(&edge, look.ink);
+                (bottom, floor)
+            }
+            Chrome::Panels => {
+                let mut bottom = TARGET.max(self.line(face) + PAD) + PAD;
+                self.dots(&Rect { height: bottom - RULE, ..area });
+                self.picture.fill(&Rect { top: bottom - RULE, height: RULE, ..area }, look.ink);
+                for (kind, words, is_first) in [(face, &title, true), (label, &note, false)] {
+                    let width = self.width(kind, words);
+                    let left = if is_first { column.left } else { column.right() - width };
+                    let sheet =
+                        Rect { left: left - PAD, top: PAD, width: width + 2 * PAD, height: bottom - 2 * PAD - RULE };
+                    self.panel(&Rect { width: sheet.width + RULE, height: sheet.height + RULE, ..sheet });
+                    self.text(kind, left, self.middle(kind, &sheet, 0), words);
+                }
+                if let Some(state) = state {
+                    let (row, taps) = self.status(&Rect { top: bottom, ..column }, state, false);
+                    (bottom, status) = (row.bottom(), taps);
+                    self.part(&column, bottom);
+                }
                 self.picture.fill(&edge, look.ink);
                 (bottom, floor)
             }
@@ -530,7 +719,7 @@ impl Canvas<'_> {
         if news.is_some() {
             let (width, left) = (self.width(label, dated) + 2 * PAD, column.right() - self.width(label, &note) - PAD);
             let masthead = Rect { left: column.left - PAD, top: header - TARGET, width, height: TARGET };
-            status[0] = if is_masthead { masthead } else { Rect { left, top: 0, ..masthead } };
+            status[0] = if is_masthead { masthead } else { Rect { left, top: 0, width, height: header.max(TARGET) } };
         }
         let mut taps = Taps { top: header, status, ..Taps::default() };
         match frame.foot {
@@ -558,7 +747,7 @@ impl Canvas<'_> {
                 taps.sections = [0, 1].map(|place| {
                     let half = (floor.width - gap) / 2;
                     // In a band the open section is a piece of the page over it; elsewhere the line over the foot stays.
-                    let top = floor.top + if is_band { 0 } else { HAIRLINE };
+                    let top = floor.top + if is_band { 0 } else { brink };
                     let left = floor.left + place as i32 * (half + gap);
                     let area = Rect { left, top, width: half, height: floor.bottom() - top };
                     let (ink, ground) = if place == open { (ground, ink) } else { (ink, ground) };
@@ -580,7 +769,9 @@ impl Canvas<'_> {
         }
         let top = header + PAD;
         let content = Rect { left: inner.left, top, width: inner.width, height: floor.top - PAD - top };
-        Framed { content, wide: Rect { left: inset + PAD, width: area.width - 2 * (inset + PAD), ..content }, taps }
+        // A frame around the page has its own room about it.
+        let beside = if rim > 0 { rim } else { inset + PAD };
+        Framed { content, wide: Rect { left: beside, width: area.width - 2 * beside, ..content }, taps }
     }
 }
 
@@ -611,18 +802,35 @@ mod tests {
     }
 
     #[test]
-    fn bracket_is_a_brace_where_print_is_the_manner() {
+    fn every_theme_has_a_bracket_of_its_own() {
         let area = Rect { left: 40, top: 20, width: 300, height: 200 };
+        let mut known: Vec<Picture> = Vec::new();
         for theme in Theme::ALL {
             let (mut picture, fonts, look) =
                 (Picture::new(400, 240, WHITE), Fonts::default(), themes::look(theme, MEDIUM));
             Canvas { picture: &mut picture, fonts: &fonts, look: &look }.bracket(&area);
             let drawn = picture.changed(&Picture::new(400, 240, WHITE));
-            assert_eq!(drawn, Rect { width: drawn.width, ..area }, "as high as what it holds, {theme:?}");
-            assert!((BRACKET / 2..=BRACKET).contains(&drawn.width), "and clear of it: {drawn:?}");
-            let reaches = |y: i32| picture.pixels()[y as usize * 400 + area.left as usize + 1] < WHITE;
-            let is_brace = matches!(theme, Theme::Book | Theme::Newspaper);
-            assert_eq!((reaches(120), reaches(60)), (true, !is_brace), "{theme:?}");
+            if theme == Theme::Comic {
+                assert!(drawn.width == area.width && drawn.meet(&area) == area, "a panel goes around it: {drawn:?}");
+            } else {
+                assert_eq!(drawn, Rect { width: drawn.width, ..area }, "as high as what it holds, {theme:?}");
+                assert!(drawn.width <= BRACKET, "and clear of it: {drawn:?}");
+            }
+            assert!(!known.contains(&picture), "{theme:?} has another's");
+            known.push(picture);
+        }
+    }
+
+    #[test]
+    fn eighty_columns_fit_the_page() {
+        for theme in Theme::ALL {
+            let (mut picture, fonts, look) =
+                (Picture::new(1072, 1448, WHITE), Fonts::default(), themes::look(theme, MEDIUM));
+            let wide = Canvas { picture: &mut picture, fonts: &fonts, look: &look }.frame(&Frame::default()).wide;
+            // A character is six tenths of Plex Mono's em wide, and half of Ark Pixel's.
+            let [least, ..] = look.fixed;
+            let tenths = if least.face == Face::PlexMono { 6 } else { 5 };
+            assert!(wide.width * 10 >= 80 * i32::from(least.em) * tenths, "{theme:?}: {wide:?}");
         }
     }
 

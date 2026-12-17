@@ -27,6 +27,20 @@ fetch ibmplexmono/IBMPlexMono-Bold.ttf plexmono-bold.ttf
 fetch ibmplexmono/OFL.txt plexmono.OFL.txt
 fetch jersey10/Jersey10-Regular.ttf jersey10.ttf
 fetch jersey10/OFL.txt jersey10.OFL.txt
+fetch 'inter/Inter%5Bopsz%2Cwght%5D.ttf' inter.ttf
+fetch 'inter/Inter-Italic%5Bopsz%2Cwght%5D.ttf' inter-italic.ttf
+fetch inter/OFL.txt inter.OFL.txt
+fetch 'jost/Jost%5Bwght%5D.ttf' jost.ttf
+fetch 'jost/Jost-Italic%5Bwght%5D.ttf' jost-italic.ttf
+fetch jost/OFL.txt jost.OFL.txt
+fetch limelight/Limelight-Regular.ttf limelight.ttf
+fetch limelight/OFL.txt limelight.OFL.txt
+fetch balsamiqsans/BalsamiqSans-Regular.ttf balsamiq.ttf
+fetch balsamiqsans/BalsamiqSans-Italic.ttf balsamiq-italic.ttf
+fetch balsamiqsans/BalsamiqSans-Bold.ttf balsamiq-bold.ttf
+fetch balsamiqsans/OFL.txt balsamiq.OFL.txt
+fetch bangers/Bangers-Regular.ttf bangers.ttf
+fetch bangers/OFL.txt bangers.OFL.txt
 fetch stixtwomath/STIXTwoMath-Regular.ttf stixmath.ttf
 fetch stixtwomath/OFL.txt stixmath.OFL.txt
 

@@ -22,14 +22,14 @@ It is also **a base to fork**: a working architecture for your own software on a
 - **Whole arXiv papers.** A link to a paper brings its full text with formulas, tables, figures and references, set for the e-ink page instead of shrunk from a PDF.
 - **An offline library.** Articles are Markdown files on the Kindle. What you have opened stands first: the begun ones, each at the page you left it, then the finished ones in gray. `Hide` in an article takes it out of the lists; `Articles` in the menu hides or deletes many at once, by source and by what is read; a setting hides the finished ones every Monday morning. The library copies to a computer over USB.
 - **Book typography on e-paper.** Knuth and Plass line breaking, TeX hyphenation, five text sizes that the whole interface follows, 16-gray pictures.
-- **Four themes.** Book, Newspaper, Terminal and Classic Mac.
+- **Seven themes.** Book, Newspaper, Terminal, Classic Mac, Swiss, Art Deco and Comic, each with its own typefaces and sleep screen.
 - **AI briefs on request.** Thesis, points, evidence, what is contested, why it matters, and quotes checked word for word against the article.
-- **Touch, page keys and frontlight.** The squeeze keys click, the light has a slider, each theme has its sleep screen.
+- **Touch, page keys and frontlight.** The squeeze keys click, the light has a slider.
 - **A USB console.** Flash, screenshots, logs and a root shell from the computer with one tool, `cargo vx`.
 
 ## Screenshots
 
-The four themes:
+The seven themes:
 
 <table>
   <tr><th width="25%">Book</th><th width="25%">Newspaper</th><th width="25%">Terminal</th><th width="25%">Classic Mac</th></tr>
@@ -44,6 +44,19 @@ The four themes:
     <td><img src="docs/screenshots/kindle-voyage-article-newspaper-theme.png" alt="Article on a Kindle Voyage, Newspaper theme with a drop capital"></td>
     <td><img src="docs/screenshots/kindle-voyage-article-terminal-theme.png" alt="Article on a Kindle Voyage, Terminal theme in a monospace face"></td>
     <td><img src="docs/screenshots/kindle-voyage-article-classic-mac-theme.png" alt="Article on a Kindle Voyage, Classic Mac theme"></td>
+  </tr>
+  <tr><th>Swiss</th><th>Art Deco</th><th>Comic</th><th>Sleep screens</th></tr>
+  <tr>
+    <td><img src="docs/screenshots/kindle-voyage-front-page-swiss-theme.png" alt="Front page on a Kindle Voyage, Swiss theme with a bold sans serif and black bars"></td>
+    <td><img src="docs/screenshots/kindle-voyage-front-page-art-deco-theme.png" alt="Front page on a Kindle Voyage, Art Deco theme in a double frame with stepped corners"></td>
+    <td><img src="docs/screenshots/kindle-voyage-front-page-comic-theme.png" alt="Front page on a Kindle Voyage, Comic theme with each article in a panel"></td>
+    <td><img src="docs/screenshots/kindle-voyage-sleep-screen-art-deco-theme.png" alt="Kindle Voyage sleep screen of the Art Deco theme: a sun with its rays over the sea"></td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/kindle-voyage-article-swiss-theme.png" alt="Article on a Kindle Voyage, Swiss theme"></td>
+    <td><img src="docs/screenshots/kindle-voyage-article-art-deco-theme.png" alt="Article on a Kindle Voyage, Art Deco theme with a drop capital"></td>
+    <td><img src="docs/screenshots/kindle-voyage-article-comic-theme.png" alt="Article on a Kindle Voyage, Comic theme in a hand-lettered face"></td>
+    <td><img src="docs/screenshots/kindle-voyage-sleep-screen-comic-theme.png" alt="Kindle Voyage sleep screen of the Comic theme: a burst that snores"></td>
   </tr>
 </table>
 

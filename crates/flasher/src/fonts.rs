@@ -45,6 +45,18 @@ fn source(face: Face) -> (&'static str, Option<f32>) {
         Face::ArkPixel12 => ("arkpixel12.ttf", None),
         Face::ArkPixelMono12 => ("arkpixel-mono12.ttf", None),
         Face::Jersey10 => ("jersey10.ttf", None),
+        Face::Inter => ("inter.ttf", Some(REGULAR)),
+        Face::InterItalic => ("inter-italic.ttf", Some(REGULAR)),
+        Face::InterBold => ("inter.ttf", Some(BOLD)),
+        Face::InterBlack => ("inter.ttf", Some(BLACK)),
+        Face::Jost => ("jost.ttf", Some(REGULAR)),
+        Face::JostItalic => ("jost-italic.ttf", Some(REGULAR)),
+        Face::JostBold => ("jost.ttf", Some(BOLD)),
+        Face::Limelight => ("limelight.ttf", None),
+        Face::Balsamiq => ("balsamiq.ttf", None),
+        Face::BalsamiqItalic => ("balsamiq-italic.ttf", None),
+        Face::BalsamiqBold => ("balsamiq-bold.ttf", None),
+        Face::Bangers => ("bangers.ttf", None),
         Face::Math => ("stixmath.ttf", None),
     }
 }

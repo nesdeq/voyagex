@@ -36,10 +36,14 @@ pub enum Theme {
     Newspaper,
     Terminal,
     Mac,
+    Swiss,
+    Deco,
+    Comic,
 }
 
 impl Theme {
-    pub const ALL: [Self; 4] = [Self::Book, Self::Newspaper, Self::Terminal, Self::Mac];
+    pub const ALL: [Self; 7] =
+        [Self::Book, Self::Newspaper, Self::Terminal, Self::Mac, Self::Swiss, Self::Deco, Self::Comic];
 
     /// The word the settings file names the theme by.
     pub fn name(self) -> &'static str {
@@ -48,6 +52,9 @@ impl Theme {
             Self::Newspaper => "newspaper",
             Self::Terminal => "terminal",
             Self::Mac => "mac",
+            Self::Swiss => "swiss",
+            Self::Deco => "deco",
+            Self::Comic => "comic",
         }
     }
 
@@ -58,6 +65,9 @@ impl Theme {
             Self::Newspaper => "Newspaper",
             Self::Terminal => "Terminal",
             Self::Mac => "Classic Mac",
+            Self::Swiss => "Swiss",
+            Self::Deco => "Art Deco",
+            Self::Comic => "Comic",
         }
     }
 }

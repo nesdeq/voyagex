@@ -103,7 +103,7 @@ impl Keyboard {
                 let width = halves * unit / 2;
                 let key_area = Rect { left, top: board.top + number as i32 * key_height, width, height: key_height };
                 // A word is set smaller than a letter, so that it fits its key at every text size.
-                canvas.button(&key_area, if word.chars().count() > 1 { look.label } else { look.title }, &word);
+                canvas.button(&key_area, if word.chars().count() > 1 { look.label } else { look.typed() }, &word);
                 painted.keys.push((key_area, key));
                 left += width;
             }
@@ -116,12 +116,12 @@ impl Keyboard {
         let (look, field) = (canvas.look, painted.field);
         canvas.fill(&field, look.ground);
         canvas.picture.frame(&field, HAIRLINE, look.ink);
-        let room = field.width - 2 * PAD;
+        let (kind, room) = (look.typed(), field.width - 2 * PAD);
         let mut shown = self.typed.as_str();
-        while canvas.width(look.title, shown) > room {
+        while canvas.width(kind, shown) > room {
             shown = &shown[shown.chars().next().map_or(0, char::len_utf8)..];
         }
-        let end = canvas.text(look.title, field.left + PAD, canvas.middle(look.title, &field, 0), shown);
+        let end = canvas.text(kind, field.left + PAD, canvas.middle(kind, &field, 0), shown);
         canvas.fill(
             &Rect { left: end + HAIRLINE, top: field.top + PAD / 2, width: HAIRLINE, height: field.height - PAD },
             look.ink,
@@ -161,6 +161,13 @@ mod tests {
         }
         let missing: String = (' '..='~').filter(|character| !reached.contains(*character)).collect();
         assert_eq!(missing, "", "every printable character of ASCII is on some layer");
+    }
+
+    #[test]
+    fn what_is_typed_tells_small_letters_from_capitals() {
+        for theme in Theme::ALL {
+            assert!(themes::look(theme, 1).typed().face.has_small_letters(), "{theme:?}");
+        }
     }
 
     #[test]

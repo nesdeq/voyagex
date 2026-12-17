@@ -160,7 +160,7 @@ Menu                        over any screen: the fetch, light, text size, the Ki
 ├── Articles                all that is kept, to be ticked and then hidden or deleted
 │   └── Filter              unread, finished, hidden or all; from one source or all
 └── Settings
-    ├── Theme               Book, Newspaper, Terminal, Classic Mac
+    ├── Theme               Book, Newspaper, Terminal, Classic Mac, Swiss, Art Deco, Comic
     ├── Sources             what the last fetch could not read; per source its articles
     ├── Briefs              model, effort, language
     ├── Finished articles   stay in the lists, or hidden every Monday morning
@@ -170,7 +170,7 @@ Menu                        over any screen: the fetch, light, text size, the Ki
 
 Two things decide the tree. What comes by itself and what is looked for are two sections, one tap apart, and nothing stands in both. What is used often lies under the thumbs at the foot, what is used seldom at the top.
 
-**One line.** What a screen is run with stands over one line and under another, what it shows between them, with no line in it: in Book and Newspaper a line under the header, in Terminal the edge of its band, in Classic Mac that of the window's title. The one line within a page parts the two groups of the front page. Rows stand apart by space.
+**One line.** What a screen is run with stands over one line and under another, what it shows between them, with no line in it: in Book and Newspaper a line under the header, in Swiss a bar and in Art Deco a double line there, in Terminal and Comic the edge of a band, in Classic Mac that of the window's title. The one line within a page parts the two groups of the front page. Rows stand apart by space.
 
 **The same everywhere.** The header says where the reader is, and a tap on it opens the menu. The foot (`elements::Foot`) has `Back` and `Home` on the left, the page in the middle and on the right up to two words for what the screen does or leads to; the front page has its two sections at either side of the page, whose number stands at the same place on every screen. `Back` leads to what the screen was opened over, as it was left: `View` keeps the open screens in a stack with the front page under all. `Home` leads to the front page from everywhere. An article looks the same in every list to read from, made by one function (`listing::article`) and painted by one (`menu::paint`):
 
@@ -180,7 +180,7 @@ Two things decide the tree. What comes by itself and what is looked for are two 
 | second and third | the title, cut after two lines, in gray once the article is finished; where it takes one line the other is empty, or has what a list of textfiles.com says of a text |
 | last | author or `No byline`, word count, `brief` where there is one, who picked it (`via 3QD`) |
 
-So every article is as high as every other, and its facts stand at the same places. At the medium text size a page holds five of them in every theme, on the front page with the names of its two groups and in a list without groups; each look says how far apart they stand at least for that (`Look::apart`). What a page then leaves free its articles share between them, so that they fill it from top to bottom; a page that is not full has them where a full one has. The first and the last line are one line each: where one is too long, the publication or the author is cut, and after them the line's end. A bracket at the left holds the four together (`Canvas::bracket`): a brace in Book and Newspaper, a square one in Terminal and Classic Mac.
+So every article is as high as every other, and its facts stand at the same places. At the medium text size a page holds five of them in every theme, on the front page with the names of its two groups and in a list without groups; each look says how far apart they stand at least for that (`Look::apart`). What a page then leaves free its articles share between them, so that they fill it from top to bottom; a page that is not full has them where a full one has. The first and the last line are one line each: where one is too long, the publication or the author is cut, and after them the line's end. A bracket at the left holds the four together, in each theme one of its own (`Canvas::bracket`, [Themes](#themes)).
 
 A row that leads to a list has `›` at its right. The three archives on the front page are as high as an article and in a bracket too, their name and what they hold in its middle; the rows of their lists of lists are only as high as their words.
 
@@ -254,23 +254,28 @@ The articles a list links to are fetched for as long as it is open, under an art
 
 A theme is a `Look`: for each element one style value (faces and sizes, rules, margins, how a list line and a band are built, the ink and the ground) and its sleep art. Screens ask the look and never a theme's name.
 
-| Theme | Text | Headlines and chrome | Manner |
-|---|---|---|---|
-| Book | a book serif, justified and hyphenated | the same serif | wide margins, a hairline under the header, almost no chrome |
-| Newspaper | a newspaper serif, justified and hyphenated | a high-contrast display serif; a blackletter masthead with the date under it | a thick line under the header, narrow margins, a drop capital |
-| Terminal | a monospace, ragged right | the same, in black bands at the top and the foot, of which the open section is a piece of the page | a fixed grid |
-| Classic Mac | a bitmap face of the 1980s desktop, ragged right, at whole multiples of its pixels | a bitmap system face; title bars with stripes, a menu bar, 1-bit patterns | windows on a desktop, rounded buttons |
+| Theme | Text | Headlines and chrome | Manner | Bracket of an article |
+|---|---|---|---|---|
+| Book | a book serif, justified and hyphenated | the same serif | wide margins, a hairline under the header, almost no chrome | a brace that swells and tapers |
+| Newspaper | a newspaper serif, justified and hyphenated | a high-contrast display serif; a blackletter masthead with the date under it | a thick line under the header, narrow margins, a drop capital | a thick and a thin line, as between columns |
+| Terminal | a monospace, ragged right | the same, in black bands at the top and the foot, of which the open section is a piece of the page | a fixed grid | a dash for each line, with corners |
+| Classic Mac | a bitmap face of the 1980s desktop, ragged right, at whole multiples of its pixels | a bitmap system face; title bars with stripes, a menu bar, 1-bit patterns | windows on a desktop, rounded buttons | a scroll bar |
+| Swiss | a grotesque, ragged right, paragraphs apart | its heaviest cut, the name large at the left | a bar under the header that runs off the page, a short one between groups | a bar |
+| Art Deco | a geometric sans, justified and hyphenated | a display face of the 1920s, the name in the middle with the date under it | a double frame with stepped corners, double lines with a diamond, a drop capital | a double square bracket |
+| Comic | a hand-lettered face, ragged right, paragraphs apart | comic capitals in boxes on a band of dots | boxes with thick lines and shadows | a panel around it |
 
-The faces are open-licensed fonts fetched by `scripts/fetchfonts.sh` from their projects' repositories, each with its license file; a face without an open license is not used. All are under the SIL Open Font License 1.1: Literata (Book); Newsreader, Playfair Display and UnifrakturCook (Newspaper); IBM Plex Mono (Terminal, and fixed lines in the first three); Ark Pixel at 10 and 12 px, its monospaced cut for fixed lines, and Jersey 10 (Classic Mac); STIX Two Math (the signs of formulas in all four). The art and every icon are drawn by the theme's own code and copy no existing artwork.
+What is typed is set in the titles' face, in Comic, whose titles have no small letters, in the text's strong one (`Look::typed`).
+
+The faces are open-licensed fonts fetched by `scripts/fetchfonts.sh` from their projects' repositories, each with its license file; a face without an open license is not used. All are under the SIL Open Font License 1.1: Literata (Book); Newsreader, Playfair Display and UnifrakturCook (Newspaper); IBM Plex Mono (Terminal, and fixed lines in all but Classic Mac); Ark Pixel at 10 and 12 px, its monospaced cut for fixed lines, and Jersey 10 (Classic Mac); Inter (Swiss); Jost and Limelight (Art Deco); Balsamiq Sans and Bangers (Comic); STIX Two Math (the signs of formulas in all). The art and every icon are drawn by the theme's own code and copy no existing artwork.
 
 ## Typography
 
 - **Faces.** `vx fonts` rasterizes each face at each size a look uses into a strike: per glyph its advance, its offset and a 4-bit coverage bitmap (the panel shows 16 grays), plus the kerning pairs. The strikes are files in `fonts/`; funcore reads the format and never an outline. The rasterizer is a dependency of the host tool alone.
-- **Sizes.** Text sets at 7, 8, 9, 10 or 11 pt, which the reader knows as Smallest, Small, Medium, Large and Largest; Medium is the default. At 300 px per inch a point is 300/72 px. Headlines, list titles and labels grow and shrink with the text, in every screen, and the margins of Book and Newspaper narrow as it grows; the masthead alone keeps its size, and is the front page's alone. A face drawn on squares is set only where a square is a whole number of pixels: Classic Mac's five sizes are Ark Pixel 12 at 2, Ark Pixel 10 at 3, 12 at 3, 10 at 4 and 12 at 4 pixels a square, with strong text set twice a square apart and emphasis underlined, as that desktop did. Only the strikes of the look and size in use are loaded.
+- **Sizes.** Text sets at 7, 8, 9, 10 or 11 pt, which the reader knows as Smallest, Small, Medium, Large and Largest; Medium is the default. At 300 px per inch a point is 300/72 px. Headlines, list titles and labels grow and shrink with the text, in every screen, and the margins of all but Terminal and Classic Mac narrow as it grows; the masthead alone keeps its size, and is the front page's alone. A face drawn on squares is set only where a square is a whole number of pixels: Classic Mac's five sizes are Ark Pixel 12 at 2, Ark Pixel 10 at 3, 12 at 3, 10 at 4 and 12 at 4 pixels a square, with strong text set twice a square apart and emphasis underlined, as that desktop did. Only the strikes of the look and size in use are loaded.
 - **Fixed lines** are set in the largest of three monospaced sizes, no larger than the text, that the article's widest line fits the screen in, up to 80 columns; they may run into the margins, and a line wider still goes on in the next.
 - **Raised and lowered text** is set at 70 % of the text's size, 0.36 em over and 0.21 em under the line: the values of STIX Two Math's own `MATH` table. Classic Mac sets it at the size of its labels.
 - **Spacing.** A line of chrome is as high as five quarters of its em, for every face alike: the faces' own measures range from 0.74 to 1.18 em for the same letters. The lines of an article in a list stand closer, those of its title 2 px further apart than its letters are high.
-- **Lines.** Justified themes break paragraphs by total fit (Knuth and Plass, with plain TeX's penalties and tolerance, but no greatest badness, so that of very loose lines the least loose is taken) with Liang's hyphenation from the TeX patterns for American English in `hyphen/`, fetched by `scripts/fetchhyphen.sh`; ragged themes break first-fit without hyphens. Newspaper's drop capital stands two lines high.
+- **Lines.** Justified themes break paragraphs by total fit (Knuth and Plass, with plain TeX's penalties and tolerance, but no greatest badness, so that of very loose lines the least loose is taken) with Liang's hyphenation from the TeX patterns for American English in `hyphen/`, fetched by `scripts/fetchhyphen.sh`; ragged themes break first-fit without hyphens. A drop capital stands two lines high.
 - **Pages.** An article is laid out for the look and size when it opens, into pages of whole lines: no heading as a page's last line, no single line of a paragraph alone at a page's top or foot where the paragraph has more than three. Where the picture and the headline leave the first page no room for a line, or for the two beside a drop capital, the text begins on the second. *Measured:* opening an article of 10000 words takes 0.45 s of processor time on the Kindle; one with its lead picture is on the panel 1.0 s after the tap, a paper of 10573 words with its figures 1.2 s, a turned page 0.8 to 0.9 s after.
 - **Characters.** Latin with its accents, Vietnamese's too, Greek, the typographic punctuation, raised and lowered figures, arrows, the signs of formulas, box lines and blocks, each where the face has it; Latin and the punctuation are kerned. A sign the face lacks is taken from STIX Two Math at the same size; a character that has none either shows as a box. A page that is not UTF-8 is read as Windows-1252, as old pages are written.
 
@@ -365,7 +370,7 @@ Each step ends in something the device shows or does.
 
 1. `gfx`, strikes and `vx fonts`, `vx shot`: text in every face on the panel, seen from the computer.
 2. `touch`, the input requests, `power`: taps and swipes logged, sleep and wake by the power key and by an alarm.
-3. `breaks`, `hyphen`, `pages`, the looks, front page and article over fixture articles in `library/`: the reader, offline, in four themes.
+3. `breaks`, `hyphen`, `pages`, the looks, front page and article over fixture articles in `library/`: the reader, offline, in every theme.
 4. Wi-Fi, TLS, HTTP, SNTP, `vx wifi`, `vx clock`: a feed fetched on the device.
 5. `rss`, `html`, the extractors, `jpeg`, `png`, `edition`: a real edition, at 06:30 and on request.
 6. `json`, `brief`, `vx key`: briefs.

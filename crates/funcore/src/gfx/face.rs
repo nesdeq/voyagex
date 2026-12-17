@@ -41,12 +41,24 @@ pub enum Face {
     ArkPixel12,
     ArkPixelMono12,
     Jersey10,
+    Inter,
+    InterItalic,
+    InterBold,
+    InterBlack,
+    Jost,
+    JostItalic,
+    JostBold,
+    Limelight,
+    Balsamiq,
+    BalsamiqItalic,
+    BalsamiqBold,
+    Bangers,
     /// The signs of formulas, which the other faces take from it where they lack them.
     Math,
 }
 
 impl Face {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 28] = [
         Self::Literata,
         Self::LiterataItalic,
         Self::LiterataBold,
@@ -62,6 +74,18 @@ impl Face {
         Self::ArkPixel12,
         Self::ArkPixelMono12,
         Self::Jersey10,
+        Self::Inter,
+        Self::InterItalic,
+        Self::InterBold,
+        Self::InterBlack,
+        Self::Jost,
+        Self::JostItalic,
+        Self::JostBold,
+        Self::Limelight,
+        Self::Balsamiq,
+        Self::BalsamiqItalic,
+        Self::BalsamiqBold,
+        Self::Bangers,
         Self::Math,
     ];
 
@@ -83,6 +107,18 @@ impl Face {
             Self::ArkPixel12 => "arkpixel12",
             Self::ArkPixelMono12 => "arkpixel-mono12",
             Self::Jersey10 => "jersey10",
+            Self::Inter => "inter",
+            Self::InterItalic => "inter-italic",
+            Self::InterBold => "inter-bold",
+            Self::InterBlack => "inter-black",
+            Self::Jost => "jost",
+            Self::JostItalic => "jost-italic",
+            Self::JostBold => "jost-bold",
+            Self::Limelight => "limelight",
+            Self::Balsamiq => "balsamiq",
+            Self::BalsamiqItalic => "balsamiq-italic",
+            Self::BalsamiqBold => "balsamiq-bold",
+            Self::Bangers => "bangers",
             Self::Math => "stixmath",
         }
     }
@@ -90,6 +126,11 @@ impl Face {
     /// The characters the face's strikes hold where it has them.
     pub fn repertoire(self) -> &'static [RangeInclusive<u32>] {
         if self == Self::Math { &FORMULAS } else { &REPERTOIRE }
+    }
+
+    /// Whether its small letters are others than its capitals.
+    pub fn has_small_letters(self) -> bool {
+        self != Self::Bangers
     }
 
     /// For a face drawn on squares, how many of them its em is high, as a fraction.

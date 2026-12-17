@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use crate::gfx::Rect;
-use crate::ui::elements::{BRACKET, Canvas, Frame, HAIRLINE, PAD, TARGET, Taps};
+use crate::ui::elements::{Canvas, Frame, HAIRLINE, PAD, TARGET, Taps};
 use crate::ui::look::Type;
 
 /// The lines the title of an entry has, whether it takes them or not.
@@ -98,8 +98,8 @@ pub fn paint(canvas: &mut Canvas, frame: &Frame, said: &str, rows: &[Row], page:
     // The lines of a text's entry stand closer, as its bracket holds them together: from one of its title's to the next, and from the first baseline to the last.
     let close = canvas.ascent(look.title) + HAIRLINE;
     let last = TITLE_LINES as i32 * close + canvas.ascent(look.label) + canvas.ascent(look.title) / 5;
-    // The height of the bracket, and how far what it holds stands in from its left.
-    let (tall, held) = (canvas.ascent(look.label) + last, BRACKET + PAD / 2);
+    // The height of the bracket, and how far what it holds stands in from its left and from its right.
+    let (tall, [held, clear]) = (canvas.ascent(look.label) + last, canvas.held());
     let mut group = "";
     let set: Vec<Set> = rows
         .iter()
@@ -108,7 +108,7 @@ pub fn paint(canvas: &mut Canvas, frame: &Frame, said: &str, rows: &[Row], page:
                 group = &row.group;
             }
             let mark = if row.mark.is_some() { side + PAD } else { 0 };
-            let beside = room.width - mark - if row.is_entry { held } else { 0 };
+            let beside = room.width - mark - if row.is_entry { held + clear } else { 0 };
             let before = beside - canvas.width(look.label, &row.detail) - PAD;
             let mut lines = Vec::new();
             let mut stand = |kind: Type, first: i32, step: i32, texts: Vec<String>| {
@@ -189,7 +189,7 @@ pub fn paint(canvas: &mut Canvas, frame: &Frame, said: &str, rows: &[Row], page:
             true => canvas.middle(look.title, &area, set.further),
             false => bracket + canvas.ascent(look.label) * 3 / 4,
         };
-        let mut left = area.left;
+        let (mut left, mut right) = (area.left, area.right());
         if let Some(is_taken) = row.mark {
             let mark = Rect { left, top: baseline - side, width: side, height: side };
             canvas.picture.frame(&mark, HAIRLINE, look.ink);
@@ -199,10 +199,10 @@ pub fn paint(canvas: &mut Canvas, frame: &Frame, said: &str, rows: &[Row], page:
             left += side + PAD;
         }
         if row.is_entry {
-            canvas.bracket(&Rect { left, top: bracket, width: area.right() - left, height: tall });
-            left += held;
+            canvas.bracket(&Rect { left, top: bracket, width: right - left, height: tall });
+            (left, right) = (left + held, right - clear);
         }
-        canvas.flush_right(look.label, area.right(), baseline, &row.detail);
+        canvas.flush_right(look.label, right, baseline, &row.detail);
         for (kind, under, shown) in &set.lines {
             let gray = if row.is_done && *kind == look.title { DONE } else { look.ink };
             canvas.text_in(*kind, left, baseline + under, shown, gray);
