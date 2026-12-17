@@ -20,6 +20,7 @@ const HOUR: i64 = 60 * MINUTE;
 const DAY: i64 = 24 * HOUR;
 /// 1970-01-01 was a Thursday; Sunday is day 0 of the week.
 const FIRST_WEEKDAY: i64 = 4;
+pub const MONDAY: i64 = 1;
 
 /// The days from 1970-01-01 to a date of the Gregorian calendar (Howard Hinnant, "chrono-Compatible Low-Level Date Algorithms").
 pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
@@ -172,6 +173,13 @@ impl Zone {
     pub fn last(&self, utc: i64, hour: i64, minute: i64) -> i64 {
         self.moments(utc, hour, minute, -1).find(|moment| *moment <= utc).unwrap_or(utc)
     }
+
+    /// The last moment up to this one at which they showed it on a day of the week.
+    pub fn last_on(&self, utc: i64, weekday: i64, hour: i64, minute: i64) -> i64 {
+        let is_on =
+            |moment: i64| ((moment + self.offset(moment)).div_euclid(DAY) + FIRST_WEEKDAY).rem_euclid(7) == weekday;
+        self.moments(utc, hour, minute, -1).find(|moment| *moment <= utc && is_on(*moment)).unwrap_or(utc)
+    }
 }
 
 /// What follows a zone's name: letters, or anything between `<` and `>`.
@@ -312,5 +320,10 @@ mod tests {
         assert_eq!(zone.last(utc(2026, 12, 15, 16, 41), 6, 30), utc(2026, 12, 15, 5, 30), "this morning");
         assert_eq!(zone.last(utc(2026, 12, 15, 5, 0), 6, 30), utc(2026, 12, 14, 5, 30), "yesterday's, before today's");
         assert_eq!(zone.last(utc(2026, 12, 15, 5, 30), 6, 30), utc(2026, 12, 15, 5, 30), "the moment itself");
+        let monday = |now: i64| zone.last_on(now, MONDAY, 6, 30);
+        assert_eq!(monday(utc(2026, 12, 15, 16, 41)), utc(2026, 12, 14, 5, 30), "the Monday before a Tuesday");
+        assert_eq!(monday(utc(2026, 12, 21, 5, 29)), utc(2026, 12, 14, 5, 30), "a minute before this week's");
+        assert_eq!(monday(utc(2026, 12, 21, 5, 30)), utc(2026, 12, 21, 5, 30), "which is the moment itself");
+        assert_eq!(monday(utc(2026, 3, 30, 4, 30)), utc(2026, 3, 30, 4, 30), "on the clocks of summer");
     }
 }

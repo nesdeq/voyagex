@@ -105,7 +105,7 @@ A picture is a line by itself: its width in tenths of the text's em, empty where
 
 `state/index` is a cache of the files: at each start it takes in the article files it does not know, or whose key it does not, and drops the entries whose files are gone. The position in an article is a paragraph and a character in it, so that it holds across themes and text sizes; the index keeps it when the article is left, when the Kindle sleeps and when the session ends. An article is read once its last page has shown.
 
-Nothing is hidden or deleted but by the reader: hidden in the article or on the page of articles, deleted on that page alone ([Screens](#screens)). Hiding is a mark in the index. Deleting takes the article's file with its brief and its pictures; its item of the feed or the list stays known, so that it is not fetched again unless another source names it later. The secrets are plain files; whoever holds the cable reads them through the console.
+Nothing is hidden or deleted but by the reader: hidden in the article, on the page of articles or by the setting `Finished articles`, deleted on that page alone ([Screens](#screens)). Hiding is a mark in the index. Deleting takes the article's file with its brief and its pictures; its item of the feed or the list stays known, so that it is not fetched again unless another source names it later. The secrets are plain files; whoever holds the cable reads them through the console.
 
 **Export.** `vx export DIR` copies the whole library to the computer, every article with its image and brief, skipping files that are there with the same size and checksum. *Measured:* 644 files of 364 MB take 5 min 20 s, a second run with nothing to copy 35 s.
 
@@ -163,6 +163,7 @@ Menu                        over any screen: the fetch, light, text size, the Ki
     ├── Theme               Book, Newspaper, Terminal, Classic Mac
     ├── Sources             what the last fetch could not read; per source its articles
     ├── Briefs              model, effort, language
+    ├── Finished articles   stay in the lists, or hidden every Monday morning
     ├── Wi-Fi               known networks; Join another (scan, keyboard); Forget
     └── Device              battery, storage, clock, version; Restart, Power off, Amazon's interface
 ```
@@ -224,7 +225,7 @@ The articles a list links to are fetched for as long as it is open, under an art
 
 **Menu.** A tap on the header of any screen, or a swipe down that begins within 9 mm of the top edge, opens it over the top of the screen: the state of the fetch, or of what else runs, the frontlight, the text size, the clock, the battery with whether a cable is plugged in, whether Wi-Fi is on, and the ways to the articles and to the settings. The light's position f from 0 to 1 sets the brightness to 4095·f², so that even steps of the finger look like even steps of light. The text size has a step for each of the five, which a tap sets at once under the open menu. Both are kept. A swipe up or a tap below the menu closes it.
 
-**Settings.** Pages of rows, each row with what stands for it now or, for a choice, a mark on the one taken. They open over what is shown, and `Back` from their first page leads to it. A choice is kept and shown at once; the strikes of a theme at a text size are read from the userstore when either is chosen. `Sources` says what the last fetch could not read; a source that did not answer it says since when, and a tap on one opens the page of articles with those of that source. What a page has the network do (a scan, the joining of a network, the list of models) its state tells. `Forget` is on the page of a known network. `Amazon's interface` leads to a page that says what it does before it does it.
+**Settings.** Pages of rows, each row with what stands for it now or, for a choice, a mark on the one taken. They open over what is shown, and `Back` from their first page leads to it. A choice is kept and shown at once; the strikes of a theme at a text size are read from the userstore when either is chosen. `Sources` says what the last fetch could not read; a source that did not answer it says since when, and a tap on one opens the page of articles with those of that source. `Finished articles` has them stay in the lists, as at first, or be hidden every Monday at the time of the edition: at that moment where the Kindle is awake, else at its next wake or start, before a list is shown. `tidied` in `state/settings` holds the moment that was last done, at first the one it was chosen at, so that what is finished stays until the next Monday, as does what the reader shows again. What a page has the network do (a scan, the joining of a network, the list of models) its state tells. `Forget` is on the page of a known network. `Amazon's interface` leads to a page that says what it does before it does it.
 
 **Join another.** A scan, then the networks by strength. An open one is joined at once, one with a passphrase asks for it on the keyboard. The Kindle joins that network and no other, and knows it from then on if the network gave it an address; a refusal shows after 30 s.
 

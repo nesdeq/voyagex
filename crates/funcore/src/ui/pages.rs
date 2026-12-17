@@ -9,7 +9,7 @@ use crate::domain::archive::{self, Line, Shelf};
 use crate::domain::edition::{Edition, Feeds, Order};
 use crate::domain::job::Job;
 use crate::domain::library::{Entry, Index, Progress, Section};
-use crate::domain::power::Supply;
+use crate::domain::power::{self, Supply};
 use crate::domain::settings::{EFFORTS, Language, Settings, Theme};
 use crate::domain::sources::{Kind, Source};
 use crate::net::wpa::{Network, Seen};
@@ -48,6 +48,8 @@ pub enum Page {
     Model,
     Effort,
     Language,
+    /// Whether the finished articles stay in the lists or are hidden once a week.
+    Finished,
     Wifi,
     /// A network the Kindle knows, by its name.
     Known(String),
@@ -141,6 +143,8 @@ pub enum Act {
     Model(String),
     Effort(&'static str),
     Language(Language),
+    /// Have the finished articles hidden every Monday, or leave them in the lists.
+    Tidy(bool),
     Run(Job),
     Stop(Order),
     /// Have the passphrase of this network typed, and join it.
@@ -510,6 +514,7 @@ impl Page {
             Self::Model => "Model",
             Self::Effort => "Effort",
             Self::Language => "Language",
+            Self::Finished => "Finished articles",
             Self::Wifi | Self::Known(_) | Self::Seen => "Wi-Fi",
             Self::Device => "Device",
             Self::Stock => "Amazon\u{2019}s interface",
@@ -571,6 +576,10 @@ impl Page {
             }
             Self::Known(ssid) => ssid.clone(),
             Self::Model if facts.models.is_empty() => "OpenAI lists no model from version 6 on.".into(),
+            Self::Finished => {
+                let (hour, minute) = power::EDITION;
+                format!("If hidden, they leave the lists on Monday at {hour:02}:{minute:02}, or when the Kindle next wakes. Articles, in the menu, shows them again.")
+            }
             Self::Stock => "The Kindle restarts into Amazon\u{2019}s interface and stays with it. The way back is vx install from a computer.".into(),
             _ => String::new(),
         }
@@ -605,6 +614,7 @@ impl Page {
                 open(Self::Theme, settings.theme.title()),
                 open(Self::Sources, &format!("fetched {}", moment(&zone, facts.edition.fetched))),
                 open(Self::Briefs, &settings.model),
+                open(Self::Finished, if settings.tidied.is_some() { "hidden on Mondays" } else { "stay" }),
                 open(Self::Wifi, &format!("{} known", facts.networks.len())),
                 open(Self::Device, &battery(facts.supply)),
             ],
@@ -653,6 +663,12 @@ impl Page {
                     (Row::choice(language.name(), language == settings.language), Act::Language(language))
                 };
                 Language::ALL.into_iter().map(choice).collect()
+            }
+            Self::Finished => {
+                let choice = |title: &str, is_hidden: bool| {
+                    (Row::choice(title, is_hidden == settings.tidied.is_some()), Act::Tidy(is_hidden))
+                };
+                vec![choice("Stay in the lists", false), choice("Hidden every Monday morning", true)]
             }
             Self::Wifi => {
                 let known = |network: &Network| {
@@ -961,7 +977,8 @@ mod tests {
     fn first_page_leads_to_every_other() {
         let root = plain(&Page::Root);
         assert_eq!(root.labels()[1], ("Sources", "fetched 2026-12-14 17:41"), "on the zone's clocks");
-        assert_eq!((root.rows.len(), root.labels()[3]), (5, ("Wi-Fi", "1 known")));
+        assert_eq!((root.rows.len(), root.labels()[4]), (6, ("Wi-Fi", "1 known")));
+        assert_eq!(root.labels()[3], ("Finished articles", "stay"), "unless the reader chooses otherwise");
         for act in root.acts {
             let Act::Open(page) = act else { panic!("a page: {act:?}") };
             assert!(page.parent() == Some(Page::Root) && page.is_setting(), "{page:?} leads back");
@@ -1070,5 +1087,8 @@ mod tests {
         assert_eq!(models.acts[0], Act::Model("gpt-7-luna".into()));
         assert_eq!(plain(&Page::Theme).rows[3].label, "Classic Mac");
         assert_eq!(plain(&Page::Effort).acts.len(), EFFORTS.len());
+        let finished = plain(&Page::Finished);
+        assert_eq!((finished.rows[0].mark, finished.acts), (Some(true), vec![Act::Tidy(false), Act::Tidy(true)]));
+        assert!(finished.note.contains("on Monday at 06:30,"), "{}", finished.note);
     }
 }

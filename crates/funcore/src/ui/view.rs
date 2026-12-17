@@ -555,8 +555,14 @@ impl View {
             Happening::Tick if self.tick_in(now) > 0 => Vec::new(),
             Happening::Tick if self.edition_at.is_some_and(|at| at <= now.wall.seconds) => {
                 self.edition_at = Some(self.next_edition(now));
-                let due = self.due(now);
-                self.refresh(now, picture, fonts).into_iter().chain(due).collect()
+                let (mut steps, due) = (self.tidy(now), self.due(now));
+                // What was hidden changes the word at the foot of an open article too.
+                steps.extend(match steps.is_empty() {
+                    true => self.refresh(now, picture, fonts),
+                    false => self.repaint(&picture.clone(), now, picture, fonts),
+                });
+                steps.extend(due);
+                steps
             }
             Happening::Tick => match self.rest {
                 Rest::Dozing { alarm, .. } if now.wall.seconds >= alarm => self.deliver(),
@@ -722,6 +728,7 @@ impl View {
             return steps;
         }
         self.is_begun = true;
+        steps.extend(self.tidy(now));
         let due = self.due(now);
         self.settle();
         self.paint(now, picture, fonts);
@@ -770,6 +777,16 @@ impl View {
     fn due(&mut self, now: &Now) -> Option<Step> {
         let is_due = self.edition.is_due(&self.settings.zone(), now.wall.seconds, power::EDITION);
         if is_due { self.run(EDITION) } else { None }
+    }
+
+    /// Hides the finished articles where the reader has that done every Monday and it is due, and gives the steps that keep it.
+    fn tidy(&mut self, now: &Now) -> Vec<Step> {
+        if !self.is_begun || !self.settings.is_tidying_due(now.wall.seconds) {
+            return Vec::new();
+        }
+        self.settings.tidied = Some(now.wall.seconds);
+        let told = format!("finished articles hidden: {}", self.index.hide_finished());
+        vec![Step::Log(told), self.index_written(), self.settings_written()]
     }
 
     /// How many articles the magazines and digests brought.
@@ -1341,6 +1358,11 @@ impl View {
                 self.settings.language = language;
                 **menu = Menu::at(Page::Briefs);
             }
+            (Act::Tidy(is_hidden), Screen::Menu(menu)) => {
+                // It counts from now on, so that what is finished stays until the next Monday.
+                self.settings.tidied = is_hidden.then(|| self.settings.tidied.unwrap_or(now.wall.seconds));
+                **menu = Menu::at(Page::Root);
+            }
             (Act::Type(ssid), Screen::Menu(menu)) => {
                 let typing = Typing { ssid, keyboard: Keyboard::default(), painted: keyboard::Painted::default() };
                 menu.typing = Some(typing);
@@ -1581,13 +1603,14 @@ impl View {
         self.rest = Rest::Awake;
         (self.idle_from, self.edition_at) = (now.up, Some(self.next_edition(now)));
         self.tracker.let_go();
-        let due = self.due(now);
+        let (tidied, due) = (self.tidy(now), self.due(now));
         if self.screen.list().is_some_and(|page| !self.facts(0).unshown(page).is_empty()) {
             self.show_new(now, picture, fonts);
         }
         self.paint(now, picture, fonts);
         let mut steps =
             vec![Step::Log("wake".into()), Step::Light(self.settings.light), self.full(picture), Step::ReadSupply];
+        steps.extend(tidied);
         steps.extend(self.arrive(now, picture, fonts));
         steps.extend(due);
         steps
@@ -2081,6 +2104,41 @@ mod tests {
         assert!(bench.picture == before, "a second tap takes it back");
         bench.tap(LEFT);
         assert_eq!(bench.labels(), ["A Piece"]);
+    }
+
+    #[test]
+    fn finished_articles_are_hidden_on_monday_where_that_is_chosen() {
+        // 06:30 UTC of 2026-12-21.
+        let monday = MORNING + 5 * 86_400;
+        let is_hiding = |step: &Step| matches!(step, Step::Write(file, index) if file == library::INDEX && index.contains("\thidden\n"));
+        let mut bench = Bench::with_library(2);
+        bench.view.index.entries[0].progress = Progress::Read;
+        bench.open_settings();
+        bench.choose(&Act::Open(Page::Finished));
+        let chosen = bench.choose(&Act::Tidy(true));
+        let kept = |step: &Step, moment: i64| matches!(step, Step::Write(path, file) if path == SETTINGS && file.contains(&format!("tidied {moment}\n")));
+        assert!(kept(&chosen[1], EVENING) && bench.page() == Some(&Page::Root), "{chosen:?}");
+        bench.go_home();
+        bench.press_power(EVENING, 0);
+        let woken = bench.feed(Happening::Woke, EVENING + 60, 0);
+        assert!(!woken.iter().any(is_hiding) && bench.labels().len() == 2, "not before Monday: {woken:?}");
+        bench.press_power(EVENING + 120, 0);
+        bench.feed(Happening::Woke, monday, 0);
+        let woken = bench.press_power(monday + 3600, 0);
+        assert!(woken.iter().any(is_hiding) && woken.iter().any(|step| kept(step, monday + 3600)), "{woken:?}");
+        assert_eq!(bench.labels().len(), 1, "at the first wake after its morning");
+        bench.view.index.entries[0].is_hidden = false;
+        bench.press_power(monday + 3700, 0);
+        bench.press_power(monday + 3800, 0);
+        assert_eq!(bench.labels().len(), 2, "and one that is shown again stays until the next");
+
+        let mut bench = Bench::reading();
+        bench.view.index.entries[0].progress = Progress::Read;
+        (bench.view.settings.tidied, bench.view.edition_at) = (Some(EVENING), Some(monday));
+        let steps = bench.feed(Happening::Tick, monday, 1);
+        let [Step::Log(_), hiding, _, Step::Show(refresh), fetch] = steps.as_slice() else { panic!("{steps:?}") };
+        assert!(is_hiding(hiding) && *fetch == FETCH, "while the Kindle is awake at its time");
+        assert!(!refresh.is_full && refresh.area.top > 1448 - TARGET, "the open article offers to show it again");
     }
 
     #[test]

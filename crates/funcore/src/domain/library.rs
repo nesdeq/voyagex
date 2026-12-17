@@ -372,6 +372,16 @@ impl Index {
         opened
     }
 
+    /// Hides the finished articles, and returns how many that were.
+    pub fn hide_finished(&mut self) -> usize {
+        let mut count = 0;
+        for entry in self.entries.iter_mut().filter(|entry| entry.progress == Progress::Read && !entry.is_hidden) {
+            entry.is_hidden = true;
+            count += 1;
+        }
+        count
+    }
+
     /// The index file's text.
     pub fn write(&self) -> String {
         self.entries.iter().map(|entry| entry.line() + "\n").collect()
@@ -501,6 +511,8 @@ mod tests {
         index.entries[3].is_hidden = true;
         index.entries[0].progress = Progress::Unread;
         assert_eq!(index.opened(magazines), [1], "neither one that is hidden nor one that was never opened");
+        assert_eq!((index.hide_finished(), index.hide_finished()), (1, 0), "the finished one alone, once");
+        assert_eq!((index.opened(magazines), index.opened(archives)), (vec![], vec![2]), "and none that is begun");
         for section in Section::ALL {
             assert_eq!(Section::of_title(section.title()), Some(section));
         }

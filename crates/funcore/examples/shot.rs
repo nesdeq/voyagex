@@ -34,7 +34,7 @@ const ARTICLES: &str = "articles";
 const SETTINGS: &str = "settings";
 const HOME: &str = "home";
 /// The inputs that walk through the screens, each with the name of the picture that is kept after it, where it has one; `row` taps a row of the list that is shown and `mark` the mark before it, both counted from 1, `word` one of the words for what can be done, `home` the way home at the foot, and `articles` and `settings` the menu's buttons.
-const WALK: [(&str, &str); 63] = [
+const WALK: [(&str, &str); 65] = [
     ("", "front"),
     (TOP, "menu"),
     ("tap 500 1200", ""),
@@ -93,9 +93,11 @@ const WALK: [(&str, &str); 63] = [
     (LEFT, ""),
     ("row 3", "settings-briefs"),
     (LEFT, ""),
-    ("row 4", "settings-wifi"),
+    ("row 4", "settings-finished"),
     (LEFT, ""),
-    ("row 5", "settings-device"),
+    ("row 5", "settings-wifi"),
+    (LEFT, ""),
+    ("row 6", "settings-device"),
     (LEFT, ""),
     (LEFT, ""),
 ];

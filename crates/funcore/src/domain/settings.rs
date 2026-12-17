@@ -2,9 +2,9 @@ use alloc::format;
 use alloc::string::String;
 
 use crate::base::lines;
-use crate::base::time::Zone;
+use crate::base::time::{MONDAY, Zone};
 use crate::domain::library::Section;
-use crate::domain::power::{BOOT_LIGHT, MOST_LIGHT};
+use crate::domain::power::{BOOT_LIGHT, EDITION, MOST_LIGHT};
 
 /// The path in the home of the settings.
 pub const SETTINGS: &str = "state/settings";
@@ -16,6 +16,7 @@ const MODEL: &str = "model";
 const EFFORT: &str = "effort";
 const LANGUAGE: &str = "language";
 const SECTION: &str = "section";
+const TIDIED: &str = "tidied";
 /// The names of the text sizes, the smallest first, and the place of the one a reader begins with.
 pub const SIZE_NAMES: [&str; SIZES] = ["Smallest", "Small", "Medium", "Large", "Largest"];
 const DEFAULT_SIZE: usize = 2;
@@ -97,6 +98,8 @@ pub struct Settings {
     pub language: Language,
     /// The section of the front page that is open.
     pub section: Section,
+    /// Where the finished articles are to be hidden every Monday, when that was last done or else chosen, in seconds of UTC.
+    pub tidied: Option<i64>,
 }
 
 impl Default for Settings {
@@ -110,6 +113,7 @@ impl Default for Settings {
             effort: DEFAULT_EFFORT,
             language: Language::default(),
             section: Section::default(),
+            tidied: None,
         }
     }
 }
@@ -137,14 +141,16 @@ impl Settings {
                 .and_then(|name| Language::ALL.into_iter().find(|language| language.name() == name))
                 .unwrap_or(first.language),
             section: value(SECTION).and_then(Section::of_title).unwrap_or(first.section),
+            tidied: value(TIDIED).and_then(|moment| moment.parse().ok()),
         }
     }
 
     /// The settings file's text.
     pub fn write(&self) -> String {
         let zone = if self.zone_rule.is_empty() { String::new() } else { format!("{ZONE} {}\n", self.zone_rule) };
+        let tidied = self.tidied.map_or(String::new(), |moment| format!("{TIDIED} {moment}\n"));
         format!(
-            "{THEME} {}\n{SIZE} {}\n{LIGHT} {}\n{zone}{MODEL} {}\n{EFFORT} {}\n{LANGUAGE} {}\n{SECTION} {}\n",
+            "{THEME} {}\n{SIZE} {}\n{LIGHT} {}\n{zone}{MODEL} {}\n{EFFORT} {}\n{LANGUAGE} {}\n{SECTION} {}\n{tidied}",
             self.theme.name(),
             SIZE_NAMES[self.size.min(SIZES - 1)],
             self.light,
@@ -157,6 +163,12 @@ impl Settings {
 
     pub fn zone(&self) -> Zone {
         Zone::parse(&self.zone_rule).unwrap_or(Zone::UTC)
+    }
+
+    /// Whether the finished articles are to be hidden: a Monday's edition time has come since they last were.
+    pub fn is_tidying_due(&self, now: i64) -> bool {
+        let (hour, minute) = EDITION;
+        self.tidied.is_some_and(|last| last < self.zone().last_on(now, MONDAY, hour, minute))
     }
 }
 
@@ -177,17 +189,32 @@ mod tests {
             effort: "max",
             language: Language::German,
             section: Section::Archives,
+            tidied: Some(1_797_352_861),
         };
         let text = settings.write();
         assert_eq!(
             text,
             format!(
-                "theme terminal\nsize Large\nlight 2047\nzone {RULE}\nmodel gpt-6.3-astra\neffort max\nlanguage German\nsection Aggregators & Archives\n"
+                "theme terminal\nsize Large\nlight 2047\nzone {RULE}\nmodel gpt-6.3-astra\neffort max\nlanguage German\nsection Aggregators & Archives\ntidied 1797352861\n"
             ),
             "a line a setting"
         );
         assert_eq!(Settings::parse(&text), settings, "the file reads back as what wrote it");
         assert_eq!(settings.zone(), Zone::parse(RULE).expect("a rule"), "the zone its rule gives");
+    }
+
+    #[test]
+    fn finished_articles_are_hidden_once_a_week() {
+        // 2026-12-15 16:41:01 UTC, a Tuesday, and the Monday after it at 06:30 in Central Europe.
+        let (tuesday, monday) = (1_797_352_861, 1_797_831_000);
+        let is_due = |tidied: Option<i64>, now: i64| {
+            Settings { zone_rule: RULE.into(), tidied, ..Settings::default() }.is_tidying_due(now)
+        };
+        assert!(!is_due(None, monday), "never unless it is chosen");
+        assert!(!is_due(Some(tuesday), tuesday + 60), "not at once when it is");
+        assert_eq!([monday - 1, monday].map(|now| is_due(Some(tuesday), now)), [false, true], "but on Monday");
+        assert!(is_due(Some(tuesday), monday + 3 * 86_400), "or at the first chance after it");
+        assert!(!is_due(Some(monday), monday + 6 * 86_400), "and then not before the next");
     }
 
     #[test]
@@ -207,9 +234,9 @@ mod tests {
         );
         assert_eq!(first.light, 512, "the light as a boot leaves it");
         assert_eq!(
-            Settings::parse("effort none\nlanguage Latin\nsection Sport\n"),
+            Settings::parse("effort none\nlanguage Latin\nsection Sport\ntidied never\n"),
             first,
-            "an effort, a language and a section that are not taken"
+            "an effort, a language, a section and a moment that are not taken"
         );
         assert_eq!(Settings::parse("zone Europe/Berlin\n").zone(), Zone::UTC, "a name is no rule");
         assert_eq!(
