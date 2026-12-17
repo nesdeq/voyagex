@@ -19,8 +19,10 @@ use crate::ui::screens::menu::Row;
 
 const NEVER: &str = "none yet";
 const GIGABYTE: u64 = 1_000_000_000;
-/// The name over what was opened from the archives.
+/// The names over the groups of the front page: the archives, what was opened from a section, and what was not yet.
+const SOURCES: &str = "Sources";
 const OPENED: &str = "Opened from here";
+const DATED: &str = "By date";
 /// What stands at the right of a row that leads to a list.
 const ONWARD: &str = "\u{203A}";
 /// The word that leads from the first list of Hacker News to the others.
@@ -279,31 +281,29 @@ impl Facts<'_> {
         keys
     }
 
-    /// The rows of the section that is open: what comes by itself, or the archives over what was opened from them; in both the articles to go on with first, and the others by their date.
+    /// The rows of the section that is open, in two groups with a line between: what was opened over the other articles by their date, or the archives over what was opened from them.
     fn front(&self) -> Vec<(Row, Act)> {
-        let (entries, section) = (&self.index.entries, self.settings.section);
-        let held: Vec<usize> = match section {
+        let section = self.settings.section;
+        let opened = grouped(OPENED, self.index.opened(section).into_iter().map(|at| self.article(at)));
+        let rows: Vec<(Row, Act)> = match section {
             Section::Magazines => {
                 let places = self.places();
-                self.shown.iter().filter_map(|key| places.get(key.as_str()).copied()).collect()
+                let is_new = |at: &usize| {
+                    let entry = &self.index.entries[*at];
+                    !entry.is_hidden && entry.progress == Progress::Unread
+                };
+                let held = self.shown.iter().filter_map(|key| places.get(key.as_str()).copied());
+                opened.chain(grouped(DATED, held.filter(is_new).map(|at| self.article(at)))).collect()
             }
             Section::Archives => {
-                let is_meant = |at: &usize| entries[*at].opened > 0 && entries[*at].section() == section;
-                (0..entries.len()).filter(is_meant).collect()
+                let archives = Source::ALL.into_iter().filter(|source| source.kind() == Kind::Archive).map(|source| {
+                    let row = Row { is_entry: true, said: source.about().into(), ..Row::new(source.title(), ONWARD) };
+                    (row, Act::Open(Page::archive(source)))
+                });
+                grouped(SOURCES, archives).chain(opened).collect()
             }
         };
-        let begun = self.index.begun(section);
-        let others = held.into_iter().filter(|at| !entries[*at].is_hidden && !begun.contains(at));
-        let articles = begun.iter().copied().chain(others).map(|at| self.article(at));
-        if section == Section::Magazines {
-            return articles.collect();
-        }
-        let archives = Source::ALL.into_iter().filter(|source| source.kind() == Kind::Archive).map(|source| {
-            let row = Row { said: source.about().into(), ..Row::new(source.title(), ONWARD) };
-            (row, Act::Open(Page::archive(source)))
-        });
-        let parted = |(row, act): (Row, Act)| (Row { is_parted: !row.group.is_empty(), ..row }, act);
-        archives.chain(grouped(OPENED, articles).map(parted)).collect()
+        rows.into_iter().map(|(row, act)| (Row { is_parted: !row.group.is_empty(), ..row }, act)).collect()
     }
 
     /// The places of the articles that the filter takes, the newest first.
@@ -370,6 +370,7 @@ impl Facts<'_> {
                 // Who wrote a piece that its list does not say it of may stand on its page.
                 let (over, under) = line.facts();
                 let row = Row {
+                    is_entry: true,
                     over: over.into(),
                     said: line.said.clone(),
                     under: under.into(),
@@ -841,7 +842,7 @@ mod tests {
     fn both_sections_stand_in_one_order() {
         let of = |source: Source| {
             [
-                at(Progress::Unread, entry(source, "new", "2026-12-15", 4)),
+                at(Progress::Unread, entry(source, "new", "2026-12-15", 0)),
                 at(Progress::Read, entry(source, "finished", "2026-12-14", 8)),
                 entry(source, "begun", "2026-12-01", 7),
                 entry(source, "begun before", "2026-12-10", 5),
@@ -849,23 +850,23 @@ mod tests {
             ]
         };
         let entries = [of(Source::Aeon), of(Source::HackerNews)].concat();
-        let order = ["begun", "begun before", "new", "finished"];
-        let labels = |front: &Shown| front.rows.iter().map(|row| row.label.clone()).collect::<Vec<_>>();
+        let opened = [(OPENED, "begun"), ("", "begun before"), ("", "finished")];
         let magazines = shown(&Page::Front, &Case { entries: &entries, ..Case::default() });
-        assert_eq!(labels(&magazines), order, "those to go on with first, then by date, and none that is hidden");
-        assert!(magazines.rows.iter().all(|row| row.group.is_empty() && !row.is_parted));
+        assert_eq!(magazines.groups()[..3], opened, "those to go on with, then the finished, and none that is hidden");
+        assert_eq!(magazines.groups()[3..], [("By date", "new")], "over those that were never opened");
         assert_eq!((&magazines.status, &magazines.rows[0].detail[..]), (&None, "Continue at 10 %"));
         let archives = shown(&Page::Front, &Case { section: Section::Archives, entries: &entries, ..Case::default() });
-        assert_eq!(labels(&archives)[3..], order, "alike under the archives");
-        let parted: Vec<bool> = archives.rows.iter().map(|row| row.is_parted).collect();
-        assert_eq!(parted, [false, false, false, true, false, false, false], "with one line between");
+        assert_eq!(archives.groups()[3..], opened, "alike under the archives, whose lists have the others");
+        for front in [magazines, archives] {
+            assert!(front.rows.iter().all(|row| row.is_parted != row.group.is_empty()), "each parted by a line");
+        }
     }
 
     #[test]
     fn what_came_since_stands_behind_the_date() {
         let entries = ["new", "before"].map(|name| at(Progress::Unread, entry(Source::Aeon, name, "2026-12-15", 0)));
         let front = shown(&Page::Front, &Case { entries: &entries, coming: &["aeon.co/new"], ..Case::default() });
-        assert_eq!(front.groups(), [("", "before")]);
+        assert_eq!(front.groups(), [("By date", "before")], "under its name alone where nothing was opened");
         assert_eq!(front.status, Some(Status::new("1 new", "Show", Act::Show)));
     }
 
@@ -894,7 +895,7 @@ mod tests {
         ];
         let front = shown(&Page::Front, &Case { section: Section::Archives, entries: &entries, ..Case::default() });
         let expected =
-            [("", "Hacker News"), ("", "The Electric Typewriter"), ("", "textfiles.com"), ("Opened from here", "old")];
+            [("Sources", "Hacker News"), ("", "The Electric Typewriter"), ("", "textfiles.com"), (OPENED, "old")];
         assert_eq!(front.groups(), expected, "and not over what only its list shows");
         assert!(
             front.rows[..3].iter().all(|row| !row.said.is_empty() && row.detail == ONWARD),

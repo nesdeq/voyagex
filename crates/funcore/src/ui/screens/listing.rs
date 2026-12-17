@@ -4,9 +4,11 @@ use alloc::vec::Vec;
 
 use crate::domain::library::{Entry, Index, Progress};
 use crate::domain::sources::Source;
+use crate::ui::elements::BETWEEN;
 use crate::ui::screens::menu::Row;
 
 const NO_AUTHOR: &str = "No byline";
+const HIDDEN: &str = "Hidden";
 
 /// How many articles a source brought or picked, as a reader is told it.
 pub fn count(index: &Index, source: Source) -> String {
@@ -48,6 +50,7 @@ pub fn article(entry: &Entry) -> Row {
     let under = [byline(&entry.author), length(entry.words), brief.into(), pickers(entry, Source::short)];
     let onward = if matches!(entry.progress, Progress::Begun(..)) { "Continue at " } else { "" };
     Row {
+        is_entry: true,
         over: [entry.place(), &entry.published].map(String::from).into(),
         under: under.into(),
         is_done: entry.progress == Progress::Read,
@@ -55,11 +58,11 @@ pub fn article(entry: &Entry) -> Row {
     }
 }
 
-/// An article as the page that manages them shows it, to be ticked: its title over where and when it appeared, how long it is, how far it is read, and whether it is hidden.
+/// An article as the page that manages them shows it: as any list does, with a mark to tick, and in short whether it is hidden and how far it is read.
 pub fn managed(entry: &Entry, is_ticked: bool) -> Row {
-    let hidden = if entry.is_hidden { "Hidden" } else { "" };
-    let under = [entry.place().into(), entry.published.clone(), length(entry.words), progress(entry), hidden.into()];
-    Row { under: under.into(), is_done: entry.progress == Progress::Read, ..Row::choice(&entry.title, is_ticked) }
+    let (hidden, far) = (if entry.is_hidden { HIDDEN } else { "" }, progress(entry));
+    let between = if hidden.is_empty() || far.is_empty() { "" } else { BETWEEN };
+    Row { mark: Some(is_ticked), detail: [hidden, between, &far].concat(), ..article(entry) }
 }
 
 #[cfg(test)]
@@ -102,9 +105,11 @@ mod tests {
             assert_eq!(row.over, ["Aeon", "2026-12-14"]);
             assert_eq!(row.under, ["No byline", "3420 words", "", ""], "one without an author says so");
         }
-        let [.., read] = entries;
-        let managed = managed(&Entry { is_hidden: true, ..read }, true);
-        assert_eq!((managed.label.as_str(), managed.mark, managed.is_done), ("A Piece", Some(true), true));
-        assert_eq!(managed.under, ["Aeon", "2026-12-14", "3420 words", "Finished", "Hidden"]);
+        for (entry, far) in entries.iter().zip(["", "37 %", "Finished"]) {
+            let expected = Row { mark: Some(true), detail: far.into(), ..article(entry) };
+            assert_eq!(managed(entry, true), expected, "where they are ticked too");
+        }
+        let hidden = entries.map(|entry| managed(&Entry { is_hidden: true, ..entry }, false).detail);
+        assert_eq!(hidden, ["Hidden", "Hidden \u{B7} 37 %", "Hidden \u{B7} Finished"], "and told to be hidden");
     }
 }

@@ -4,10 +4,12 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use crate::gfx::Rect;
-use crate::ui::elements::{Canvas, Frame, HAIRLINE, PAD, TARGET, Taps};
+use crate::ui::elements::{BRACKET, Canvas, Frame, HAIRLINE, PAD, TARGET, Taps};
 use crate::ui::look::Type;
 
-/// The most lines a label takes, and what is said of it.
+/// The lines the title of an entry has, whether it takes them or not.
+const TITLE_LINES: usize = 2;
+/// The most lines any other label takes, and what is said of it.
 const LABEL_LINES: usize = 3;
 const SAID_LINES: usize = 3;
 /// The gray of what is read to its end: the panel's lightest that still stands out from white by the 4.5 to 1 that text needs.
@@ -20,10 +22,12 @@ pub struct Row {
     pub group: String,
     /// Whether a line parts its group from what stands before.
     pub is_parted: bool,
-    /// The facts over its label and those beneath it.
+    /// Whether it is an entry: as high as every other one, its lines held together by a bracket.
+    pub is_entry: bool,
+    /// Of a text to read the facts over its title and those beneath it.
     pub over: Vec<String>,
     pub label: String,
-    /// What is said of it, in a sentence, between its label and its facts.
+    /// What is said of it, in a sentence, beneath its label.
     pub said: String,
     pub under: Vec<String>,
     /// At the right of its first line.
@@ -49,13 +53,10 @@ impl Row {
     }
 }
 
-/// A row as it is set: the name of its group, its facts and its label in lines, what its first line is set in and how far its last baseline lies under that one's, and its own height.
+/// A row as it is set: the name of its group; its lines, each with what it is set in and how far its baseline lies under the first one's; how far the last one's does, and the row's height.
 struct Set<'a> {
     group: &'a str,
-    over: Vec<String>,
-    label: Vec<String>,
-    under: Vec<String>,
-    first: Type,
+    lines: Vec<(Type, i32, String)>,
     further: i32,
     height: i32,
 }
@@ -94,6 +95,11 @@ pub fn paint(canvas: &mut Canvas, frame: &Frame, said: &str, rows: &[Row], page:
     // From a baseline to the next: between the label's lines, between lines of facts, and from the label to the facts beneath it, clear of what hangs below it.
     let (line, small) = (canvas.line(look.title), canvas.line(look.label));
     let beneath = canvas.ascent(look.label) + canvas.ascent(look.title) * 2 / 5;
+    // The lines of a text's entry stand closer, as its bracket holds them together: from one of its title's to the next, and from the first baseline to the last.
+    let close = canvas.ascent(look.title) + HAIRLINE;
+    let last = TITLE_LINES as i32 * close + canvas.ascent(look.label) + canvas.ascent(look.title) / 5;
+    // The height of the bracket, and how far what it holds stands in from its left.
+    let (tall, held) = (canvas.ascent(look.label) + last, BRACKET + PAD / 2);
     let mut group = "";
     let set: Vec<Set> = rows
         .iter()
@@ -102,22 +108,38 @@ pub fn paint(canvas: &mut Canvas, frame: &Frame, said: &str, rows: &[Row], page:
                 group = &row.group;
             }
             let mark = if row.mark.is_some() { side + PAD } else { 0 };
-            let detail = canvas.width(look.label, &row.detail) + PAD;
-            let room = room.width - mark;
-            let over = canvas.facts(&row.over, room - detail);
-            let label = if over.is_empty() { room - detail } else { room };
-            let label = canvas.wrapped(look.title, &row.label, label, LABEL_LINES);
-            let mut under = canvas.wrapped(look.label, &row.said, room, SAID_LINES);
-            under.extend(canvas.facts(&row.under, room));
-            let steps = |lines: usize, first: i32, step: i32| match lines as i32 {
-                0 => 0,
-                lines => first + (lines - 1) * step,
+            let beside = room.width - mark - if row.is_entry { held } else { 0 };
+            let before = beside - canvas.width(look.label, &row.detail) - PAD;
+            let mut lines = Vec::new();
+            let mut stand = |kind: Type, first: i32, step: i32, texts: Vec<String>| {
+                lines.extend(
+                    texts.into_iter().enumerate().map(|(place, text)| (kind, first + place as i32 * step, text)),
+                );
             };
-            let further =
-                steps(over.len(), line, small) + steps(label.len(), 0, line) + steps(under.len(), beneath, small);
-            let first = if over.is_empty() { look.title } else { look.label };
-            let height = (canvas.ascent(first) + further + 5 * PAD / 2).max(TARGET);
-            Set { group, over, label, under, first, further, height }
+            let further = if row.over.is_empty() {
+                let label = canvas.wrapped(look.title, &row.label, before, LABEL_LINES);
+                let said = canvas.wrapped(look.label, &row.said, beside, SAID_LINES);
+                let under = (label.len() as i32 - 1).max(0) * line + beneath;
+                stand(look.title, 0, line, label);
+                stand(look.label, under, small, said);
+                lines.last().map_or(0, |(_, under, _)| *under)
+            } else {
+                // The facts of every text lie at the same places, whatever its title leaves between them.
+                let title = canvas.wrapped(look.title, &row.label, beside, TITLE_LINES);
+                let is_short = title.len() < TITLE_LINES;
+                stand(look.label, 0, 0, [canvas.told(&row.over, before)].into());
+                stand(look.title, close, close, title);
+                if is_short {
+                    stand(look.label, last - small, 0, [canvas.fitted(look.label, &row.said, beside)].into());
+                }
+                stand(look.label, last, 0, [canvas.told(&row.under, beside)].into());
+                last
+            };
+            let height = match row.is_entry {
+                true => tall + look.apart,
+                false => (canvas.ascent(look.title) + further + 5 * PAD / 2).max(TARGET),
+            };
+            Set { group, lines, further, height }
         })
         .collect();
     // A group's name stands clear of the row before it, and clear of the line where one parts them.
@@ -127,7 +149,7 @@ pub fn paint(canvas: &mut Canvas, frame: &Frame, said: &str, rows: &[Row], page:
         (true, _, _) => named + PAD / 2,
         (false, true, _) => 0,
         (false, false, false) => named + 3 * PAD / 2,
-        (false, false, true) => named + 4 * PAD,
+        (false, false, true) => named + 5 * PAD / 2,
     };
     let heights: Vec<[i32; 2]> =
         (0..rows.len()).map(|at| [false, true].map(|top| name(at, top) + set[at].height)).collect();
@@ -148,13 +170,18 @@ pub fn paint(canvas: &mut Canvas, frame: &Frame, said: &str, rows: &[Row], page:
         let name = name(at, is_on_top);
         if name > 0 {
             if row.is_parted && !is_on_top {
-                canvas.part(&content, top + 3 * PAD / 2);
+                canvas.part(&content, top + PAD);
             }
             let group = canvas.fitted(look.emphasis, set.group, content.width);
             canvas.text(look.emphasis, content.left, top + name - named + canvas.ascent(look.emphasis), &group);
         }
         let area = Rect { top: top + name, height: set.height, ..content };
-        let mut baseline = canvas.middle(set.first, &area, set.further);
+        let bracket = area.top + look.apart / 2;
+        // The capitals of a text's first line, three quarters as high as that line's ascent, reach up to the bracket's top.
+        let baseline = match row.over.is_empty() {
+            true => canvas.middle(look.title, &area, set.further),
+            false => bracket + canvas.ascent(look.label) * 3 / 4,
+        };
         let mut left = area.left;
         if let Some(is_taken) = row.mark {
             let mark = Rect { left, top: baseline - side, width: side, height: side };
@@ -164,19 +191,14 @@ pub fn paint(canvas: &mut Canvas, frame: &Frame, said: &str, rows: &[Row], page:
             }
             left += side + PAD;
         }
+        if row.is_entry {
+            canvas.bracket(&Rect { left, top: bracket, width: area.right() - left, height: tall });
+            left += held;
+        }
         canvas.flush_right(look.label, area.right(), baseline, &row.detail);
-        for (place, shown) in set.over.iter().enumerate() {
-            canvas.text(look.label, left, baseline, shown);
-            baseline += if place + 1 < set.over.len() { small } else { line };
-        }
-        let gray = if row.is_done { DONE } else { look.ink };
-        for (place, shown) in set.label.iter().enumerate() {
-            baseline += if place > 0 { line } else { 0 };
-            canvas.text_in(look.title, left, baseline, shown, gray);
-        }
-        for (place, shown) in set.under.iter().enumerate() {
-            baseline += if place > 0 { small } else { beneath };
-            canvas.text(look.label, left, baseline, shown);
+        for (kind, under, shown) in &set.lines {
+            let gray = if row.is_done && *kind == look.title { DONE } else { look.ink };
+            canvas.text_in(*kind, left, baseline + under, shown, gray);
         }
         painted.push((area, at));
         top = area.bottom();
@@ -190,7 +212,9 @@ mod tests {
     use crate::domain::settings::Theme;
     use crate::gfx::WHITE;
     use crate::gfx::face::{Fonts, MEDIUM};
+    use crate::gfx::font::samples;
     use crate::gfx::picture::Picture;
+    use crate::ui::elements::Foot;
     use crate::ui::look::Look;
     use crate::ui::themes;
 
@@ -228,7 +252,7 @@ mod tests {
 
     #[test]
     fn groups_stand_over_their_rows() {
-        let written = Row { under: Vec::from(["A. Writer".into()]), ..Row::new("A Piece", "Unread") };
+        let written = Row { said: "What it is".into(), ..Row::new("A Piece", "Unread") };
         let rows = [Row::new("One", "").under_group("Group"), Row::new("Two", ""), written];
         let (menu, ..) = shown("", &rows, 0);
         let [(one, _), (two, _), (piece, _)] = menu.rows[..] else { panic!("three rows") };
@@ -248,6 +272,54 @@ mod tests {
             full.rows.iter().all(|(area, _)| area.bottom() <= 1448 - TARGET / 2),
             "groups count for what fits a page"
         );
+    }
+
+    #[test]
+    fn entries_are_of_one_height() {
+        let (mut picture, mut fonts) = (Picture::new(1072, 1448, WHITE), Fonts::default());
+        let look = themes::look(Theme::Terminal, MEDIUM);
+        [look.title, look.label].into_iter().for_each(|kind| fonts.add(kind.face, kind.em, samples::strike()));
+        let entry = |label: &str, said: &str, under: &str| Row {
+            is_entry: true,
+            over: Vec::from(["Aeon".into()]),
+            said: said.into(),
+            under: Vec::from([under.into()]),
+            ..Row::new(label, "Finished")
+        };
+        let long = "word ".repeat(200);
+        let ticked = Row { mark: Some(true), ..entry("Short", "", "") };
+        let source = Row { is_entry: true, said: "What it holds".into(), ..Row::new("A Source", "") };
+        let rows = [source, entry(&long, &long, &long), entry("Short", &long, "A. Writer"), ticked];
+        let mut canvas = Canvas { picture: &mut picture, fonts: &fonts, look: &look };
+        let menu = paint(&mut canvas, &Frame::default(), "", &rows, 0);
+        let mark = canvas.ascent(look.label) * 2 / 3 + PAD;
+        let [(first, _), (second, _), (third, _), (ticked, _)] = menu.rows[..] else { panic!("four rows") };
+        assert!([second, third, ticked].iter().all(|row| row.height == first.height), "whatever they tell");
+        // How many pixels of a row's height the bracket's line takes, that far from the row's left edge.
+        let held = |row: &Rect, from: i32| {
+            let left = (row.left + from + 1) as usize;
+            row.rows().filter(|y| picture.pixels()[*y as usize * picture.width() + left] == look.ink).count()
+        };
+        assert!(held(&first, 0) > TARGET as usize, "with a bracket along each");
+        assert_eq!([held(&second, 0), held(&third, 0), held(&ticked, mark)], [held(&first, 0); 3], "behind its mark");
+    }
+
+    #[test]
+    fn page_holds_five_entries_in_every_theme() {
+        let entry = |group: &str| Row { is_entry: true, is_parted: true, ..Row::new("Title", "").under_group(group) };
+        let front = Frame { foot: Foot::Sections { names: ["One", "Two"], open: 0, turn: "" }, ..Frame::default() };
+        let list = Frame { status: Some(("List from 17:40", ["Refresh", ""])), ..Frame::default() };
+        for theme in Theme::ALL {
+            let (mut picture, fonts, look) =
+                (Picture::new(1072, 1448, WHITE), Fonts::default(), themes::look(theme, MEDIUM));
+            let mut canvas = Canvas { picture: &mut picture, fonts: &fonts, look: &look };
+            for (frame, groups) in [(front, ["Sources", "Opened"]), (list, ["", ""])] {
+                let mut rows: Vec<Row> = (0..15).map(|_| entry("")).collect();
+                (rows[0], rows[3]) = (entry(groups[0]), entry(groups[1]));
+                let menu = paint(&mut canvas, &frame, "", &rows, 0);
+                assert_eq!(menu.pages, [0..5, 5..10, 10..15], "{theme:?}, {groups:?}");
+            }
+        }
     }
 
     #[test]

@@ -1,11 +1,12 @@
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::format::markdown::Style;
-use crate::gfx::Rect;
 use crate::gfx::face::{Face, Fonts, LOWER, RAISE};
 use crate::gfx::font::{PIXEL, Strike};
 use crate::gfx::picture::Picture;
+use crate::gfx::{Rect, drawing};
 use crate::input::touch::Point;
 use crate::ui::look::{Chrome, Look, Type};
 
@@ -14,6 +15,8 @@ pub const TARGET: i32 = 106;
 /// The thinnest line, and the room around and between what is painted.
 pub const HAIRLINE: i32 = 2;
 pub const PAD: i32 = 16;
+/// How wide the bracket before an entry of a list is.
+pub const BRACKET: i32 = 3 * PAD / 2;
 const RULE: i32 = 6;
 const ELLIPSIS: char = '\u{2026}';
 /// What stands between two facts of a line.
@@ -268,8 +271,43 @@ impl Canvas<'_> {
         self.joined(label, told, BETWEEN, (width, usize::MAX), |fact| self.fitted(label, fact, width))
     }
 
+    /// Facts as one line of labels with dots between them, an empty one left out; where they are too long together the first is cut.
+    pub fn told(&self, facts: &[String], width: i32) -> String {
+        let label = self.look.label;
+        let mut told = facts.iter().map(String::as_str).filter(|fact| !fact.is_empty());
+        let first = told.next().unwrap_or_default();
+        let others: String = told.flat_map(|fact| [BETWEEN, fact]).collect();
+        let line = self.fitted(label, first, width - self.width(label, &others)) + &others;
+        self.fitted(label, line.strip_prefix(BETWEEN).unwrap_or(&line), width)
+    }
+
     pub fn fill(&mut self, area: &Rect, gray: u8) {
         self.picture.fill(area, gray);
+    }
+
+    /// Paints over an area, at its left, the bracket that holds its lines together: a brace as print has it, or a square one.
+    pub fn bracket(&mut self, area: &Rect) {
+        let look = self.look;
+        let pen = look.smear.max(RULE / 2) as f32;
+        let (left, right, stem) = (pen / 2.0, BRACKET as f32, BRACKET as f32 * 5.0 / 8.0);
+        let (top, middle, bottom) = (left, area.height as f32 / 2.0, area.height as f32 - left);
+        let path = match look.chrome {
+            Chrome::Bare | Chrome::Ruled => {
+                // Each of its four bends is as high as the brace is wide.
+                let [first, second, third, fourth] = [top + right, middle - right, middle + right, bottom - right];
+                format!(
+                    "M{right} {top}C{stem} {top} {stem} {top} {stem} {first}V{second}C{stem} {middle} {stem} {middle} 0 {middle}C{stem} {middle} {stem} {middle} {stem} {third}V{fourth}C{stem} {bottom} {stem} {bottom} {right} {bottom}"
+                )
+            }
+            Chrome::Inverse | Chrome::Windows => format!("M{stem} {top}H{left}V{bottom}H{stem}"),
+        };
+        let file = format!(
+            "<svg viewBox=\"0 0 {} {}\"><path d=\"{path}\" fill=\"none\" stroke=\"black\" stroke-width=\"{pen}\"/></svg>",
+            area.width, area.height
+        );
+        if let Some(drawn) = drawing::paint(&file, area.width as usize, &|_, _, _| None) {
+            self.picture.draw(area.left, area.top, &drawn);
+        }
     }
 
     /// A box to tap, its word in the middle.
@@ -566,6 +604,26 @@ mod tests {
         assert_eq!(canvas.facts(&facts, 400), ["No One \u{B7} 12 w \u{B7} via X"], "an empty one is left out");
         assert_eq!(canvas.facts(&facts, 60), ["No One \u{B7} 12 w", "via X"], "one that does not fit begins a line");
         assert_eq!(canvas.facts(&facts[..1], 16), ["No\u{2026}"], "one wider than a line is cut");
+        assert_eq!(canvas.told(&facts, 400), "No One \u{B7} 12 w \u{B7} via X", "on one line");
+        assert_eq!(canvas.told(&facts, 76), "No\u{2026} \u{B7} 12 w \u{B7} via X", "the first gives way to the others");
+        assert_eq!(canvas.told(&facts, 60), "12 w \u{B7} via X", "or is left out");
+        assert_eq!(canvas.told(&[], 60), "");
+    }
+
+    #[test]
+    fn bracket_is_a_brace_where_print_is_the_manner() {
+        let area = Rect { left: 40, top: 20, width: 300, height: 200 };
+        for theme in Theme::ALL {
+            let (mut picture, fonts, look) =
+                (Picture::new(400, 240, WHITE), Fonts::default(), themes::look(theme, MEDIUM));
+            Canvas { picture: &mut picture, fonts: &fonts, look: &look }.bracket(&area);
+            let drawn = picture.changed(&Picture::new(400, 240, WHITE));
+            assert_eq!(drawn, Rect { width: drawn.width, ..area }, "as high as what it holds, {theme:?}");
+            assert!((BRACKET / 2..=BRACKET).contains(&drawn.width), "and clear of it: {drawn:?}");
+            let reaches = |y: i32| picture.pixels()[y as usize * 400 + area.left as usize + 1] < WHITE;
+            let is_brace = matches!(theme, Theme::Book | Theme::Newspaper);
+            assert_eq!((reaches(120), reaches(60)), (true, !is_brace), "{theme:?}");
+        }
     }
 
     #[test]

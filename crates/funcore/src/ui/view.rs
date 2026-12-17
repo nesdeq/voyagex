@@ -2327,7 +2327,7 @@ mod tests {
             entry.progress
         );
         assert_eq!(left[2], whole(&bench.picture, Waveform::Gc16, true), "and the front page is shown");
-        assert_eq!(bench.view.index.begun(Section::Magazines), [0], "which offers to go on with it");
+        assert_eq!(bench.view.index.opened(Section::Magazines), [0], "which offers to go on with it");
     }
 
     #[test]

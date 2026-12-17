@@ -38,13 +38,13 @@ const WALK: [(&str, &str); 63] = [
     ("", "front"),
     (TOP, "menu"),
     ("tap 500 1200", ""),
-    ("row 3", "article"),
+    ("row 4", "article"),
     (RIGHT, "brief-offer"),
     (LEFT, ""),
     (LEFT, "front-read"),
     ("key power", "sleep"),
     ("key power", "awake"),
-    ("row 3", "long-1"),
+    ("row 4", "long-1"),
     ("swipe 900 700 200 700", "long-2"),
     (RIGHT, "brief-1"),
     ("key next", "brief-2"),
@@ -54,7 +54,7 @@ const WALK: [(&str, &str); 63] = [
     ("tap 500 1200", "menu-closed"),
     (LEFT, "front-begun"),
     (RIGHT, "archives"),
-    ("row 4", "text-1"),
+    ("row 5", "text-1"),
     (LEFT, ""),
     ("row 1", "shelf-hackernews"),
     (RIGHT, "archive-hackernews"),
@@ -171,11 +171,12 @@ impl Shell {
         self.tap(area.left + area.width / 2, area.top + area.height / 2);
     }
 
-    /// Where a row of the list that is shown lies; one that the page does not hold is looked for on the next.
+    /// Where a row of the list that is shown lies; one that the page does not hold is looked for on those before or after it.
     fn row(&mut self, row: usize) -> Rect {
         while !self.view.rows().iter().any(|(_, at)| at + 1 == row) {
             let before = self.view.rows().to_vec();
-            self.feed(Happening::Request(Input::Key(Key::Next)));
+            let is_before = before.first().is_some_and(|(_, at)| row <= *at);
+            self.feed(Happening::Request(Input::Key(if is_before { Key::Previous } else { Key::Next })));
             assert_ne!(self.view.rows(), before, "there is a row {row}");
         }
         self.view.rows().iter().find(|(_, at)| at + 1 == row).map(|(area, _)| *area).unwrap_or_default()

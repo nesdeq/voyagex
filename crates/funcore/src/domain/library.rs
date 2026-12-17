@@ -360,13 +360,16 @@ impl Index {
         Self { entries }
     }
 
-    /// The places of the articles to go on with in a section: those that are begun and not hidden, the one opened last first.
-    pub fn begun(&self, section: Section) -> Vec<usize> {
-        let is_begun = |entry: &Entry| !entry.is_hidden && matches!(entry.progress, Progress::Begun(..));
-        let is_meant = |at: &usize| is_begun(&self.entries[*at]) && self.entries[*at].section() == section;
-        let mut begun: Vec<usize> = (0..self.entries.len()).filter(is_meant).collect();
-        begun.sort_by_key(|at| Reverse(self.entries[*at].opened));
-        begun
+    /// The places of the articles of a section that were opened and are not hidden: first those to go on with, the one opened last on top, then the finished ones, the newest first.
+    pub fn opened(&self, section: Section) -> Vec<usize> {
+        let is_opened = |entry: &Entry| !entry.is_hidden && entry.progress != Progress::Unread;
+        let is_meant = |at: &usize| is_opened(&self.entries[*at]) && self.entries[*at].section() == section;
+        let mut opened: Vec<usize> = (0..self.entries.len()).filter(is_meant).collect();
+        opened.sort_by_key(|at| match &self.entries[*at] {
+            Entry { progress: Progress::Read, .. } => (true, Reverse(0)),
+            entry => (false, Reverse(entry.opened)),
+        });
+        opened
     }
 
     /// The index file's text.
@@ -487,13 +490,17 @@ mod tests {
         let sections: Vec<Section> = index.entries.iter().map(Entry::section).collect();
         assert_eq!(sections, [magazines, magazines, archives, magazines], "what a digest picks is delivered");
         assert_eq!(
-            (index.begun(magazines), index.begun(archives)),
+            (index.opened(magazines), index.opened(archives)),
             (vec![1, 0, 3], vec![2]),
             "the one opened last first"
         );
         index.entries[1].progress = Progress::Read;
+        assert_eq!(index.opened(magazines), [0, 3, 1], "a finished one after those to go on with");
+        index.entries[0].progress = Progress::Read;
+        assert_eq!(index.opened(magazines), [3, 0, 1], "and several by their date");
         index.entries[3].is_hidden = true;
-        assert_eq!(index.begun(magazines), [0], "neither a finished one nor a hidden one is gone on with");
+        index.entries[0].progress = Progress::Unread;
+        assert_eq!(index.opened(magazines), [1], "neither one that is hidden nor one that was never opened");
         for section in Section::ALL {
             assert_eq!(Section::of_title(section.title()), Some(section));
         }

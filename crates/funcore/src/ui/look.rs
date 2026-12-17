@@ -42,6 +42,8 @@ pub struct Look {
     pub indent: i32,
     pub gap: i32,
     pub margin: i32,
+    /// The space between two entries of a list: as much as lets five of them fill a page at the medium size.
+    pub apart: i32,
     /// The face of an article's first letter where it stands two lines high.
     pub capital: Option<Type>,
     pub headline: Type,
