@@ -133,6 +133,11 @@ impl Face {
         self != Self::Bangers
     }
 
+    /// How far its tallest letters reach over the baseline, with the room over them, in fifths of the em: alike for every face, as their own measures of it lie far apart, but for Jersey, whose letters fill half of its em.
+    pub fn ascent_fifths(self) -> i32 {
+        if self == Self::Jersey10 { 4 } else { 5 }
+    }
+
     /// For a face drawn on squares, how many of them its em is high, as a fraction.
     pub fn squares_per_em(self) -> Option<(u32, u32)> {
         match self {

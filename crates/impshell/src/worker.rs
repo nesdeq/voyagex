@@ -43,8 +43,7 @@ fn serve(asks: &Receiver<Ask>, messages: &Sender<Message>, width: usize) {
 fn take(errands: &mut Errands, asked: Ask) {
     match asked {
         Ask::Do(job) => {
-            let text = |path: &String| sys::report(storage::text(path)).unwrap_or_default();
-            errands.ask(&job, &job.files().iter().map(text).collect::<Vec<_>>());
+            errands.ask(&job, &job.files().iter().map(|path| storage::text(path)).collect::<Vec<_>>());
         }
         Ask::Stop(order) => errands.stop(&order),
     }
@@ -54,51 +53,51 @@ fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64
 }
 
-/// Logs why a request brought no answer, and gives the work its outcome.
-fn sent(answer: &Option<Result<Response, Lost>>) -> Outcome<'_> {
+/// Logs why a request brought no answer, and gives the work its outcome; none where it never reached its server.
+fn sent(answer: &Option<Result<Response, Lost>>) -> Option<Outcome<'_>> {
     match answer {
-        Some(Ok(response)) => Outcome::Got(Some(response)),
+        Some(Ok(response)) => Some(Outcome::Got(Some(response))),
         Some(Err(Lost::Unsent(error))) => {
             eprintln!("{error}");
-            Outcome::Unsent
+            None
         }
         Some(Err(Lost::Unanswered(error))) => {
             eprintln!("{error}");
-            Outcome::Got(None)
+            Some(Outcome::Got(None))
         }
-        None => Outcome::Got(None),
+        None => Some(Outcome::Got(None)),
     }
 }
 
 /// Logs the address a network gave, or why none did, and gives the work its outcome.
-fn joined(address: io::Result<String>) -> Outcome<'static> {
+fn joined(address: io::Result<String>) -> Option<Outcome<'static>> {
     let address = sys::report(address);
     address.iter().for_each(|address| println!("joined as {address}"));
-    Outcome::Joined(address.is_some())
+    Some(Outcome::Joined(address.is_some()))
 }
 
 /// Does one step after the other until nothing is left to do; what is asked for meanwhile is taken in before the next is chosen.
 fn run(errands: &mut Errands, client: Option<&Client>, asks: &Receiver<Ask>, messages: &Sender<Message>) {
     let mut steps = VecDeque::from(errands.step(Outcome::Begun));
     while let Some(step) = steps.pop_front() {
-        let mut go_on = |outcome: Outcome| {
+        let mut go_on = |outcome: Option<Outcome>| {
             asks.try_iter().for_each(|asked| take(errands, asked));
-            errands.step(outcome)
+            match outcome {
+                Some(outcome) => errands.step(outcome),
+                None => errands.unsent(),
+            }
         };
         let next = match step {
             Step::Log(line) => {
                 println!("{line}");
                 Vec::new()
             }
-            Step::Join => {
-                let networks = storage::text(wpa::SECRETS).map(|secrets| wpa::networks(&secrets));
-                go_on(joined(networks.and_then(|networks| wifi::join(&networks))))
-            }
+            Step::Join => go_on(joined(wifi::join(&wpa::networks(&storage::text(wpa::SECRETS))))),
             Step::Try(network) => go_on(joined(wifi::join(&[network]))),
-            Step::Scan => go_on(Outcome::Scanned(sys::report(wifi::scan()).as_deref())),
+            Step::Scan => go_on(Some(Outcome::Scanned(sys::report(wifi::scan()).as_deref()))),
             Step::Clock => {
                 let is_set = sys::report(net::set_clock()).is_some();
-                go_on(Outcome::ClockSet { is_set, now: now() })
+                go_on(Some(Outcome::ClockSet { is_set, now: now() }))
             }
             Step::Get { url, headers } => {
                 let answer = client.map(|client| client.send("GET", &url, &headers, None, net::STALL));

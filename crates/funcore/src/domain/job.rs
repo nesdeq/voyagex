@@ -4,7 +4,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::mem;
 
-use crate::domain::brief::{self, Models, Request};
+use crate::domain::brief::{self, Request};
 use crate::domain::edition::{self, Fetch, Order};
 use crate::domain::networks::{Join, Scan};
 use crate::domain::settings::SETTINGS;
@@ -66,10 +66,10 @@ impl Job {
                 fetch.take(order, Self::list(texts));
                 Box::new(fetch)
             }
-            Self::Brief(path) => Box::new(Request::new(text(0), text(1), text(2), path)),
+            Self::Brief(path) => Box::new(Request::brief(text(0), text(1), text(2), path)),
             Self::Scan => Box::new(Scan),
             Self::Join(network) => Box::new(Join(network.clone())),
-            Self::Models => Box::new(Models::new(text(0))),
+            Self::Models => Box::new(Request::models(text(0))),
         }
     }
 }
@@ -79,6 +79,8 @@ enum Stand {
     New,
     /// It asks for this step, which waits for its turn.
     Asks(Box<Step>),
+    /// The request it asked for was given up before its turn came.
+    Void,
     /// The step it asked for is being done.
     Underway,
     Over,
@@ -126,19 +128,28 @@ impl Errands {
         self.errands.insert(place, Errand { work: job.work(texts, self.width), stand: Stand::New });
     }
 
-    /// Gives up what is still to come of an order.
+    /// Gives up what is still to come of an order, and the request for it that waits for its turn or would be sent once more.
     pub fn stop(&mut self, order: &Order) {
-        self.errands.iter_mut().for_each(|errand| errand.work.stop(order));
+        for errand in &mut self.errands {
+            match (errand.work.stop(order), &errand.stand) {
+                (true, Stand::Asks(_)) => errand.stand = Stand::Void,
+                (true, _) => self.sent = None,
+                (false, _) => {}
+            }
+        }
+    }
+
+    /// Takes that the request which is out never reached its server, as the first after joining a network may not: it is sent once more, and then counts as not answered.
+    pub fn unsent(&mut self) -> Vec<Step> {
+        match self.sent.take() {
+            Some(request) => vec![Step::Log(AGAIN.into()), request],
+            None => self.step(Outcome::Got(None)),
+        }
     }
 
     /// Takes how the last step went and gives the steps that follow, the last of them with an outcome unless nothing is left to do.
     pub fn step(&mut self, outcome: Outcome) -> Vec<Step> {
-        // The first request after joining a network may not reach its server.
-        let outcome = match (outcome, self.sent.take()) {
-            (Outcome::Unsent, Some(request)) => return vec![Step::Log(AGAIN.into()), request],
-            (Outcome::Unsent, None) => Outcome::Got(None),
-            (outcome, _) => outcome,
-        };
+        self.sent = None;
         let mut steps = Vec::new();
         if let Outcome::Joined(is_joined) = outcome {
             self.is_joined = is_joined;
@@ -153,6 +164,7 @@ impl Errands {
             let is_meant = match &errand.stand {
                 Stand::Underway => true,
                 Stand::Asks(step) => is_lost && !matches!(**step, Step::Try(_) | Step::Scan),
+                Stand::Void => is_lost,
                 Stand::New | Stand::Over => false,
             };
             if is_meant {
@@ -173,6 +185,10 @@ impl Errands {
                     continue;
                 }
                 Stand::Asks(step) => *step,
+                Stand::Void => {
+                    errand.give(Outcome::Got(None), &mut steps);
+                    continue;
+                }
                 _ => {
                     errand.give(Outcome::Begun, &mut steps);
                     continue;
@@ -199,7 +215,7 @@ mod tests {
     use super::*;
     use crate::domain::archive::{Line, Shelf};
     use crate::domain::sources::Source;
-    use crate::domain::work::NO_NETWORK;
+    use crate::domain::work::{Made, NO_NETWORK};
     use crate::net::http::Response;
 
     const PATH: &str = "library/aeon/a.md";
@@ -241,7 +257,7 @@ mod tests {
         Response { status: 200, headers: Vec::new(), body: body.into() }
     }
 
-    fn overs(steps: &[Step]) -> Vec<(&Job, &Result<String, String>)> {
+    fn overs(steps: &[Step]) -> Vec<(&Job, &Result<Made, String>)> {
         steps
             .iter()
             .filter_map(|step| if let Step::Over(job, made) = step { Some((job, made)) } else { None })
@@ -286,14 +302,14 @@ mod tests {
         assert_eq!(address(&steps), "https://api.openai.com/v1/models", "once the request that was out is answered");
         let models = answer("{\"data\": [{\"id\": \"gpt-7-luna\"}]}");
         let steps = errands.step(Outcome::Got(Some(&models)));
-        assert_eq!(overs(&steps), [(&Job::Models, &Ok("gpt-7-luna".into()))]);
+        assert_eq!(overs(&steps), [(&Job::Models, &Ok(Made::Models(vec!["gpt-7-luna".into()])))]);
         assert_eq!(address(&steps), "http://textfiles.com/stories/a.txt", "then the text, before the other feeds");
         let steps = errands.step(Outcome::Got(Some(&answer("It was late."))));
         assert_eq!(overs(&steps).len(), 1);
         assert_eq!(address(&steps), "https://nautil.us/feed/", "and the edition goes on, over the same network");
         errands.stop(&Order::Edition);
         let steps = errands.step(Outcome::Got(Some(&empty)));
-        assert_eq!(overs(&steps), [(&Job::Fetch(Order::Edition), &Ok(String::new()))], "until it is stopped");
+        assert_eq!(overs(&steps), [(&Job::Fetch(Order::Edition), &Ok(Made::Nothing))], "until it is stopped");
         assert_eq!(steps.last(), Some(&Step::Leave), "and nothing is left to do");
         ask(&mut errands, &Job::Scan);
         assert_eq!(
@@ -340,12 +356,40 @@ mod tests {
         ["b.txt", "a.txt"].iter().for_each(|name| ask(&mut errands, &Job::Fetch(piece(name))));
         let steps = errands.step(Outcome::Begun);
         let first = settled(&mut errands, steps);
-        let again = errands.step(Outcome::Unsent);
+        let again = errands.unsent();
         assert_eq!(again, [Step::Log(AGAIN.into()), first.last().expect("a request").clone()], "the same request");
-        let steps = errands.step(Outcome::Unsent);
+        let steps = errands.unsent();
         assert_eq!(overs(&steps)[0].1, &Err("textfiles.com did not answer.".into()), "a second failure is told");
         assert_eq!(address(&steps), "http://textfiles.com/stories/b.txt");
-        assert_eq!(address(&errands.step(Outcome::Unsent)), "http://textfiles.com/stories/b.txt", "each has its own");
+        assert_eq!(address(&errands.unsent()), "http://textfiles.com/stories/b.txt", "each has its own");
+    }
+
+    #[test]
+    fn request_that_was_given_up_is_not_sent() {
+        let is_request = |step: &Step| matches!(step, Step::Get { .. });
+        let ended = |steps: &[Step], names: &[&str]| {
+            overs(steps).into_iter().map(|(job, _)| job.clone()).eq(names.iter().map(|name| Job::Fetch(piece(name))))
+        };
+        let mut errands = Errands::new(8);
+        ask(&mut errands, &Job::Fetch(piece("a.txt")));
+        let steps = errands.step(Outcome::Begun);
+        settled(&mut errands, steps);
+        errands.stop(&piece("a.txt"));
+        let steps = errands.unsent();
+        assert!(!steps.iter().any(is_request) && ended(&steps, &["a.txt"]), "once more: {steps:?}");
+
+        ask(&mut errands, &Job::Fetch(piece("b.txt")));
+        let steps = errands.step(Outcome::Begun);
+        settled(&mut errands, steps);
+        ask(&mut errands, &Job::Scan);
+        ask(&mut errands, &Job::Fetch(piece("c.txt")));
+        let steps = errands.step(Outcome::Got(Some(&answer("It was late."))));
+        assert_eq!(steps.last(), Some(&Step::Scan));
+        assert_eq!(errands.step(Outcome::Scanned(None)).last(), Some(&Step::Join), "for the request that waits");
+        errands.stop(&piece("c.txt"));
+        let steps = errands.step(Outcome::Joined(true));
+        assert!(!steps.iter().any(is_request) && ended(&steps, &["c.txt", "b.txt"]), "at all: {steps:?}");
+        assert_eq!(steps.last(), Some(&Step::Leave));
     }
 
     #[test]

@@ -209,6 +209,11 @@ pub fn reached(url: Url) -> Url {
     Url { path: path.unwrap_or_else(|| url.path.clone()), ..url }
 }
 
+/// The key of the page an address is asked for at; nothing where it is no address.
+pub fn key(address: &str) -> String {
+    Url::parse(address).map(|url| reached(url).key()).unwrap_or_default()
+}
+
 /// Who wrote what a digest quotes, and where it appeared, where the first paragraph of its item says so: `A. Writer in Time:`.
 pub fn credit(item: &Item) -> Option<(String, String)> {
     let (first, _) = item.content.split_once("</p>")?;
@@ -252,7 +257,7 @@ mod tests {
 
     #[test]
     fn papers_are_asked_for_whole() {
-        let asked = |address: &str| reached(Url::parse(address).expect("an address")).key();
+        let asked = |address: &str| key(address);
         for address in [
             "https://arxiv.org/abs/2612.23815",
             "http://www.arxiv.org/pdf/2612.23815v2.pdf",

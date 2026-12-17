@@ -1,7 +1,7 @@
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::domain::archive::{Line, is_readable};
+use crate::domain::archive::{BY, Line, is_readable};
 use crate::domain::sources::Source;
 use crate::format::html::{self, Token};
 use crate::net::http::unbroken;
@@ -12,8 +12,6 @@ const AFTER: &str = "containerauth";
 /// The headings that hold a group's name and a line of it.
 const GROUP: &str = "h3";
 const LINE: &str = "h4";
-/// What stands between a piece's title and its author.
-const BY: [&str; 2] = [" by ", " By "];
 
 /// The list of a page of The Electric Typewriter: its groups' names and the links under them; a group without a line is one itself.
 pub fn lines(page: &str) -> Vec<Line> {

@@ -1,6 +1,6 @@
 # Design
 
-voyagex makes the Kindle Voyage a reader for longform from five magazines, two digests of what others publish, and three archives to browse. Once a day it fetches what is new over Wi-Fi, like a paper being delivered. Articles are read in pages; a brief of an article is written by an OpenAI model when asked for. Four themes dress one screen tree. Touch comes first, the page keys turn pages.
+voyagex makes the Kindle Voyage a reader for longform from five magazines, two digests of what others publish, and three archives to browse. Once a day it fetches what is new over Wi-Fi, like a paper being delivered. Articles are read in pages; a brief of an article is written by an OpenAI model when asked for. Seven themes dress one screen tree. Touch comes first, the page keys turn pages.
 
 This document is the implementation spec. The platform under it (boot, console, flashing, device interfaces) is in [architecture.md](architecture.md), and every rule there holds here. Facts marked *checked* were read or run on 2026-12-15; what a first run on the device has to settle is collected under [To verify first](#to-verify-first).
 
@@ -346,7 +346,7 @@ funcore's modules stand in layers, each importing only lower ones:
 
 | Layer | Modules |
 |---|---|
-| `session` | the version, a session's endings, the names of what lies in the Kindle's home |
+| `session` | the version, a session's endings, the proof that somebody reached it, the names of what lies in the Kindle's home |
 | `base` | `lines` (key and value files), `text` (slugs, word counts), `time` (dates, the TZ rule) |
 | `codec` | `bytes`, `checksum` (CRC-32, Adler-32, `cksum`), `inflate`, `jpeg`, `png`, `webp`, `base64` |
 | `format` | `json`, `html`, `rss`, `markdown`, `plain` (files of plain text into Markdown), `formula` (MathML onto a line) |
@@ -355,7 +355,7 @@ funcore's modules stand in layers, each importing only lower ones:
 | `net` | `http`, `sntp`, `wpa` (configuration and control messages), `dhcp` (the lease `dhcp.sh` reports) |
 | `input` | `evdev`, `touch` (protocol B to taps and swipes), `keys` |
 | `domain` | `sources`, `reader` (the extractors, under it `paper`), `library` (article files, the index), `work` (the steps and outcomes of work on the network), `job` (what can be asked of the network, and the order it is done in), `archive` (the archives' lists, and under it a parser for each archive), `edition` (the fetch of every feed, of a list's articles or of one piece), `brief` (the prompt, the schema, the checks, a request, the models), `networks` (a scan, the joining of a network), `settings`, `power` |
-| `ui` | `look` and `themes/`, `elements`, `screens/`, `keyboard`, `pages` (the pages of rows: the front page, the archives' lists, the articles to be managed, the settings, what their rows ask for, and their state), `view` (composition) |
+| `ui` | `look` and `themes/`, `elements`, `screens/`, `keyboard`, `pages` (the pages of rows: the front page, the archives' lists, the articles to be managed, the settings, what their rows ask for, and their state), `notice` (a few lines alone on the screen), `rest` (when the Kindle sleeps and what ends that), `jobs` (what was asked of the network and how it ended), `view` (composition) |
 | `console` | the lines of the serial console |
 
 The interface and each piece of work on the network are state machines in funcore that return their next step as an enum (`work::Step`: join, scan, sync the clock, get this URL, post this body, write this file, leave); impshell does the step and hands back its outcome. The interface asks for a `job::Job` (a fetch, a brief, a scan, a join, the models), which names the files its work begins with and makes that `work::Work`. `job::Errands` holds all that was asked for, chooses whose step is next and sends an unsent request once more. The interface is told `Told` when something came into the library, `Worked` when a job is over, and `Quiet` when nothing is left to do and Wi-Fi is down; only then may the Kindle suspend.

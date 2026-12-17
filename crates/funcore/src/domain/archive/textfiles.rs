@@ -3,13 +3,12 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::base::time::month;
-use crate::domain::archive::{Line, is_readable};
+use crate::domain::archive::{BY, Line, is_readable};
 use crate::format::html::{self, Token};
 use crate::net::http::Url;
 
 /// The elements that begin a row of a list, or end it.
 const ROWS: [&str; 2] = ["tr", "table"];
-const BY: [&str; 2] = [" by ", " By "];
 /// The names of those who wrote a text have no more words than this.
 const NAME_WORDS: usize = 8;
 /// The bytes a word takes with the space after it, in English.

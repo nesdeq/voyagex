@@ -41,9 +41,7 @@ impl Client {
         let unsent = |error: io::Error| Lost::Unsent(named("not sent", error));
         let headers: Vec<(&str, &str)> = headers.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
         let request = http::request(method, url, &headers, body);
-        let address = (url.host.as_str(), url.port).to_socket_addrs().map_err(unsent)?.next();
-        let address = address.ok_or_else(|| unsent(io::Error::other("the name has no address")))?;
-        let mut socket = TcpStream::connect_timeout(&address, STALL).map_err(unsent)?;
+        let mut socket = connect(url).map_err(unsent)?;
         socket.set_read_timeout(Some(patience)).and_then(|()| socket.set_write_timeout(Some(STALL))).map_err(unsent)?;
         let mut answer = Vec::new();
         let read = if url.is_secure {
@@ -68,6 +66,19 @@ impl Client {
         }
         Response::parse(&answer).map_err(|_| unanswered(io::Error::other("the answer is no HTTP response")))
     }
+}
+
+/// Connects to the first of a host's addresses that answers, each given its share of the wait.
+fn connect(url: &Url) -> io::Result<TcpStream> {
+    let addresses: Vec<_> = (url.host.as_str(), url.port).to_socket_addrs()?.collect();
+    let mut refused = io::Error::other("the name has no address");
+    for address in &addresses {
+        match TcpStream::connect_timeout(address, STALL / addresses.len() as u32) {
+            Ok(socket) => return Ok(socket),
+            Err(error) => refused = error,
+        }
+    }
+    Err(refused)
 }
 
 /// A request that brought no answer, with why: lost before it was sent whole, or after.

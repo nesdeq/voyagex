@@ -23,11 +23,6 @@ use crate::{Message, console, input, power, storage, sys, wifi, worker};
 
 const KERNEL_RELEASE: &str = "/proc/sys/kernel/osrelease";
 
-/// The text of a file in the home, empty where it is not read.
-fn text(path: &str) -> String {
-    report(storage::text(path)).unwrap_or_default()
-}
-
 /// The interface with what its steps act on.
 struct App {
     view: View,
@@ -156,11 +151,11 @@ pub fn run() -> io::Result<Ending> {
     let display = Display::open()?;
     let geometry = display.geometry();
     println!("{geometry}");
-    let hyphen = |name: &str| text(&format!("{}/{name}", session::HYPHEN));
+    let hyphen = |name: &str| storage::text(&format!("{}/{name}", session::HYPHEN));
     let setup = Setup {
-        settings: &text(SETTINGS),
-        index: &text(library::INDEX),
-        edition: &text(edition::LAST),
+        settings: &storage::text(SETTINGS),
+        index: &storage::text(library::INDEX),
+        edition: &storage::text(edition::LAST),
         patterns: &hyphen(session::PATTERNS),
         exceptions: &hyphen(session::EXCEPTIONS),
     };
@@ -196,16 +191,8 @@ pub fn run() -> io::Result<Ending> {
                 return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "every sender ended"));
             }
         };
-        let is_from_outside = !matches!(message, None | Some(Message::Told | Message::Worked(..) | Message::Quiet));
-        if is_from_outside && proof.give() {
-            match fs::remove_file(&tries) {
-                Ok(()) => println!("session reached"),
-                // An earlier session of this boot has cleared the count.
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => eprintln!("{}", sys::at(&tries)(error)),
-            }
-        }
         let (job, outcome);
+        let mut asked = None;
         let happening = match message {
             None => Happening::Tick,
             Some(Message::Event(device, event)) => match kinds[device] {
@@ -216,20 +203,28 @@ pub fn run() -> io::Result<Ending> {
                 app.taken = Some(taken);
                 Happening::Request(input)
             }
-            Some(Message::Request) => continue,
+            Some(Message::Request) => Happening::Answered,
             Some(Message::Fetch) => Happening::FetchAsked,
             Some(Message::Told) => Happening::Told,
             Some(Message::Quiet) => Happening::Quiet,
             Some(Message::Worked(done, how)) => {
                 (job, outcome) = (done, how);
-                Happening::Worked { job: &job, outcome: outcome.as_deref().map_err(String::as_str) }
+                Happening::Worked { job: &job, outcome: outcome.as_ref().map_err(String::as_str) }
             }
             Some(Message::End(ending)) => {
-                app.feed(Happening::Leaving)?;
-                return Ok(ending);
+                asked = Some(ending);
+                Happening::Leaving
             }
         };
-        let ending = app.feed(happening)?;
+        if happening.is_from_outside() && proof.give() {
+            match fs::remove_file(&tries) {
+                Ok(()) => println!("session reached"),
+                // An earlier session of this boot has cleared the count.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => eprintln!("{}", sys::at(&tries)(error)),
+            }
+        }
+        let ending = app.feed(happening)?.or(asked);
         app.taken = None;
         if let Some(ending) = ending {
             return Ok(ending);

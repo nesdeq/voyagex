@@ -14,6 +14,7 @@ use crate::domain::settings::{EFFORTS, Language, Settings, Theme};
 use crate::domain::sources::{Kind, Source};
 use crate::net::wpa::{Network, Seen};
 use crate::session::{self, Ending};
+use crate::ui::elements::NAME;
 use crate::ui::screens::listing;
 use crate::ui::screens::menu::Row;
 
@@ -191,8 +192,8 @@ pub struct Facts<'a> {
     /// What runs on the network, what was asked for last at the end; and what failed when it last ran, each with why.
     pub running: &'a [Job],
     pub failed: &'a [(Job, String)],
-    /// How many articles came since the edition was asked for.
-    pub arrived: usize,
+    /// How many articles of the magazines there were when the edition was asked for.
+    pub held_before: usize,
     pub supply: Option<Supply>,
     /// The bytes the userstore has free, and how many it holds.
     pub storage: (u64, u64),
@@ -332,8 +333,7 @@ impl Facts<'_> {
             return Status { told: format!("{count} ticked"), offers };
         }
         let shown = match (self.managed().len(), filter.standing) {
-            (1, Standing::Any) => "1 article".into(),
-            (count, Standing::Any) => format!("{count} articles"),
+            (count, Standing::Any) => listing::counted(count, "article"),
             (count, standing) => format!("{count} {}", standing.title().to_lowercase()),
         };
         let source = filter.source.map_or("all sources", Source::title);
@@ -371,16 +371,7 @@ impl Facts<'_> {
             } else if let Some(at) = article {
                 self.article(at)
             } else {
-                // Who wrote a piece that its list does not say it of may stand on its page.
-                let (over, under) = line.facts();
-                let row = Row {
-                    is_entry: true,
-                    over: over.into(),
-                    said: line.said.clone(),
-                    under: under.into(),
-                    ..Row::new(&line.title, "")
-                };
-                (row, Act::Await(source, (*line).clone()))
+                (listing::piece(line), Act::Await(source, (*line).clone()))
             };
             rows.push((row.under_group(if *group == before { "" } else { group }), act));
             before = group;
@@ -401,11 +392,14 @@ impl Facts<'_> {
     /// What is told of a job while it runs.
     fn doing(&self, job: &Job) -> Status {
         let told = match job {
-            Job::Fetch(Order::Edition) => format!("Fetching new articles, {} so far", self.arrived),
+            Job::Fetch(Order::Edition) => {
+                let arrived = self.index.delivered().saturating_sub(self.held_before);
+                format!("Fetching new articles, {arrived} so far")
+            }
             Job::Fetch(Order::List { url, .. }) => {
                 let (source, list) = (source_of(url), self.newer.unwrap_or(self.shelf));
                 let (open, all) =
-                    (list.open(source, self.feeds).count(), list.lines.iter().filter(|line| line.is_story()).count());
+                    (self.feeds.open(source, list).count(), list.lines.iter().filter(|line| line.is_story()).count());
                 match open {
                     0 => "Fetching the list".into(),
                     open => format!("Fetching {}, {} of {all}", source.pieces(), all - open),
@@ -435,7 +429,7 @@ impl Facts<'_> {
 
     /// Whether no article has come by itself yet.
     fn is_bare(&self) -> bool {
-        self.index.entries.iter().all(|entry| entry.section() != Section::Magazines)
+        self.index.delivered() == 0
     }
 
     /// How the fetch of new articles stands.
@@ -503,7 +497,7 @@ impl Page {
 
     pub fn title(&self) -> String {
         let title = match self {
-            Self::Front => "Voyagex",
+            Self::Front => NAME,
             Self::Shelf(trail) => trail.last().map_or("", |(title, _)| title.as_str()),
             Self::Articles => "Articles",
             Self::Filter => "Filter",
@@ -528,7 +522,7 @@ impl Page {
         if new > 0 {
             return Some(Status::new(&format!("{new} new"), "Show", Act::Show));
         }
-        let count = |count: usize| if count == 1 { "1 network".into() } else { format!("{count} networks") };
+        let count = |count: usize| listing::counted(count, "network");
         match self {
             Self::Articles => Some(facts.sorted()),
             Self::Shelf(_) => {
@@ -562,10 +556,10 @@ impl Page {
         }
     }
 
-    /// What the page says over its rows; nothing on most.
-    pub fn note(&self, facts: &Facts) -> String {
+    /// What the page says over its rows, or where it has none; nothing on most.
+    pub fn note(&self, facts: &Facts, is_empty: bool) -> String {
         match self {
-            Self::Front if facts.front().is_empty() => match facts.state(|job| *job == EDITION) {
+            Self::Front if is_empty => match facts.state(|job| *job == EDITION) {
                 Some(status) => status.told,
                 None if facts.is_bare() => "No articles yet. Fetch them from the menu.".into(),
                 None => "Every article here is hidden. Articles, in the menu, shows them again.".into(),
@@ -816,7 +810,7 @@ mod tests {
             sorting: &case.sorting,
             running: case.running,
             failed: case.failed,
-            arrived: 34,
+            held_before: 0,
             settings: &Settings { zone_rule: "CET-1".into(), section: case.section, ..Settings::default() },
             index: &index,
             edition: if case.is_first { &Edition::default() } else { &edition },
@@ -834,8 +828,8 @@ mod tests {
         let mut keys = facts.openable(page);
         keys.retain(|key| !case.coming.contains(&key.as_str()));
         (facts.shown, facts.opened) = (&keys, case.opened.unwrap_or(keys.len()));
-        let (rows, acts) = page.rows(&facts).into_iter().unzip();
-        let (note, status, action) = (page.note(&facts), page.status(&facts), page.action(&facts));
+        let (rows, acts): (Vec<Row>, Vec<Act>) = page.rows(&facts).into_iter().unzip();
+        let (note, status, action) = (page.note(&facts, rows.is_empty()), page.status(&facts), page.action(&facts));
         Shown { rows, acts, note, status, action, network: facts.network() }
     }
 
@@ -895,7 +889,7 @@ mod tests {
         assert_eq!((empty.rows.len(), empty.status), (0, None));
         assert_eq!(empty.note, "No articles yet. Fetch them from the menu.");
         assert_eq!(words(&empty.network), ("No articles yet", vec!["Fetch now"]), "which offers it");
-        assert_eq!(of(&[EDITION], &[]).note, "Fetching new articles, 34 so far");
+        assert_eq!(of(&[EDITION], &[]).note, "Fetching new articles, 0 so far");
         assert_eq!(of(&[], &[(EDITION, "No Wi-Fi network in reach.".into())]).note, "No Wi-Fi network in reach.");
         let entries = [Entry { is_hidden: true, ..entry(Source::Aeon, "a", "", 0) }];
         let hidden = shown(&Page::Front, &Case { entries: &entries, ..Case::default() });
@@ -1058,7 +1052,7 @@ mod tests {
     fn menu_tells_the_fetch_before_all_else() {
         let brief = Job::Brief("library/aeon/a.md".into());
         let told = |jobs: &[Job]| running(&Page::Theme, jobs).network.told;
-        assert_eq!(told(&[EDITION, brief.clone()]), "Fetching new articles, 34 so far");
+        assert_eq!(told(&[EDITION, brief.clone()]), "Fetching new articles, 1 so far");
         assert_eq!(told(&[brief]), "Writing the brief");
         let told = running(&Page::Theme, &[]).network;
         assert_eq!(words(&told), ("Last fetch 2026-12-14 17:41: 3 new", vec!["Fetch now"]));

@@ -2,6 +2,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::domain::archive::Line;
 use crate::domain::library::{Entry, Index, Progress};
 use crate::domain::sources::Source;
 use crate::ui::elements::BETWEEN;
@@ -10,12 +11,14 @@ use crate::ui::screens::menu::Row;
 const NO_AUTHOR: &str = "No byline";
 const HIDDEN: &str = "Hidden";
 
-/// How many articles a source brought or picked, as a reader is told it.
+/// So many of what one is called, as a reader is told it.
+pub fn counted(count: usize, one: &str) -> String {
+    format!("{count} {one}{}", if count == 1 { "" } else { "s" })
+}
+
+/// How many articles a source brought or picked.
 pub fn count(index: &Index, source: Source) -> String {
-    match index.entries.iter().filter(|entry| entry.is_from(source)).count() {
-        1 => "1 article".into(),
-        count => format!("{count} articles"),
-    }
+    counted(index.entries.iter().filter(|entry| entry.is_from(source)).count(), "article")
 }
 
 /// Who wrote a piece, as a reader is told it.
@@ -56,6 +59,12 @@ pub fn article(entry: &Entry) -> Row {
         is_done: entry.progress == Progress::Read,
         ..Row::new(&entry.title, &[onward, &progress(entry)].concat())
     }
+}
+
+/// A piece of an archive that is not here yet as its list shows it, in the place of the article it will be. Who wrote one whose list names nobody may stand on its page.
+pub fn piece(line: &Line) -> Row {
+    let (over, under) = line.facts();
+    Row { is_entry: true, over: over.into(), said: line.said.clone(), under: under.into(), ..Row::new(&line.title, "") }
 }
 
 /// An article as the page that manages them shows it: as any list does, with a mark to tick, and in short whether it is hidden and how far it is read.

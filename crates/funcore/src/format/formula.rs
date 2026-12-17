@@ -59,17 +59,17 @@ enum Node {
 /// The text of a formula on one line, each stretch with its style, from the tokens within its `math` element.
 pub fn runs(tokens: &[Token]) -> Vec<(String, Style)> {
     let mut line = Line::default();
-    line.node(&Node::Row(children(tokens, &mut 0)), None);
+    line.node(&Node::Row(children(tokens, &mut 0, 0)), None);
     line.runs
 }
 
-/// The parts up to the closing tag of the element that is open, or to the tokens' end.
-fn children(tokens: &[Token], at: &mut usize) -> Vec<Node> {
+/// The parts up to the closing tag of the element that is open and lies so deep, or to the tokens' end.
+fn children(tokens: &[Token], at: &mut usize, depth: usize) -> Vec<Node> {
     let mut nodes = Vec::new();
     while let Some(token) = tokens.get(*at) {
         *at += 1;
         match token {
-            Token::Open { name, attributes } => nodes.extend(node(name, attributes, tokens, at)),
+            Token::Open { name, attributes } => nodes.extend(node(name, attributes, tokens, at, depth + 1)),
             Token::Close(_) => break,
             _ => {}
         }
@@ -95,8 +95,8 @@ fn words(tokens: &[Token], at: &mut usize) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ").replace(UNSEEN, "")
 }
 
-/// The part that an element is whose opening tag has been read; none for what is not seen.
-fn node(name: &str, attributes: &str, tokens: &[Token], at: &mut usize) -> Option<Node> {
+/// The part that an element is whose opening tag has been read; none for what is not seen, or lies too deep.
+fn node(name: &str, attributes: &str, tokens: &[Token], at: &mut usize, depth: usize) -> Option<Node> {
     let is_upright = || html::attribute(attributes, "mathvariant").as_deref() == Some("normal");
     let name = name.to_ascii_lowercase();
     match name.as_str() {
@@ -107,9 +107,13 @@ fn node(name: &str, attributes: &str, tokens: &[Token], at: &mut usize) -> Optio
         }
         "mn" | "mtext" | "ms" => return Some(Node::Name(words(tokens, at), false)),
         "mo" => return Some(Node::Sign(words(tokens, at))),
+        _ if depth > html::DEEPEST => {
+            words(tokens, at);
+            return None;
+        }
         _ => {}
     }
-    let mut parts = children(tokens, at).into_iter();
+    let mut parts = children(tokens, at, depth).into_iter();
     let mut next = || Box::new(parts.next().unwrap_or(Node::Row(Vec::new())));
     let whole = match name.as_str() {
         "annotation" | "annotation-xml" | "mphantom" => return None,
@@ -385,5 +389,14 @@ mod tests {
     fn formula_without_styles() {
         let runs = runs(&html::tokens("<msup><mi>x</mi><mn>2</mn></msup>"));
         assert_eq!(plain(&runs), "x^2");
+    }
+
+    #[test]
+    fn what_lies_too_deep_is_left_out() {
+        let nested = |depth: usize| {
+            let (open, close) = ("<mrow>".repeat(depth), "</mrow>".repeat(depth));
+            line(&[&open, "<mi>x</mi>", &close, "<mn>1</mn>"].concat())
+        };
+        assert_eq!((nested(html::DEEPEST), nested(2 * html::DEEPEST)), ("*x*1".into(), "1".into()));
     }
 }

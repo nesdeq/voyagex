@@ -45,10 +45,9 @@ pub fn export(port: &mut Port, remote: &str, local: &Path) -> io::Result<(usize,
         port.shell(&format!("cd {} && find . -type f | while read -r f; do cksum \"$f\"; done", word(remote)))?;
     let (mut copied, mut kept) = (0, 0);
     for line in &listed {
-        // A line of `cksum` holds the sum, the size and the name.
         let unread = || io::Error::other(format!("{remote}: lists {line:?}"));
-        let (name_at, _) = line.match_indices(' ').nth(1).ok_or_else(unread)?;
-        let (sum, name) = (&line[..name_at], line[name_at + 1..].trim_start_matches("./"));
+        let (sum, name) = summed(line).ok_or_else(unread)?;
+        let name = name.trim_start_matches("./");
         let is_below = Path::new(name).components().all(|part| matches!(part, Component::Normal(_)));
         let file = if is_below { local.join(name) } else { return Err(unread()) };
         if fs::read(&file).is_ok_and(|bytes| sum_line(&bytes) == sum) {
@@ -78,14 +77,13 @@ pub fn sync(port: &mut Port, local: &Path, remote: &str) -> io::Result<(usize, u
     files.retain(|file| file.is_file());
     let name_of = |file: &Path| file.file_name().unwrap_or_default().to_string_lossy().into_owned();
     for file in &files {
-        let name = name_of(file);
-        if !listed.contains(&format!("{} {name}", sum_line(&fs::read(file)?))) {
+        let (name, sum) = (name_of(file), sum_line(&fs::read(file)?));
+        if !listed.iter().any(|line| summed(line) == Some((&sum, &name))) {
             push(port, file, &format!("{remote}/{name}"))?;
             pushed += 1;
         }
     }
-    // A line of `cksum` holds the sum, the size and the name.
-    for name in listed.iter().filter_map(|line| line.splitn(3, ' ').nth(2)) {
+    for (_, name) in listed.iter().filter_map(|line| summed(line)) {
         if !files.iter().any(|file| name_of(file) == name) {
             port.shell(&format!("rm -f {}", word(&format!("{remote}/{name}"))))?;
             removed += 1;
@@ -99,6 +97,12 @@ fn word(path: &str) -> String {
     format!("'{}'", path.replace('\'', r"'\''"))
 }
 
+/// What a line `cksum` prints for a file tells: the sum with the size, as `sum_line` has them, and the name.
+fn summed(line: &str) -> Option<(&str, &str)> {
+    let (name_at, _) = line.match_indices(' ').nth(1)?;
+    Some((&line[..name_at], &line[name_at + 1..]))
+}
+
 /// What `cksum` prints for these bytes read from its standard input.
 fn sum_line(bytes: &[u8]) -> String {
     format!("{} {}", cksum(bytes), bytes.len())
@@ -108,6 +112,12 @@ fn sum_line(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn listed_files_have_their_sum_and_name() {
+        assert_eq!(summed("4294967295 0 ./a b.md"), Some(("4294967295 0", "./a b.md")), "a name keeps its spaces");
+        assert_eq!((sum_line(b"").as_str(), summed("4294967295 0")), ("4294967295 0", None));
+    }
 
     #[test]
     fn shell_takes_a_path_as_one_word() {

@@ -2,6 +2,8 @@ use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+/// How deep elements are followed into one another: as deep as browsers nest them, which keeps a hostile page from the stack's end.
+pub const DEEPEST: usize = 512;
 const COMMENT: (&str, &str) = ("<!--", "-->");
 const CDATA: (&str, &str) = ("<![CDATA[", "]]>");
 /// The elements whose content is no markup.
@@ -74,12 +76,13 @@ pub enum Token<'a> {
     Code(&'a str),
 }
 
-/// The tags and texts of a page of HTML or XML, comments and declarations left out.
+/// The tags and texts of a page of HTML or XML, comments and declarations left out; a `<` that begins neither is text.
 pub fn tokens(page: &str) -> Vec<Token<'_>> {
+    let begins = |next: char| next.is_ascii_alphabetic() || matches!(next, '/' | '!' | '?');
     let mut tokens = Vec::new();
     let mut rest = page;
     while !rest.is_empty() {
-        let Some(at) = rest.find('<') else {
+        let Some((at, _)) = rest.match_indices('<').find(|(at, _)| rest[at + 1..].starts_with(begins)) else {
             tokens.push(Token::Text(rest));
             break;
         };
@@ -118,16 +121,17 @@ pub fn tokens(page: &str) -> Vec<Token<'_>> {
     tokens
 }
 
-/// Where a tag that begins the text ends: at the first `>` outside its quoted values.
+/// Where a tag that begins the text ends: at the first `>` outside its values, which a quote after a `=` begins.
 fn tag_end(text: &str) -> usize {
-    let mut quote = None;
+    let (mut quote, mut before) = (None, '<');
     for (at, character) in text.char_indices() {
         match (quote, character) {
             (None, '>') => return at,
-            (None, '"' | '\'') => quote = Some(character),
+            (None, '"' | '\'') if before == '=' => quote = Some(character),
             (Some(open), close) if open == close => quote = None,
             _ => {}
         }
+        before = if character.is_whitespace() { before } else { character };
     }
     text.len()
 }
@@ -170,14 +174,21 @@ pub fn pairs(attributes: &str) -> impl Iterator<Item = (&str, &str)> {
     })
 }
 
+/// The declarations of an element's own style: each property with its value.
+pub fn declarations(style: &str) -> impl Iterator<Item = (&str, &str)> {
+    style.split(';').filter_map(|rule| rule.split_once(':')).map(|(property, value)| (property.trim(), value.trim()))
+}
+
 /// Text with its character references resolved; one that is not known stays as written.
 pub fn decode(text: &str) -> String {
+    /// The bytes of the longest reference that is looked for.
+    const LONGEST: usize = 11;
     let mut decoded = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find('&') {
         decoded.push_str(&rest[..at]);
         rest = &rest[at..];
-        let end = rest.find(';').filter(|end| *end <= 10);
+        let end = rest.bytes().take(LONGEST).position(|byte| byte == b';');
         let character = end.and_then(|end| {
             let name = &rest[1..end];
             match name.strip_prefix('#') {
@@ -250,6 +261,12 @@ mod tests {
             "no declaration, no comment, a script's code as no markup; a quoted > ends no tag"
         );
         assert_eq!(text(page), "One & two <raw>", "and as no words");
+        assert_eq!(text("<p>a < b's c. I <3 it.</p><p>Next <</p>"), "a < b's c. I <3 it. Next <", "a sign is no tag");
+        assert_eq!(
+            text("<img alt=\"a\"\" it's>One<a href = '>'>two</a>"),
+            "Onetwo",
+            "nor does a stray quote begin a value"
+        );
     }
 
     #[test]
@@ -266,6 +283,8 @@ mod tests {
         assert_eq!(attribute(attributes, "class"), None, "an attribute that is not there");
         let is_wide = |attributes: &str| has_class(attributes, |class| class == "a&b");
         assert_eq!([is_wide("CLASS=\"c a&amp;b\""), is_wide("class=\"a&b-c\""), is_wide("")], [true, false, false]);
+        let style: Vec<_> = declarations(" font-size: 7pt ;fill:url(a:b);none;").collect();
+        assert_eq!(style, [("font-size", "7pt"), ("fill", "url(a:b)")], "an element's own style");
     }
 
     #[test]

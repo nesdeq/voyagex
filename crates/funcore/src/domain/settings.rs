@@ -131,7 +131,7 @@ impl Default for Settings {
 impl Settings {
     /// The settings of a file's text; what it does not name, or names in a form that is not read, is as at first.
     pub fn parse(text: &str) -> Self {
-        let value = |key: &str| lines::pairs(text).find(|(name, _)| *name == key).map(|(_, value)| value);
+        let value = |key: &str| lines::value(text, key);
         let first = Self::default();
         Self {
             theme: value(THEME)

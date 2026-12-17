@@ -132,27 +132,42 @@ struct Element<'a> {
 struct Open<'a> {
     elements: Vec<Element<'a>>,
     count: usize,
+    /// How many of the open ones hold an article's text, are dropped, and are paragraphs: elements that are never closed may be many.
+    bodies: usize,
+    dropped: usize,
+    paragraphs: usize,
 }
 
 impl<'a> Open<'a> {
     fn is_dropping(&self) -> bool {
-        self.elements.iter().any(|element| element.is_dropped)
+        self.dropped > 0
     }
 
     fn in_body(&self) -> bool {
-        self.elements.iter().any(|element| element.is_body)
+        self.bodies > 0
     }
 
     /// Opens an element that has a closing tag.
     fn open(&mut self, name: &'a str, is_body: bool, is_dropped: bool) {
         self.elements.push(Element { name, at: self.count, is_body, is_dropped });
         self.count += 1;
+        self.bodies += usize::from(is_body);
+        self.dropped += usize::from(is_dropped);
+        self.paragraphs += usize::from(name.eq_ignore_ascii_case(PARAGRAPH));
     }
 
     /// Closes an element and those that are open in it, and returns their names, the innermost first.
     fn close(&mut self, name: &str) -> Vec<&'a str> {
         let at = self.elements.iter().rposition(|element| element.name.eq_ignore_ascii_case(name));
-        at.map_or(Vec::new(), |at| self.elements.drain(at..).rev().map(|element| element.name).collect())
+        let closed = self.elements.drain(at.unwrap_or(self.elements.len())..).rev();
+        let mut names = Vec::new();
+        for element in closed {
+            self.bodies -= usize::from(element.is_body);
+            self.dropped -= usize::from(element.is_dropped);
+            self.paragraphs -= usize::from(element.name.eq_ignore_ascii_case(PARAGRAPH));
+            names.push(element.name);
+        }
+        names
     }
 
     /// Closes the paragraph that an element of this name ends by beginning.
@@ -184,38 +199,49 @@ fn is_hidden(attributes: &str) -> bool {
 
 /// The place of the innermost element that holds the share of the page's words in paragraphs an article has.
 fn body_of(tokens: &[Token]) -> Option<usize> {
+    /// What an element holds, and where it lies.
+    struct Held {
+        /// Its words in paragraphs.
+        words: usize,
+        /// The place of the element it lies in.
+        within: Option<usize>,
+        /// How deep it lies; none for one that is part of a line or a paragraph.
+        depth: Option<usize>,
+    }
     let mut open = Open::default();
-    // For each element its words in paragraphs, and how deep it lies; none for one that is part of a line or a paragraph.
-    let mut held: Vec<Option<(usize, usize)>> = Vec::new();
+    let mut held: Vec<Held> = Vec::new();
     let mut whole = 0;
     for token in tokens {
         match token {
             Token::Open { name, attributes } => {
                 open.end_paragraph(name);
                 if !is_void(name) {
-                    let depth = open.elements.len();
-                    open.open(name, false, is_among(name, &DROPPED) || is_hidden(attributes));
                     let is_part = html::is_inline(name) || name.eq_ignore_ascii_case(PARAGRAPH);
-                    held.push((!is_part).then_some((0, depth)));
+                    let depth = (!is_part).then_some(open.elements.len());
+                    held.push(Held { words: 0, within: open.elements.last().map(|element| element.at), depth });
+                    open.open(name, false, is_among(name, &DROPPED) || is_hidden(attributes));
                 }
             }
             Token::Close(name) => drop(open.close(name)),
             Token::Text(text) | Token::Raw(text) => {
-                let in_paragraph = open.elements.iter().any(|element| element.name.eq_ignore_ascii_case(PARAGRAPH));
-                if in_paragraph && !open.is_dropping() {
+                if let Some(innermost) = open.elements.last().filter(|_| open.paragraphs > 0 && !open.is_dropping()) {
                     let words = text.split_whitespace().count();
                     whole += words;
-                    open.elements.iter().for_each(|element| {
-                        held[element.at].iter_mut().for_each(|(held, _)| *held += words);
-                    });
+                    held[innermost.at].words += words;
                 }
             }
             Token::Code(_) => {}
         }
     }
-    let enough = |(words, _): &(usize, usize)| *words > 0 && words * SHARE.1 >= whole * SHARE.0;
-    let holding = held.iter().enumerate().filter_map(|(at, held)| Some((at, held.filter(enough)?.1)));
-    holding.max_by_key(|(_, depth)| *depth).map(|(at, _)| at)
+    // An element begins after the one it lies in, so from the last on each hands on all that it holds.
+    for at in (0..held.len()).rev() {
+        if let Some(within) = held[at].within {
+            held[within].words += held[at].words;
+        }
+    }
+    let is_enough = |words: usize| words > 0 && words * SHARE.1 >= whole * SHARE.0;
+    let holding = held.iter().enumerate().filter(|(_, held)| is_enough(held.words));
+    holding.filter_map(|(at, held)| Some((at, held.depth?))).max_by_key(|(_, depth)| *depth).map(|(at, _)| at)
 }
 
 /// The article of a page, which is one of a source's own or of nobody's here; or why there is none.

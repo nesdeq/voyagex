@@ -50,8 +50,9 @@ struct Paper<'a> {
     title: String,
     authors: Vec<String>,
     pictures: Vec<Figure>,
-    /// How many figures are open.
+    /// How many figures are open, and how many elements that are read within one another.
     figures: usize,
+    depth: usize,
 }
 
 /// The paper a page holds; none where it is no page of one.
@@ -96,21 +97,24 @@ impl<'a> Paper<'a> {
             authors: Vec::new(),
             pictures: Vec::new(),
             figures: 0,
+            depth: 0,
         }
     }
 
     /// Reads what the open element of this name holds, up to its closing tag.
     fn within(&mut self, name: &str) {
+        self.depth += 1;
         while let Some(token) = self.tokens.get(self.at).copied() {
             self.at += 1;
             match token {
                 Token::Open { name, attributes } => self.element(name, attributes),
-                Token::Close(closed) if closed.eq_ignore_ascii_case(name) => return,
+                Token::Close(closed) if closed.eq_ignore_ascii_case(name) => break,
                 Token::Text(text) => self.writer.text(&html::decode(text)),
                 Token::Raw(text) => self.writer.text(text),
                 Token::Close(_) | Token::Code(_) => {}
             }
         }
+        self.depth -= 1;
     }
 
     /// The tokens within the open element of this name, which are passed.
@@ -144,6 +148,9 @@ impl<'a> Paper<'a> {
                 Token::Open { name, attributes } if name.eq_ignore_ascii_case("svg") => {
                     let drawing = part.pass(name);
                     words.extend(mark(attributes, &part.tokens[drawing.clone()]));
+                    if part.depth > html::DEEPEST {
+                        continue;
+                    }
                     for text in part.boxes(drawing) {
                         words += &[" ", &part.words(text)].concat();
                     }
@@ -161,9 +168,9 @@ impl<'a> Paper<'a> {
         words.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
-    /// A stretch of the same tokens, with nothing read.
+    /// A stretch of the same tokens, read from within this one, with nothing read.
     fn over(&self, range: Range<usize>) -> Paper<'a> {
-        Paper { at: range.start, ..Paper::of(&self.tokens[..range.end]) }
+        Paper { at: range.start, depth: self.depth + 1, ..Paper::of(&self.tokens[..range.end]) }
     }
 
     /// Writes a block of a kind from what the open element of this name holds, and the notes of it after it.
@@ -194,6 +201,8 @@ impl<'a> Paper<'a> {
             self.picture(attributes);
         } else if is_void(name) {
             self.writer.open(name);
+        } else if self.depth > html::DEEPEST {
+            self.pass(name);
         } else if is("object") {
             self.pass(name);
             self.picture(attributes);
@@ -491,7 +500,8 @@ impl<'a> Paper<'a> {
                 let across = html::attribute(attributes, "colspan").and_then(|count| count.parse().ok()).unwrap_or(1);
                 if let Some(row) = grid.last_mut() {
                     row.push(text);
-                    row.extend((1..across).map(|_| String::new()));
+                    // No more columns than the panel has are shown, whatever a page asks for.
+                    row.extend((1..across.min(COLUMNS)).map(|_| String::new()));
                 }
             }
         }
@@ -541,10 +551,8 @@ fn opens(token: &Token, class: &str) -> bool {
 /// The size of its letters that an element's style tells in a unit.
 fn font_size(attributes: &str, unit: &str) -> Option<f32> {
     let style = html::attribute(attributes, "style")?;
-    let rules = style.split(';').filter_map(|rule| rule.split_once(':'));
-    rules
-        .filter(|(key, _)| key.trim() == "font-size")
-        .find_map(|(_, size)| size.trim().strip_suffix(unit)?.parse().ok())
+    let mut sizes = html::declarations(&style).filter(|(property, _)| *property == "font-size");
+    sizes.find_map(|(_, size)| size.strip_suffix(unit)?.parse().ok())
 }
 
 /// The sign for a drawing that is a mark: one that holds no text and is no larger than a letter.
@@ -726,6 +734,18 @@ mod tests {
         assert!(table.lines().count() > 1 && table.lines().all(|line| line.chars().count() <= COLUMNS), "{table}");
         assert!(table.starts_with("Name  word") && table.lines().next().is_some_and(|line| line.ends_with("End")));
         assert_eq!(broken("abcdef gh", 4), ["abcd", "ef", "gh"], "a word wider than its column is cut");
+    }
+
+    #[test]
+    fn hostile_pages_end() {
+        let text = "<p class=\"ltx_p\">One.</p>";
+        let boxes = "<svg><foreignObject>";
+        for open in ["<span>", "<section>", boxes, &["<p>", boxes].concat(), "<td class=\"ltx_tabular ltx_td\">"] {
+            let deep = open.repeat(2 * html::DEEPEST);
+            assert!(read(&[text, &deep, text].concat()).markdown.starts_with("One.\n"), "{open}");
+        }
+        let cell = "<table class=\"ltx_tabular\"><tr class=\"ltx_tr\"><td class=\"ltx_td\" colspan=\"4000000000\">1</td></tr></table>";
+        assert_eq!(read(cell).markdown, "```\n1\n```\n", "a cell across more columns than there are");
     }
 
     #[test]

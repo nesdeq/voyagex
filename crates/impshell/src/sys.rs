@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::io;
+use std::marker::PhantomData;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -21,9 +22,20 @@ pub const fn write_read_request<T>(kind: u8, number: u8) -> u32 {
     request::<T>(WRITE | READ, kind, number)
 }
 
-pub fn ioctl<T>(file: &File, request: u32, argument: &mut T) -> io::Result<()> {
-    // SAFETY: every request passed here names a kernel structure laid out as its `T`.
-    match unsafe { libc::ioctl(file.as_raw_fd(), request as _, std::ptr::from_mut(argument)) } {
+/// The number of a request for which the kernel reads or fills a `T`.
+pub struct Request<T>(u32, PhantomData<fn(&mut T)>);
+
+impl<T> Request<T> {
+    /// # Safety
+    /// The kernel takes for the number a pointer to a structure laid out as `T`.
+    pub const unsafe fn new(number: u32) -> Self {
+        Self(number, PhantomData)
+    }
+}
+
+pub fn ioctl<T>(file: &File, request: &Request<T>, argument: &mut T) -> io::Result<()> {
+    // SAFETY: who made the request vouched that the kernel takes a `T` for it.
+    match unsafe { libc::ioctl(file.as_raw_fd(), request.0 as _, std::ptr::from_mut(argument)) } {
         -1 => Err(io::Error::last_os_error()),
         _ => Ok(()),
     }

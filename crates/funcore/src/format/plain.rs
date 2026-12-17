@@ -72,7 +72,7 @@ pub fn markdown(text: &str) -> String {
                 let kept: Vec<&str> = chunk.iter().map(|line| line.text.as_str()).collect();
                 let kept = kept.join("\n");
                 match blocks.last_mut() {
-                    Some((Kind::Fixed, last)) => *last = [last.as_str(), "\n\n", &kept].concat(),
+                    Some((Kind::Fixed, last)) => last.extend(["\n\n", &kept]),
                     _ => blocks.push((Kind::Fixed, kept)),
                 }
             }

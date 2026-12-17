@@ -5,16 +5,16 @@ use crate::gfx::Rect;
 
 /// How far, in pixels, straight pieces may lie from the curve they stand for: a sixteenth, as the panel tells 16 grays apart.
 const NEAR: f32 = 1.0 / 16.0;
-/// The pixels that nothing of a path lies farther off than: several times what any picture is wide, so that a wrong number asks for no endless line.
-const FAR: f32 = 10_000.0;
+/// The pixels that nothing lies farther off than, and no pen is wider: several times what any picture is wide, so that a wrong number asks for no endless line.
+pub const FAR: f32 = 10_000.0;
 /// Half the exponent's bias in the bits of an `f32`, from which a root's first guess is made.
 const HALF_BIAS: u32 = 0x1FC0_0000;
 
 pub type Point = (f32, f32);
 
-/// The square root, by Newton's steps from a guess that is right in its power of two.
+/// The square root, by Newton's steps from a guess that is right in its power of two; 0 of what has none.
 pub fn root(value: f32) -> f32 {
-    if value <= 0.0 {
+    if value.is_nan() || value <= 0.0 {
         return 0.0;
     }
     let guess = f32::from_bits((value.to_bits() >> 1) + HALF_BIAS);
@@ -23,7 +23,7 @@ pub fn root(value: f32) -> f32 {
 
 pub fn floor(value: f32) -> i32 {
     let whole = value as i32;
-    whole - i32::from((whole as f32) > value)
+    whole.saturating_sub(i32::from((whole as f32) > value))
 }
 
 /// The point that lies so far from another in a direction.
@@ -49,6 +49,13 @@ impl Map {
     pub fn at(&self, (x, y): Point) -> Point {
         let [a, b, c, d, e, f] = self.0;
         (a * x + c * y + e, b * x + d * y + f)
+    }
+
+    /// Where a point of an outline goes: no farther off than anything lies, and to the corner's line where its place is no number.
+    pub fn seen(&self, point: Point) -> Point {
+        let held = |place: f32| if place.is_nan() { 0.0 } else { place.clamp(-FAR, FAR) };
+        let (x, y) = self.at(point);
+        (held(x), held(y))
     }
 
     /// This map after another.
@@ -121,7 +128,7 @@ fn parts(data: &str) -> impl Iterator<Item = Part> {
             before = byte;
             !is_part
         });
-        let (number, after) = rest.split_at(end.unwrap_or(rest.len()).max(1));
+        let (number, after) = rest.split_at(end.unwrap_or(rest.len()));
         rest = after;
         Some(Part::Number(number.parse().ok()?))
     })
@@ -130,11 +137,7 @@ fn parts(data: &str) -> impl Iterator<Item = Part> {
 /// The lines a path's data draws, under a map: moves, straight lines, curves of the third degree and the ways back, all that drawings made from print hold.
 pub fn lines(data: &str, map: &Map) -> Vec<Line> {
     let mut lines: Vec<Line> = Vec::new();
-    let held = |place: f32| if place.is_nan() { 0.0 } else { place.clamp(-FAR, FAR) };
-    let seen = |point: Point| {
-        let (x, y) = map.at(point);
-        (held(x), held(y))
-    };
+    let seen = |point: Point| map.seen(point);
     let (mut at, mut start) = ((0.0, 0.0), (0.0, 0.0));
     let mut letter = b'M';
     let mut numbers: Vec<f32> = Vec::new();
@@ -389,8 +392,8 @@ pub fn bounds<'a>(points: impl Iterator<Item = &'a Point>) -> Rect {
     if sides[0] > sides[2] {
         return Rect::default();
     }
-    let [left, top, right, bottom] = [floor(sides[0]), floor(sides[1]), floor(sides[2]) + 1, floor(sides[3]) + 1];
-    Rect { left, top, width: right.saturating_sub(left), height: bottom.saturating_sub(top) }
+    let [left, top, right, bottom] = sides.map(|side| floor(side.clamp(-FAR, FAR)));
+    Rect { left, top, width: right + 1 - left, height: bottom + 1 - top }
 }
 
 /// How much of each pixel of a part of the plane areas cover, kept as how much the cover of a row changes from pixel to pixel.
@@ -505,6 +508,10 @@ mod tests {
         assert_eq!(curves[0].points.last(), Some(&(18.0, 0.0)));
         let far = lines("M0 0C0 1e30 1e38 1e38 1e39 1L-1e30 0", &Map::SAME);
         assert!(far[0].points.iter().all(|(x, y)| x.abs() <= FAR && y.abs() <= FAR), "nothing lies beyond sight");
+        assert_eq!(lines("M0 0L4 4\u{2212}1 2", &Map::SAME)[0].points.len(), 2, "what is no number ends the data");
+        assert_eq!((floor(-1e30), floor(1e30)), (i32::MIN, i32::MAX));
+        let vast = [(-1e30, f32::NAN), (1e30, 2.0)];
+        assert_eq!(bounds(vast.iter()), Rect { left: -10_000, top: 2, width: 20_001, height: 1 });
     }
 
     #[test]

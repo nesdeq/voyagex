@@ -15,7 +15,8 @@ use crate::push;
 /// The computer's zone file, whose last line is the zone's POSIX TZ rule.
 const ZONE_FILE: &str = "/etc/localtime";
 
-fn home(path: &str) -> String {
+/// The path on the Kindle of what lies in voyagex's home.
+pub fn home(path: &str) -> String {
     format!("{}/{path}", session::HOME)
 }
 
@@ -56,7 +57,11 @@ pub fn wifi(port: &mut Port, words: &[String]) -> io::Result<bool> {
         [verb, name @ ..] if verb == "add" && !name.is_empty() => {
             let ssid = name.join(" ");
             let passphrase = secret(&format!("passphrase of {ssid} (empty for an open network): "))?;
-            wpa::with(known, Network { ssid, passphrase })
+            let network = Network { ssid, passphrase };
+            if !network.can_be_joined() {
+                return Err(io::Error::other(wpa::NO_PASSPHRASE));
+            }
+            wpa::with(known, network)
         }
         [verb, name @ ..] if verb == "forget" && !name.is_empty() => wpa::without(known, &name.join(" ")),
         _ => return Ok(false),

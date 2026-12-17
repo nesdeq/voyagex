@@ -9,9 +9,9 @@ pub fn crc32(bytes: &[u8]) -> u32 {
 }
 
 /// The Adler-32 of zlib.
-pub fn adler32(bytes: &[u8]) -> u32 {
+pub fn adler32<'a>(bytes: impl IntoIterator<Item = &'a u8>) -> u32 {
     const MODULUS: u32 = 65521;
-    let (low, high) = bytes.iter().fold((1u32, 0u32), |(low, high), byte| {
+    let (low, high) = bytes.into_iter().fold((1u32, 0u32), |(low, high), byte| {
         let low = (low + u32::from(*byte)) % MODULUS;
         (low, (high + low) % MODULUS)
     });

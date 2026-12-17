@@ -7,14 +7,16 @@ use std::{io, ptr, slice};
 use voyagex_funcore::gfx::picture::Picture;
 use voyagex_funcore::gfx::{Geometry, Refresh, Waveform};
 
-use crate::sys;
+use crate::sys::{self, Request};
 
 const DEVICE: &str = "/dev/fb0";
 
-const FBIOGET_VSCREENINFO: u32 = 0x4600;
-const FBIOGET_FSCREENINFO: u32 = 0x4602;
-const MXCFB_SEND_UPDATE: u32 = sys::write_request::<Update>(b'F', 0x2E);
-const MXCFB_WAIT_FOR_UPDATE_COMPLETE: u32 = sys::write_read_request::<Marker>(b'F', 0x2F);
+// SAFETY: each structure is the one the kernel's header gives its request, its size checked below.
+const FBIOGET_VSCREENINFO: Request<VarScreenInfo> = unsafe { Request::new(0x4600) };
+const FBIOGET_FSCREENINFO: Request<FixScreenInfo> = unsafe { Request::new(0x4602) };
+const MXCFB_SEND_UPDATE: Request<Update> = unsafe { Request::new(sys::write_request::<Update>(b'F', 0x2E)) };
+const MXCFB_WAIT_FOR_UPDATE_COMPLETE: Request<Marker> =
+    unsafe { Request::new(sys::write_read_request::<Marker>(b'F', 0x2F)) };
 
 const WAVEFORM_MODE_DU: u32 = 0x1;
 const WAVEFORM_MODE_GC16: u32 = 0x2;
@@ -88,6 +90,7 @@ const _: () = assert!(size_of::<VarScreenInfo>() == 160);
 #[cfg(target_pointer_width = "32")]
 const _: () = assert!(size_of::<FixScreenInfo>() == 68);
 const _: () = assert!(size_of::<Update>() == 72);
+const _: () = assert!(size_of::<Marker>() == 8);
 
 pub struct Display {
     file: File,
@@ -102,9 +105,9 @@ impl Display {
         let path = Path::new(DEVICE);
         let file = OpenOptions::new().read(true).write(true).open(path).map_err(sys::at(path))?;
         let mut var = VarScreenInfo::default();
-        sys::ioctl(&file, FBIOGET_VSCREENINFO, &mut var).map_err(sys::at(path))?;
+        sys::ioctl(&file, &FBIOGET_VSCREENINFO, &mut var).map_err(sys::at(path))?;
         let mut fix = FixScreenInfo::default();
-        sys::ioctl(&file, FBIOGET_FSCREENINFO, &mut fix).map_err(sys::at(path))?;
+        sys::ioctl(&file, &FBIOGET_FSCREENINFO, &mut fix).map_err(sys::at(path))?;
         let mapped = fix.smem_len as usize;
         // SAFETY: a new shared mapping of the framebuffer's own length, at an address the kernel picks.
         let memory = unsafe {
@@ -166,9 +169,9 @@ impl Display {
             temp: TEMP_USE_AUTO,
             ..Update::default()
         };
-        sys::ioctl(&self.file, MXCFB_SEND_UPDATE, &mut update)?;
+        sys::ioctl(&self.file, &MXCFB_SEND_UPDATE, &mut update)?;
         let mut marker = Marker { update_marker: self.marker, ..Marker::default() };
-        sys::ioctl(&self.file, MXCFB_WAIT_FOR_UPDATE_COMPLETE, &mut marker)
+        sys::ioctl(&self.file, &MXCFB_WAIT_FOR_UPDATE_COMPLETE, &mut marker)
     }
 }
 

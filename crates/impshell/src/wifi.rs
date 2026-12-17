@@ -117,8 +117,8 @@ impl Drop for Control {
 
 /// Joins one of the networks that is in range and takes a lease; returns the address.
 pub fn join(networks: &[Network]) -> io::Result<String> {
-    if networks.is_empty() {
-        return Err(io::Error::other("no network is known"));
+    if !networks.iter().any(Network::can_be_joined) {
+        return Err(io::Error::other("no network is known that can be joined"));
     }
     Control::open(networks)?.message("no network took the Kindle in", wpa::is_joined)?;
 

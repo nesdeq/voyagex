@@ -1,5 +1,6 @@
 //! Renders the reader's screens in every theme into the directory named first, from the workspace's strikes, patterns and fixture articles.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::{env, fs};
 
@@ -113,17 +114,17 @@ struct Shell {
 }
 
 impl Shell {
-    /// Tells the interface what happened and does its steps as far as a host can.
-    fn feed(&mut self, happening: Happening) {
+    fn tell(&mut self, happening: Happening) -> Vec<Step> {
         let now = Now { wall: Stamp { seconds: MOMENT, micros: 0 }, up: 0 };
-        let mut steps = self.view.feed(happening, &now, &mut self.picture, &self.fonts);
-        steps.reverse();
-        while let Some(step) = steps.pop() {
+        self.view.feed(happening, &now, &mut self.picture, &self.fonts)
+    }
+
+    /// Tells the interface what happened and does its steps in the Kindle's order, as far as a host can.
+    fn feed(&mut self, happening: Happening) {
+        let mut steps = VecDeque::from(self.tell(happening));
+        while let Some(step) = steps.pop_front() {
             let next = match step {
-                Step::List => {
-                    let files = self.files.clone();
-                    self.view.feed(Happening::Listed(&files), &now, &mut self.picture, &self.fonts)
-                }
+                Step::List => self.tell(Happening::Listed(&self.files.clone())),
                 Step::Read(path) => {
                     // The fixtures hold a lead image as a fetch would get it; what a fetch keeps ready of it is made here.
                     let bytes = match path.strip_suffix(LEAD) {
@@ -132,26 +133,17 @@ impl Shell {
                             .and_then(|image| library::lead(&image, WIDTH)),
                         None => fs::read(Path::new(FIXTURES).join(&path)).ok(),
                     };
-                    let bytes = bytes.unwrap_or_default();
-                    self.view.feed(
-                        Happening::Loaded { path: &path, bytes: &bytes },
-                        &now,
-                        &mut self.picture,
-                        &self.fonts,
-                    )
+                    self.tell(Happening::Loaded { path: &path, bytes: &bytes.unwrap_or_default() })
                 }
-                Step::Suspend => self.view.feed(Happening::Refused, &now, &mut self.picture, &self.fonts),
-                Step::ReadSupply => {
-                    let supply = Happening::Supply { battery: BATTERY, cable: "0" };
-                    self.view.feed(supply, &now, &mut self.picture, &self.fonts)
-                }
+                Step::Suspend => self.tell(Happening::Refused),
+                Step::ReadSupply => self.tell(Happening::Supply { battery: BATTERY, cable: "0" }),
                 Step::ReadStorage => {
                     let (free, total) = STORAGE;
-                    self.view.feed(Happening::Storage { free, total }, &now, &mut self.picture, &self.fonts)
+                    self.tell(Happening::Storage { free, total })
                 }
                 Step::LoadFonts(theme, size) => {
                     self.fonts = strikes(theme, size);
-                    self.view.feed(Happening::FontsLoaded, &now, &mut self.picture, &self.fonts)
+                    self.tell(Happening::FontsLoaded)
                 }
                 Step::Log(line) => {
                     println!("  {line}");
@@ -159,7 +151,7 @@ impl Shell {
                 }
                 _ => Vec::new(),
             };
-            steps.extend(next.into_iter().rev());
+            steps.extend(next);
         }
     }
 

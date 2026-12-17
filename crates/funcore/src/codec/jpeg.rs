@@ -213,6 +213,8 @@ struct Frame {
     /// The units across and down.
     units: (usize, usize),
     coefficients: Vec<i16>,
+    /// The lowest bit a scan has brought of each coefficient, in the order they are coded; none where none has.
+    lowest: [Option<u32>; COEFFICIENTS],
 }
 
 impl Frame {
@@ -363,6 +365,13 @@ impl Scan<'_> {
 
     /// Reads the scan's data into the frame's coefficients; returns how many bytes of the data were read.
     fn read(&self, frame: &mut Frame, restart: usize, data: &[u8]) -> Result<usize, Flaw> {
+        // A scan is read only for new bits of the first component, so that no file of many scans asks for endless work.
+        let lowest = &mut frame.lowest[self.first..=self.last];
+        let is_new = lowest.iter().all(|lowest| lowest.is_none_or(|lowest| self.low < lowest));
+        if !is_new || self.parts.iter().all(|(index, _, _)| *index != 0) {
+            return Ok(0);
+        }
+        lowest.fill(Some(self.low));
         let mut bits = Bits { data, at: 0, hold: 0, count: 0 };
         let mut carried = Carried::default();
         let mut until_restart = restart;
@@ -376,11 +385,8 @@ impl Scan<'_> {
         };
         let stride = frame.stride();
         let mut aside = [0i16; COEFFICIENTS];
-        if let [(index, _, _)] = self.parts[..] {
+        if self.parts.len() == 1 {
             // A scan of one component codes its own blocks alone, without those that only fill up the last units.
-            if index != 0 {
-                return Ok(0);
-            }
             let across = frame.width.div_ceil(BLOCK);
             for row in 0..frame.height.div_ceil(BLOCK) {
                 for column in 0..across {
@@ -503,7 +509,8 @@ fn frame(body: &[u8], file_bytes: usize) -> Result<Frame, Flaw> {
     if blocks > file_bytes.saturating_mul(u8::BITS as usize) || blocks > HELD_MOST / size_of::<[i16; COEFFICIENTS]>() {
         return Err(Flaw);
     }
-    Ok(Frame { width, height, components, units, coefficients: vec![0; blocks * COEFFICIENTS] })
+    let (coefficients, lowest) = (vec![0; blocks * COEFFICIENTS], [None; COEFFICIENTS]);
+    Ok(Frame { width, height, components, units, coefficients, lowest })
 }
 
 /// Where the next marker stands in coded data, from a place on: an FF that neither a zero nor a restart follows.
@@ -705,6 +712,17 @@ mod tests {
         assert_eq!(decode(&vast, WIDTH), Err(Flaw), "nor are as many held of a file that is long enough for them");
         let filled = [&file[..2], &[MARKER, MARKER], &file[2..]].concat();
         assert_eq!(decode(&filled, WIDTH), decode(file, WIDTH), "bytes that fill up to a marker");
+    }
+
+    #[test]
+    fn scan_without_new_bits_is_passed_over() {
+        for (name, file, _) in PICTURES {
+            let scan = file.windows(2).position(|pair| pair == [MARKER, START_OF_SCAN]).expect("a scan");
+            let header = &file[scan..scan + 2 + usize::from(be16(file, scan + 2).expect("its header's length"))];
+            let (whole, end) = file.split_at(file.len() - 2);
+            let again = [whole, header, &[0x55; COEFFICIENTS], end].concat();
+            assert_eq!(decode(&again, WIDTH), decode(file, WIDTH), "{name}");
+        }
     }
 
     #[test]

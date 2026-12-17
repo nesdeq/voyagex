@@ -1,6 +1,5 @@
 use crate::format::markdown::Style;
 use crate::gfx::face::Face;
-use crate::ui::elements::Canvas;
 
 /// A face at a size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,7 +38,7 @@ pub struct Look {
     pub script: Type,
     /// What is kept in the lines it was written in, where the widest of them has up to 80, 64 and 48 columns.
     pub fixed: [Type; 3],
-    /// For a face with one cut alone, the pixels by which strong text is set a second time and emphasis is underlined; 0 where the cuts are real.
+    /// For a face drawn on squares, the pixels of one: strong text is set a second time so far beside, emphasis is underlined so thick, and `Chrome::Windows` is drawn in such squares; 0 for a face whose cuts are real.
     pub smear: i32,
     /// From one baseline of the text to the next.
     pub leading: i32,
@@ -57,8 +56,6 @@ pub struct Look {
     pub label: Type,
     pub masthead: Type,
     pub chrome: Chrome,
-    /// Paints the picture the Kindle sleeps with.
-    pub art: fn(&mut Canvas),
 }
 
 impl Look {

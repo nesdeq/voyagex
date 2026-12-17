@@ -9,19 +9,18 @@ const LEAST_BEFORE: usize = 2;
 const LEAST_AFTER: usize = 3;
 const EDGE: char = '.';
 
-/// Frank Liang's hyphenation patterns: for each run of letters the weights of the places between them.
+/// Frank Liang's hyphenation patterns: for each run of letters, in their order, the weights of the places between them.
 #[derive(Default)]
 pub struct Patterns {
-    weights: BTreeMap<String, Vec<u8>>,
+    weights: Vec<(String, Vec<u8>)>,
     /// Words whose breaks are given outright.
     exceptions: BTreeMap<String, Vec<usize>>,
-    longest: usize,
 }
 
 impl Patterns {
     /// Reads patterns like `.ach4` and exceptions like `as-so-ciate`, each one a line.
     pub fn parse(patterns: &str, exceptions: &str) -> Self {
-        let mut read = Self::default();
+        let (mut read, mut sorted) = (Self::default(), BTreeMap::new());
         for pattern in patterns.split_ascii_whitespace() {
             let letters: String = pattern.chars().filter(|character| !character.is_ascii_digit()).collect();
             let mut weights = vec![0u8; letters.chars().count() + 1];
@@ -32,9 +31,9 @@ impl Patterns {
                     None => place += 1,
                 }
             }
-            read.longest = read.longest.max(weights.len() - 1);
-            read.weights.insert(letters, weights);
+            sorted.insert(letters, weights);
         }
+        read.weights = sorted.into_iter().collect();
         for word in exceptions.split_ascii_whitespace() {
             let breaks =
                 word.split('-').scan(0, |at, part| Some(core::mem::replace(at, *at + part.len()) + part.len()));
@@ -45,8 +44,16 @@ impl Patterns {
         read
     }
 
-    /// The byte offsets in a word at which it may be broken with a hyphen.
+    /// The byte offsets in a word at which it may be broken with a hyphen; the marks before and after its letters are no part of it.
     pub fn breaks(&self, word: &str) -> Vec<usize> {
+        let is_mark = |character: char| !character.is_alphabetic();
+        let letters = word.trim_start_matches(is_mark);
+        let before = word.len() - letters.len();
+        self.within(letters.trim_end_matches(is_mark)).into_iter().map(|at| before + at).collect()
+    }
+
+    /// The same for a word that begins and ends with a letter.
+    fn within(&self, word: &str) -> Vec<usize> {
         let lower = word.to_lowercase();
         let count = lower.chars().count();
         if count < LEAST_BEFORE + LEAST_AFTER || !word.chars().all(char::is_alphabetic) || lower.len() != word.len() {
@@ -56,14 +63,17 @@ impl Patterns {
             return breaks.clone();
         }
         let edged = format!("{EDGE}{lower}{EDGE}");
-        let places: Vec<usize> = edged.char_indices().map(|(place, _)| place).chain([edged.len()]).collect();
-        let letters = count + 2;
-        let mut weights = vec![0u8; letters + 1];
-        for start in 0..letters {
-            for end in start + 1..=letters.min(start + self.longest) {
-                let run = &edged[places[start]..places[end]];
-                for (place, weight) in self.weights.get(run).into_iter().flatten().enumerate() {
-                    weights[start + place] = weights[start + place].max(*weight);
+        let mut weights = vec![0u8; count + 3];
+        for (start, (from, _)) in edged.char_indices().enumerate() {
+            // The patterns that begin as the word goes on from here, fewer with each byte.
+            let mut near = self.weights.as_slice();
+            for (at, byte) in edged.bytes().skip(from).enumerate() {
+                let next = |(pattern, _): &(String, Vec<u8>)| pattern.as_bytes().get(at).copied();
+                near = &near[near.partition_point(|pattern| next(pattern) < Some(byte))..];
+                near = &near[..near.partition_point(|pattern| next(pattern) == Some(byte))];
+                let Some((pattern, own)) = near.first() else { break };
+                if pattern.len() == at + 1 {
+                    weights[start..].iter_mut().zip(own).for_each(|(weight, own)| *weight = (*weight).max(*own));
                 }
             }
         }
@@ -104,5 +114,7 @@ mod tests {
         assert_eq!(hyphenated(&patterns, "abcd"), "abcd", "a word too short for both is not broken");
         assert_eq!(hyphenated(&patterns, "table"), "ta-ble", "an exception's own breaks");
         assert_eq!(hyphenated(&patterns, "ab3def"), "ab3def", "a word with a digit is left whole");
+        assert_eq!(hyphenated(&patterns, "\u{201C}Table,\u{201D}"), "\u{201C}Ta-ble,\u{201D}", "marks are no letters");
+        assert_eq!(hyphenated(&patterns, "(abcd)"), "(abcd)", "nor do they count as such");
     }
 }

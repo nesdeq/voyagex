@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 use crate::domain::settings::{SIZES, Theme};
 use crate::gfx::face::{Face, MEDIUM, SCRIPT_PERCENT, TEXT_POINTS, pixels};
 use crate::gfx::{BLACK, WHITE};
+use crate::ui::elements::Canvas;
 use crate::ui::look::{Chrome, Look, Type};
 
 /// The faces of the Mac's text, labels, titles and headlines at each text size, and the pixels one square of the text takes: a face of squares is set only where a square is whole pixels.
@@ -67,7 +68,6 @@ pub fn look(theme: Theme, size: usize) -> Look {
             label: scaled(Face::Literata, 8),
             masthead: Type { face: Face::LiterataItalic, em: pixels(14) },
             chrome: Chrome::Bare,
-            art: art::book,
         },
         Theme::Newspaper => Look {
             ink: BLACK,
@@ -90,7 +90,6 @@ pub fn look(theme: Theme, size: usize) -> Look {
             label: scaled(Face::Newsreader, 8),
             masthead: Type { face: Face::Fraktur, em: pixels(28) },
             chrome: Chrome::Ruled,
-            art: art::newspaper,
         },
         Theme::Terminal => Look {
             ink: BLACK,
@@ -113,7 +112,6 @@ pub fn look(theme: Theme, size: usize) -> Look {
             label: scaled(Face::PlexMono, 8),
             masthead: Type { face: Face::PlexMonoBold, em: pixels(10) },
             chrome: Chrome::Inverse,
-            art: art::terminal,
         },
         Theme::Mac => {
             let (text, label, title, headline, square) = MAC[size];
@@ -139,9 +137,9 @@ pub fn look(theme: Theme, size: usize) -> Look {
                 headline,
                 title,
                 label,
-                masthead: jersey(3),
+                // The menu bar over the window has the paper's name, as large as the window's title.
+                masthead: title,
                 chrome: Chrome::Windows,
-                art: art::mac,
             }
         }
         Theme::Swiss => Look {
@@ -165,7 +163,6 @@ pub fn look(theme: Theme, size: usize) -> Look {
             label: scaled(Face::Inter, 7),
             masthead: Type { face: Face::InterBlack, em: pixels(24) },
             chrome: Chrome::Poster,
-            art: art::swiss,
         },
         Theme::Deco => Look {
             ink: BLACK,
@@ -188,7 +185,6 @@ pub fn look(theme: Theme, size: usize) -> Look {
             label: scaled(Face::Jost, 8),
             masthead: Type { face: Face::Limelight, em: pixels(20) },
             chrome: Chrome::Gilded,
-            art: art::deco,
         },
         Theme::Comic => Look {
             ink: BLACK,
@@ -211,9 +207,22 @@ pub fn look(theme: Theme, size: usize) -> Look {
             label: scaled(Face::Balsamiq, 7),
             masthead: Type { face: Face::Bangers, em: pixels(20) },
             chrome: Chrome::Panels,
-            art: art::comic,
         },
     }
+}
+
+/// Paints the picture the Kindle sleeps with, on a canvas in the theme's look.
+pub fn paint_art(theme: Theme, canvas: &mut Canvas) {
+    let paint = match theme {
+        Theme::Book => art::book,
+        Theme::Newspaper => art::newspaper,
+        Theme::Terminal => art::terminal,
+        Theme::Mac => art::mac,
+        Theme::Swiss => art::swiss,
+        Theme::Deco => art::deco,
+        Theme::Comic => art::comic,
+    };
+    paint(canvas);
 }
 
 /// Every face and size a theme sets something in at a text size.

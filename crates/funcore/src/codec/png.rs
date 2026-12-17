@@ -18,40 +18,61 @@ const PASSES: [(usize, usize, usize, usize); 7] =
     [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)];
 /// The filter byte of a row that is kept as it is.
 const NO_FILTER: u8 = 0;
-/// The most bytes a stored DEFLATE block holds.
+/// The most bytes a stored DEFLATE block holds, and those that stand before them.
 const STORED_MOST: usize = 0xFFFF;
+const STORED_HEAD: usize = 5;
+/// The bytes of a file but its stored blocks: the signature, the frames of three chunks, the header, and zlib's own.
+const AROUND: usize = SIGNATURE.len() + 3 * 12 + 13 + 6;
+/// The longest side that is read, as long as a JPEG's may be.
+const SIDE_MOST: usize = u16::MAX as usize;
 
 /// A PNG file of a gray picture, one byte a pixel, its data stored without compression.
 pub fn encode(width: usize, height: usize, pixels: &[u8]) -> Vec<u8> {
-    let mut rows = Vec::with_capacity((width + 1) * height);
-    for row in pixels.chunks(width).take(height) {
-        rows.push(NO_FILTER);
-        rows.extend_from_slice(row);
-    }
-    let mut data = Vec::from([0x78, 0x01]);
-    let mut blocks = rows.chunks(STORED_MOST).peekable();
-    while let Some(block) = blocks.next() {
-        data.push(u8::from(blocks.peek().is_none()));
-        data.extend_from_slice(&(block.len() as u16).to_le_bytes());
-        data.extend_from_slice(&(!(block.len() as u16)).to_le_bytes());
-        data.extend_from_slice(block);
-    }
-    data.extend_from_slice(&adler32(&rows).to_be_bytes());
-
-    let mut header = Vec::new();
-    header.extend_from_slice(&(width as u32).to_be_bytes());
-    header.extend_from_slice(&(height as u32).to_be_bytes());
-    header.extend_from_slice(&[BITS_PER_SAMPLE, GRAYSCALE, 0, 0, 0]);
-
-    let mut file = Vec::from(SIGNATURE);
-    for (kind, body) in [(b"IHDR", header.as_slice()), (b"IDAT", data.as_slice()), (b"IEND", &[])] {
-        file.extend_from_slice(&(body.len() as u32).to_be_bytes());
-        let start = file.len();
-        file.extend_from_slice(kind);
-        file.extend_from_slice(body);
-        file.extend_from_slice(&crc32(&file[start..]).to_be_bytes());
-    }
+    let rows = || pixels.chunks(width).take(height);
+    let mut left: usize = rows().map(|row| 1 + row.len()).sum();
+    // A picture may be as large as memory bears it twice, so the file is made in one piece.
+    let mut file = Vec::with_capacity(AROUND + left + left.div_ceil(STORED_MOST) * STORED_HEAD);
+    file.extend_from_slice(&SIGNATURE);
+    chunk(&mut file, b"IHDR", |file| {
+        file.extend_from_slice(&(width as u32).to_be_bytes());
+        file.extend_from_slice(&(height as u32).to_be_bytes());
+        file.extend_from_slice(&[BITS_PER_SAMPLE, GRAYSCALE, 0, 0, 0]);
+    });
+    chunk(&mut file, b"IDAT", |file| {
+        file.extend_from_slice(&[0x78, 0x01]);
+        let mut room = 0;
+        for mut part in rows().flat_map(|row| [&[NO_FILTER], row]) {
+            while !part.is_empty() {
+                if room == 0 {
+                    room = left.min(STORED_MOST);
+                    left -= room;
+                    file.push(u8::from(left == 0));
+                    file.extend_from_slice(&(room as u16).to_le_bytes());
+                    file.extend_from_slice(&(!(room as u16)).to_le_bytes());
+                }
+                let (now, later) = part.split_at(part.len().min(room));
+                file.extend_from_slice(now);
+                room -= now.len();
+                part = later;
+            }
+        }
+        let sum = adler32(rows().flat_map(|row| [NO_FILTER].iter().chain(row)));
+        file.extend_from_slice(&sum.to_be_bytes());
+    });
+    chunk(&mut file, b"IEND", |_| {});
     file
+}
+
+/// Adds a chunk to a file, whose body is written in its place.
+fn chunk(file: &mut Vec<u8>, kind: &[u8; 4], body: impl FnOnce(&mut Vec<u8>)) {
+    let start = file.len();
+    file.extend_from_slice(&[0; 4]);
+    file.extend_from_slice(kind);
+    body(file);
+    let length = (file.len() - start - 8) as u32;
+    file[start..start + 4].copy_from_slice(&length.to_be_bytes());
+    let sum = crc32(&file[start + 4..]);
+    file.extend_from_slice(&sum.to_be_bytes());
 }
 
 /// The light of a colour: the weights of JPEG's own (ITU-R BT.601), so that a picture is as gray from either kind of file.
@@ -121,6 +142,9 @@ pub fn decode(file: &[u8]) -> Result<(usize, usize, Vec<u8>), Flaw> {
     let header = header.ok_or(Flaw)?;
     let &[_, _, _, _, _, _, _, _, depth, kind, 0, 0, interlace] = header else { return Err(Flaw) };
     let (width, height) = (be32(header, 0).ok_or(Flaw)? as usize, be32(header, 4).ok_or(Flaw)? as usize);
+    if width.max(height) > SIDE_MOST {
+        return Err(Flaw);
+    }
     let count = width.checked_mul(height).filter(|count| (1..=HELD_MOST).contains(count)).ok_or(Flaw)?;
     let depth = usize::from(depth);
     let samples = match (kind, depth) {
@@ -261,6 +285,9 @@ mod tests {
         assert_eq!(decode(&vast), Err(Flaw), "a header that claims more pixels than are held");
         vast[16..24].copy_from_slice(&[0, 0, 0, 9, 0, 0, 0, 8]);
         assert_eq!(decode(&vast), Err(Flaw), "a header that claims more rows than the file holds");
+        let long = |height: usize| encode(1, height, &vec![0; height]);
+        assert!(decode(&long(SIDE_MOST)).is_ok(), "a side as long as any");
+        assert_eq!(decode(&long(SIDE_MOST + 1)), Err(Flaw), "a side longer than a scale is reckoned for");
         for (_, file, _) in PICTURES {
             let mut bent = file.to_vec();
             for at in 8..file.len() {

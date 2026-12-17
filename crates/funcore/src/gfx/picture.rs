@@ -165,6 +165,10 @@ mod tests {
             [[255, 255, 255, 255], [255, 255, 0, 0], [255, 255, 0, 0]],
             "only what lies inside is painted"
         );
+        let (painted, beside) = (picture.clone(), Rect { left: 9, top: 0, width: 2, height: 3 });
+        picture.fill(&beside, BLACK);
+        picture.draw(9, 0, &Picture::new(2, 3, BLACK));
+        assert!(picture == painted && picture.rows(&beside).next().is_none(), "nothing of what lies beside it");
     }
 
     #[test]

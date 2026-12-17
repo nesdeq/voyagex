@@ -2,11 +2,12 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::Cell;
 use core::ops::Range;
 
 use crate::codec::{base64, jpeg, png};
 use crate::format::html::{self, Token};
-use crate::gfx::outline::{self, Cap, Cover, Join, Line, Map, Pen, Point, root};
+use crate::gfx::outline::{self, Cap, Cover, FAR, Join, Line, Map, Pen, Point, root};
 use crate::gfx::picture::Picture;
 use crate::gfx::scale::scale;
 use crate::gfx::{BLACK, Rect, WHITE};
@@ -20,6 +21,9 @@ const PATTERNS: [&str; 3] = ["defs", "pattern", "symbol"];
 const POINT: f32 = 4.0 / 3.0;
 /// No panel is this many times as high as it is wide, and no drawing is made higher.
 const TALLEST: usize = 2;
+/// How many times its file's bytes a drawing is followed through as its elements use one another, and the bytes it always is: the limits of the expat library.
+const GROWTH: usize = 100;
+const GROWTH_LEAST: usize = 8 << 20;
 const DATA: &str = ";base64,";
 
 /// How many ems the lines of a paper stand apart: LaTeX sets letters of ten points twelve points apart.
@@ -38,8 +42,26 @@ struct Style {
     fill_opacity: f32,
     stroke_opacity: f32,
     opacity: f32,
+    /// Whether an area that counts twice is left out, where it is filled and where it clips.
     is_even_odd: bool,
+    clips_even_odd: bool,
     pen: Pen,
+}
+
+impl Default for Style {
+    fn default() -> Self {
+        Self {
+            colour: BLACK,
+            fill: Some(BLACK),
+            stroke: None,
+            fill_opacity: 1.0,
+            stroke_opacity: 1.0,
+            opacity: 1.0,
+            is_even_odd: false,
+            clips_even_odd: false,
+            pen: Pen { width: 1.0, miter: 4.0, ..Pen::default() },
+        }
+    }
 }
 
 /// Where is drawn: no further than an area, and in it as far as a mask lets each pixel through.
@@ -59,6 +81,9 @@ struct Drawing<'a> {
     /// The size of the picture.
     size: (usize, usize),
     setter: Setter<'a>,
+    /// How many elements are being drawn within one another, and the bytes of elements that are still followed.
+    depth: Cell<usize>,
+    unspent: Cell<usize>,
 }
 
 /// The size of the plane a drawing lies in, with its corner.
@@ -96,21 +121,12 @@ pub fn paint(file: &str, width: usize, setter: Setter) -> Option<Picture> {
     let pixels = |length: f32| (outline::floor(length * growth + 0.5).max(1)) as usize;
     let size = (pixels(wide), pixels(high));
     let (ends, names) = places(&tokens);
-    let drawing = Drawing { tokens, ends, names, size, setter };
+    let unspent = Cell::new(file.len().saturating_mul(GROWTH).max(GROWTH_LEAST));
+    let drawing = Drawing { tokens, ends, names, size, setter, depth: Cell::new(0), unspent };
     let map = Map::scaled(growth, growth).after(&Map::moved(-left, -top));
     let mut picture = Picture::new(size.0, size.1, WHITE);
     let clip = Clip { area: picture.area(), mask: None };
-    let style = Style {
-        colour: BLACK,
-        fill: Some(BLACK),
-        stroke: None,
-        fill_opacity: 1.0,
-        stroke_opacity: 1.0,
-        opacity: 1.0,
-        is_even_odd: false,
-        pen: Pen { width: 1.0, miter: 4.0, ..Pen::default() },
-    };
-    drawing.walk(start + 1..drawing.ends[start], &style, &map, &clip, &mut picture);
+    drawing.walk(start + 1..drawing.ends[start], &Style::default(), &map, &clip, &mut picture);
     Some(picture)
 }
 
@@ -152,10 +168,11 @@ fn numbers_of(text: &str) -> Vec<f32> {
 /// A length in pixels; one in points is told by its ending.
 fn length(text: &str) -> Option<f32> {
     let text = text.trim();
-    match text.strip_suffix("pt") {
+    let length = match text.strip_suffix("pt") {
         Some(points) => points.parse::<f32>().ok().map(|points| points * POINT),
         None => text.strip_suffix("px").unwrap_or(text).parse().ok(),
-    }
+    };
+    length.filter(|length| length.is_finite())
 }
 
 /// The gray of a colour; none for no paint, and for a run of colours, which is not drawn.
@@ -225,7 +242,8 @@ impl Style {
             "fill-opacity" => self.fill_opacity = number().unwrap_or(1.0),
             "stroke-opacity" => self.stroke_opacity = number().unwrap_or(1.0),
             "opacity" => self.opacity *= number().unwrap_or(1.0),
-            "fill-rule" | "clip-rule" => self.is_even_odd = value == "evenodd",
+            "fill-rule" => self.is_even_odd = value == "evenodd",
+            "clip-rule" => self.clips_even_odd = value == "evenodd",
             "stroke-width" => self.pen.width = number().unwrap_or(self.pen.width),
             "stroke-miterlimit" => self.pen.miter = number().unwrap_or(self.pen.miter),
             "stroke-dasharray" => self.pen.dashes = numbers_of(value),
@@ -252,7 +270,7 @@ impl Style {
         let mut style = self.clone();
         html::pairs(attributes).for_each(|(key, value)| style.set(key, value));
         let own = attribute(attributes, "style").unwrap_or_default();
-        own.split(';').filter_map(|rule| rule.split_once(':')).for_each(|(key, value)| style.set(key, value));
+        html::declarations(own).for_each(|(key, value)| style.set(key, value));
         style
     }
 }
@@ -288,10 +306,24 @@ impl Drawing<'_> {
     fn walk(&self, range: Range<usize>, style: &Style, map: &Map, clip: &Clip, picture: &mut Picture) {
         let mut at = range.start;
         while at < range.end {
-            if let Token::Open { name, attributes } = self.tokens[at] {
-                self.element(at, name, attributes, (style, map, clip), picture);
-            }
+            self.element(at, (style, map, clip), picture);
             at = self.ends[at];
+        }
+    }
+
+    /// Takes an element's bytes off those that are still followed; nothing once they are spent.
+    fn spend(&self, name: &str, attributes: &str) -> Option<()> {
+        self.unspent.set(self.unspent.get().checked_sub(name.len() + attributes.len())?);
+        Some(())
+    }
+
+    /// Draws the element whose opening tag stands at a place, where it lies no deeper than elements are followed.
+    fn element(&self, at: usize, within: (&Style, &Map, &Clip), picture: &mut Picture) {
+        let (Token::Open { name, attributes }, depth) = (self.tokens[at], self.depth.get()) else { return };
+        if depth < html::DEEPEST && self.spend(name, attributes).is_some() {
+            self.depth.set(depth + 1);
+            self.draw(at, name, attributes, within, picture);
+            self.depth.set(depth);
         }
     }
 
@@ -301,7 +333,7 @@ impl Drawing<'_> {
         self.names.iter().find(|(known, at)| *known == name && self.ends[*at] <= before).map(|(_, at)| *at)
     }
 
-    fn element(
+    fn draw(
         &self,
         at: usize,
         name: &str,
@@ -331,11 +363,9 @@ impl Drawing<'_> {
             "path" | "rect" => shape(&outlines(name, attributes, &map), &style, &map, &clip, picture),
             "use" => {
                 let target = value("xlink:href").or_else(|| value("href")).and_then(|name| self.named(name, at));
-                if let Some(target) = target
-                    && let Token::Open { name, attributes } = self.tokens[target]
-                {
+                if let Some(target) = target {
                     let map = map.after(&Map::moved(number("x"), number("y")));
-                    self.element(target, name, attributes, (&style, &map, &clip), picture);
+                    self.element(target, (&style, &map, &clip), picture);
                 }
             }
             "image" => {
@@ -363,13 +393,16 @@ impl Drawing<'_> {
     fn clipped(&self, at: usize, map: &Map, clip: &Clip) -> Clip {
         let Token::Open { attributes, .. } = self.tokens[at] else { return clip.clone() };
         let map = map.after(&attribute(attributes, "transform").map_or(Map::SAME, transform));
+        let style = Style::default().within(attributes);
         let (mut lines, mut is_even_odd) = (Vec::new(), false);
         let mut next = at + 1;
         while next < self.ends[at] {
-            if let Token::Open { name, attributes } = self.tokens[next] {
+            if let Token::Open { name, attributes } = self.tokens[next]
+                && self.spend(name, attributes).is_some()
+            {
                 let map = map.after(&attribute(attributes, "transform").map_or(Map::SAME, transform));
                 lines.extend(outlines(name, attributes, &map));
-                is_even_odd |= attribute(attributes, "clip-rule") == Some("evenodd");
+                is_even_odd |= style.within(attributes).clips_even_odd;
             }
             next = self.ends[next];
         }
@@ -469,7 +502,7 @@ fn shape(lines: &[Line], style: &Style, map: &Map, clip: &Clip, picture: &mut Pi
         // A line thinner than a pixel would fade on the panel.
         let growth = map.scale();
         let pen = Pen {
-            width: (style.pen.width * growth).max(1.0),
+            width: (style.pen.width * growth).clamp(1.0, FAR),
             dashes: style.pen.dashes.iter().map(|dash| dash * growth).collect(),
             ..style.pen.clone()
         };
@@ -492,7 +525,7 @@ fn outlines(name: &str, attributes: &str, map: &Map) -> Vec<Line> {
             let (left, top) = (number("x"), number("y"));
             let (right, bottom) = (left + number("width"), top + number("height"));
             let corners = [(left, top), (right, top), (right, bottom), (left, bottom)];
-            vec![Line { points: corners.map(|corner| map.at(corner)).into(), is_closed: true }]
+            vec![Line { points: corners.map(|corner| map.seen(corner)).into(), is_closed: true }]
         }
         _ => Vec::new(),
     }
@@ -591,6 +624,33 @@ mod tests {
         let slanted = of("clip-path=\"url(#t)\"");
         assert_eq!((slanted[0][0], slanted[3][7]), (0, 255), "by any outline");
         assert_eq!(of("mask=\"url(#m)\"").iter().map(|row| row[0]).collect::<Vec<_>>(), [0, 0, 255, 255]);
+        let ring = "d=\"M0 0H8V4H0ZM2 0H6V4H2Z\"";
+        let filled = drawn(&format!("<path fill-rule=\"nonzero\" clip-rule=\"evenodd\" {ring}/>"), &none);
+        assert_eq!(filled[0], [0; 8], "the rule of a clip is not that of an area that is filled");
+        let clipped = format!("<clipPath id=\"r\" style=\"clip-rule: evenodd\"><path {ring}/></clipPath>");
+        let clipped = drawn(&format!("{clipped}<g clip-path=\"url(#r)\">{all}</g>"), &none);
+        assert_eq!(clipped[0], [0, 0, 255, 255, 255, 255, 0, 0], "and holds for all that is in it");
+    }
+
+    #[test]
+    fn hostile_drawings_end() {
+        let rect = |attributes: &str| {
+            drawn(&format!("<rect width=\"1e30\" height=\"4\" stroke=\"#000\" {attributes}/>"), &none)[3][7]
+        };
+        let round = "stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-width";
+        for odd in ["1e30", "NaN", "1e39"] {
+            rect(&format!(
+                "stroke-dasharray=\"2\" {round}=\"{odd}\" transform=\"matrix({odd},{odd},{odd},{odd},0,0)\""
+            ));
+        }
+        assert_eq!(rect(&format!("{round}=\"1e30\"")), 0, "a pen wider than all there is");
+        let doubled = |at: usize| format!("<g id=\"a{}\"><use href=\"#a{at}\"/><use href=\"#a{at}\"/></g>", at + 1);
+        let levels: String = (0..60).map(doubled).collect();
+        let long = "0".repeat(GROWTH_LEAST / 1000);
+        let used = format!("<defs><path id=\"a0\" class=\"{long}\"/>{levels}</defs><use href=\"#a60\"/>");
+        drawn(&used, &none);
+        let deep = 2 * html::DEEPEST;
+        drawn(&["<g>".repeat(deep), "</g>".repeat(deep)].concat(), &none);
     }
 
     #[test]

@@ -27,6 +27,8 @@ const OWN: [(&str, &str); 5] = [
     ("Accept-Encoding", "gzip"),
     ("Connection", "close"),
 ];
+/// The status of an answer that holds what was asked for.
+pub const OK: u16 = 200;
 /// The statuses that send the client to another address.
 const REDIRECTS: [u16; 5] = [301, 302, 303, 307, 308];
 /// An answer of this many bytes or more, as it is sent or unpacked, is no page and no picture: a fourteenth of the Kindle's free memory, for a link may lead to anything.
@@ -104,6 +106,14 @@ impl Url {
         site(&self.host)
     }
 
+    /// The host with the port, where that is not the scheme's own.
+    fn authority(&self) -> Cow<'_, str> {
+        match self.port == if self.is_secure { SECURE_PORT } else { PLAIN_PORT } {
+            true => Cow::Borrowed(&self.host),
+            false => Cow::Owned(format!("{}:{}", self.host, self.port)),
+        }
+    }
+
     /// What tells the page from every other: its address without the scheme, the `www.`, a closing slash and the trackers.
     pub fn key(&self) -> String {
         let (path, query) = self.path.split_once('?').unwrap_or((&self.path, ""));
@@ -115,17 +125,13 @@ impl Url {
 
 impl fmt::Display for Url {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (scheme, usual) = if self.is_secure { (SECURE, SECURE_PORT) } else { (PLAIN, PLAIN_PORT) };
-        match self.port == usual {
-            true => write!(f, "{scheme}{}{}", self.host, self.path),
-            false => write!(f, "{scheme}{}:{}{}", self.host, self.port, self.path),
-        }
+        write!(f, "{}{}{}", if self.is_secure { SECURE } else { PLAIN }, self.authority(), self.path)
     }
 }
 
 /// The bytes of a request of one connection: the method's line, the headers every request carries, the given ones, and the body with its type.
 pub fn request(method: &str, url: &Url, headers: &[(&str, &str)], body: Option<(&str, &[u8])>) -> Vec<u8> {
-    let mut text = format!("{method} {} HTTP/1.1{LINE_END}Host: {}{LINE_END}", url.path, url.host);
+    let mut text = format!("{method} {} HTTP/1.1{LINE_END}Host: {}{LINE_END}", url.path, url.authority());
     let is_given = |name: &str| headers.iter().any(|(given, _)| given.eq_ignore_ascii_case(name));
     for (name, value) in OWN.iter().filter(|(name, _)| !is_given(name)).chain(headers) {
         text += &format!("{name}: {value}{LINE_END}");
@@ -252,6 +258,9 @@ mod tests {
         let own: String = OWN.iter().map(|(name, value)| format!("{name}: {value}\r\n")).collect();
         let expected = format!("GET /a HTTP/1.1\r\nHost: example.org\r\n{own}If-None-Match: \"x\"\r\n\r\n");
         assert_eq!(get, expected, "the line, the host, the headers of every request, then the given one");
+        let odd = Url::parse("https://example.org:8443/a").expect("an address");
+        let odd = String::from_utf8(request("GET", &odd, &[], None)).expect("text");
+        assert!(odd.contains("\r\nHost: example.org:8443\r\n"), "a port of its own is named: {odd}");
         let post =
             String::from_utf8(request("POST", &url, &[("User-Agent", "other")], Some(("application/json", b"{}"))))
                 .expect("text");

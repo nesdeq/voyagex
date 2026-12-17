@@ -3,7 +3,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::format::markdown::Style;
-use crate::gfx::face::{Face, Fonts, LOWER, RAISE};
+use crate::gfx::face::{Fonts, LOWER, RAISE};
 use crate::gfx::font::{PIXEL, Strike};
 use crate::gfx::picture::Picture;
 use crate::gfx::{Rect, drawing};
@@ -25,6 +25,8 @@ const STEP: i32 = PAD;
 const DOTS: i32 = PAD;
 const DOT: i32 = 5;
 const ELLIPSIS: char = '\u{2026}';
+/// The paper's name, as its front page and the sleep screens have it.
+pub const NAME: &str = "Voyagex";
 /// What stands between two facts of a line.
 pub const BETWEEN: &str = " \u{B7} ";
 /// What a tap on the header of every screen opens, and what those at the left of its foot do.
@@ -47,6 +49,14 @@ pub struct Framed {
     pub content: Rect,
     pub wide: Rect,
     pub taps: Taps,
+    number: Number,
+}
+
+/// Where the number of the page that is shown stands at the foot: in the middle of this area's width, on a baseline, in a gray.
+struct Number {
+    area: Rect,
+    baseline: i32,
+    ink: u8,
 }
 
 /// What of a screen's chrome a finger meets.
@@ -91,25 +101,15 @@ impl Taps {
 /// What stands at a screen's foot.
 #[derive(Clone, Copy, Debug)]
 pub enum Foot<'a> {
-    /// The ways back and home, the page that is shown, and up to two words for what the screen does.
-    Back { turn: &'a str, actions: [&'a str; 2] },
-    /// The front page's two sections, the one at this place open, and the page that is shown between them.
-    Sections { names: [&'a str; 2], open: usize, turn: &'a str },
+    /// The ways back and home, and up to two words for what the screen does.
+    Back { actions: [&'a str; 2] },
+    /// The front page's two sections, the one at this place open.
+    Sections { names: [&'a str; 2], open: usize },
 }
 
 impl Default for Foot<'_> {
     fn default() -> Self {
-        Self::Back { turn: "", actions: [""; 2] }
-    }
-}
-
-impl<'a> Foot<'a> {
-    /// The same with the number of the page that is shown.
-    pub fn at(self, turn: &'a str) -> Self {
-        match self {
-            Self::Back { actions, .. } => Self::Back { turn, actions },
-            Self::Sections { names, open, .. } => Self::Sections { names, open, turn },
-        }
+        Self::Back { actions: [""; 2] }
     }
 }
 
@@ -148,10 +148,9 @@ impl Canvas<'_> {
         whole(self.measure(kind, text))
     }
 
-    /// From a baseline up to the top of the tallest letters, and from one baseline to the next: alike for every face, as the faces' own measures of them lie far apart.
+    /// From a baseline up to the top of the tallest letters, and from one baseline to the next.
     pub fn ascent(&self, kind: Type) -> i32 {
-        // Jersey's letters fill half of its em.
-        i32::from(kind.em) * if kind.face == Face::Jersey10 { 4 } else { 5 } / 5
+        i32::from(kind.em) * kind.face.ascent_fifths() / 5
     }
 
     pub fn line(&self, kind: Type) -> i32 {
@@ -261,9 +260,10 @@ impl Canvas<'_> {
         lines
     }
 
-    /// The text in lines of the width, word by word, the last of at most `most` lines cut where it is too long.
+    /// The text in lines of the width, word by word; a word wider than a line is cut, as is the last of at most `most` lines where it is too long.
     pub fn wrapped(&self, kind: Type, text: &str, width: i32, most: usize) -> Vec<String> {
-        let mut lines = self.joined(kind, text.split_ascii_whitespace(), " ", (width, most), String::from);
+        let words = text.split_ascii_whitespace();
+        let mut lines = self.joined(kind, words, " ", (width, most), |word| self.fitted(kind, word, width));
         if let Some(last) = lines.last_mut() {
             *last = self.fitted(kind, last, width);
         }
@@ -360,11 +360,12 @@ impl Canvas<'_> {
         let mut back = heights;
         back.reverse();
         let path = [side(stem - swell, heights, [top, bottom]), side(stem + swell, back, [bottom, top])].concat();
+        // No drawing is made more than twice as high as it is wide.
+        let width = BRACKET.max((area.height + 1) / 2);
         let file = format!(
-            "<svg viewBox=\"0 0 {} {height}\"><path d=\"M{right} {top}{path}Z\" stroke=\"black\" stroke-width=\"{HAIRLINE}\"/></svg>",
-            area.width
+            "<svg viewBox=\"0 0 {width} {height}\"><path d=\"M{right} {top}{path}Z\" stroke=\"black\" stroke-width=\"{HAIRLINE}\"/></svg>",
         );
-        if let Some(drawn) = drawing::paint(&file, area.width as usize, &|_, _, _| None) {
+        if let Some(drawn) = drawing::paint(&file, width as usize, &|_, _, _| None) {
             self.picture.draw(area.left, area.top, &drawn);
         }
     }
@@ -433,13 +434,7 @@ impl Canvas<'_> {
 
     /// A box to tap, its word in the middle.
     pub fn button(&mut self, area: &Rect, kind: Type, word: &str) {
-        let look = self.look;
-        let inner = Rect {
-            left: area.left + PAD / 2,
-            top: area.top + PAD / 2,
-            width: area.width - PAD,
-            height: area.height - PAD,
-        };
+        let (look, inner) = (self.look, area.inset(PAD / 2));
         let (ink, ground) = match look.chrome {
             Chrome::Inverse => (look.ground, look.ink),
             _ => (look.ink, look.ground),
@@ -451,13 +446,7 @@ impl Canvas<'_> {
             _ => self.picture.frame(&inner, RULE / 2, look.ink),
         }
         if look.chrome == Chrome::Gilded {
-            let within = Rect {
-                left: inner.left + RULE,
-                top: inner.top + RULE,
-                width: inner.width - 2 * RULE,
-                height: inner.height - 2 * RULE,
-            };
-            self.picture.frame(&within, HAIRLINE, look.ink);
+            self.picture.frame(&inner.inset(RULE), HAIRLINE, look.ink);
         }
         if look.chrome == Chrome::Windows {
             // A rounded button: its corners are taken off.
@@ -565,7 +554,7 @@ impl Canvas<'_> {
         let label = look.label;
         let (label_line, label_ascent) = (self.line(label), self.ascent(label));
         let column = Rect { left: look.margin, top: 0, width: area.width - 2 * look.margin, height: area.height };
-        // A window stands in from the panel's edge by half a margin, and its content from the window's by as much.
+        // A window stands in from the panel's edge by half a margin, and its content from the window's by a whole one.
         let inset = if look.chrome == Chrome::Windows { look.margin / 2 } else { 0 };
         let inner = Rect { left: column.left + inset, width: column.width - 2 * inset, ..column };
         // What a frame around the page takes above and below, and at its sides.
@@ -682,7 +671,7 @@ impl Canvas<'_> {
                 self.picture.fill(&menu, look.ground);
                 self.picture.fill(&Rect { top: menu.bottom(), height: square, ..area }, look.ink);
                 let menu_baseline = menu.top + PAD / 2 + self.ascent(look.title);
-                self.text(look.title, look.margin, menu_baseline, "Voyagex");
+                self.text(look.title, look.margin, menu_baseline, NAME);
                 self.flush_right(label, area.width - look.margin, menu_baseline, &note);
 
                 let bar = Rect { height: TARGET, ..window };
@@ -722,16 +711,16 @@ impl Canvas<'_> {
             status[0] = if is_masthead { masthead } else { Rect { left, top: 0, width, height: header.max(TARGET) } };
         }
         let mut taps = Taps { top: header, status, ..Taps::default() };
+        let ink = if look.chrome == Chrome::Inverse { look.ground } else { look.ink };
+        // The last line of the foot, which the page's number stands on.
+        let baseline = floor.top + foot_height - PAD - label_line + label_ascent;
+        let number = Number { area: if is_front { floor } else { inner }, baseline, ink };
         match frame.foot {
-            Foot::Back { turn, actions } => {
-                let baseline = floor.top + PAD + label_ascent;
-                let ink = if look.chrome == Chrome::Inverse { look.ground } else { look.ink };
-                // The ways back and home at the column's left edge, the page in its middle, what the screen does at its right edge.
-                let [back, home, middle] = [BACK, HOME, turn].map(|word| self.width(label, word));
+            Foot::Back { actions } => {
+                // The ways back and home at the column's left edge, what the screen does at its right edge.
+                let [back, home] = [BACK, HOME].map(|word| self.width(label, word));
                 let home_left = inner.left + back + TARGET / 2;
-                for (word, left) in
-                    [(BACK, inner.left), (HOME, home_left), (turn, inner.left + (inner.width - middle) / 2)]
-                {
+                for (word, left) in [(BACK, inner.left), (HOME, home_left)] {
                     self.text_in(label, left, baseline, word, ink);
                 }
                 // A finger has half of what lies between two words, and at the edges all there is.
@@ -741,9 +730,9 @@ impl Canvas<'_> {
                 taps.home = Rect { left: between, width: (home + TARGET / 2).max(TARGET), ..reach };
                 taps.actions = self.words(actions, inner.right(), baseline, &reach, ink);
             }
-            Foot::Sections { open, turn, .. } => {
+            Foot::Sections { open, .. } => {
                 let is_band = look.chrome == Chrome::Inverse;
-                let (ground, ink) = if is_band { (look.ink, look.ground) } else { (look.ground, look.ink) };
+                let ground = if is_band { look.ink } else { look.ground };
                 taps.sections = [0, 1].map(|place| {
                     let half = (floor.width - gap) / 2;
                     // In a band the open section is a piece of the page over it; elsewhere the line over the foot stays.
@@ -762,16 +751,35 @@ impl Canvas<'_> {
                     let height = foot_height.max(TARGET);
                     Rect { top: floor.bottom() - height, height, ..area }
                 });
-                let baseline = floor.top + foot_height - PAD - label_line + label_ascent;
-                let left = floor.left + (floor.width - self.width(label, turn)) / 2;
-                self.text_in(label, left, baseline, turn, ink);
             }
         }
         let top = header + PAD;
         let content = Rect { left: inner.left, top, width: inner.width, height: floor.top - PAD - top };
         // A frame around the page has its own room about it.
         let beside = if rim > 0 { rim } else { inset + PAD };
-        Framed { content, wide: Rect { left: beside, width: area.width - 2 * beside, ..content }, taps }
+        Framed { content, wide: Rect { left: beside, width: area.width - 2 * beside, ..content }, taps, number }
+    }
+
+    /// Paints at a screen's foot which of its pages is shown.
+    pub fn number(&mut self, framed: &Framed, page: usize, pages: usize) {
+        let (label, Number { area, baseline, ink }) = (self.look.label, &framed.number);
+        let told = format!("{} / {pages}", page + 1);
+        let left = area.left + (area.width - self.width(label, &told)) / 2;
+        self.text_in(label, left, *baseline, &told, *ink);
+    }
+
+    /// Paints what stands over a text from a place on, its headline and under it lines of facts, and returns where they end.
+    pub fn head(&mut self, left: i32, top: i32, headline: &[String], facts: &[String]) -> i32 {
+        let look = self.look;
+        let mut y = top;
+        for (kind, lines, after) in [(look.headline, headline, PAD), (look.label, facts, 0)] {
+            for line in lines {
+                self.text(kind, left, y + self.ascent(kind), line);
+                y += self.line(kind);
+            }
+            y += after;
+        }
+        y
     }
 }
 
@@ -780,7 +788,7 @@ mod tests {
     use super::*;
     use crate::domain::settings::Theme;
     use crate::gfx::WHITE;
-    use crate::gfx::face::MEDIUM;
+    use crate::gfx::face::{Face, MEDIUM};
     use crate::gfx::font::samples;
     use crate::ui::themes;
 
@@ -799,6 +807,8 @@ mod tests {
         assert_eq!(canvas.told(&facts, 76), "No\u{2026} \u{B7} 12 w \u{B7} via X", "the first gives way to the others");
         assert_eq!(canvas.told(&facts, 60), "12 w \u{B7} via X", "or is left out");
         assert_eq!(canvas.told(&[], 60), "");
+        let wrapped = canvas.wrapped(look.label, "No unbroken word is over", 24, usize::MAX);
+        assert!(wrapped.len() > 2 && wrapped.iter().all(|line| canvas.width(look.label, line) <= 24), "{wrapped:?}");
     }
 
     #[test]
@@ -841,7 +851,7 @@ mod tests {
             let (mut picture, fonts, look) =
                 (Picture::new(1072, 1448, WHITE), Fonts::default(), themes::look(theme, MEDIUM));
             let mut canvas = Canvas { picture: &mut picture, fonts: &fonts, look: &look };
-            let front = canvas.frame(&Frame { foot: Foot::Sections { names, open: 1, turn: "" }, ..Frame::default() });
+            let front = canvas.frame(&Frame { foot: Foot::Sections { names, open: 1 }, ..Frame::default() });
             let [left, right] = front.taps.sections;
             assert!(left.width == right.width && left.width >= 4 * TARGET && left.height >= TARGET, "{left:?}");
             assert!(left.right() <= right.left && left.bottom() > 1448 - TARGET, "apart, at the foot");
@@ -855,7 +865,7 @@ mod tests {
             let Taps { back, home, actions, .. } = other.taps;
             assert!(actions[0].is_empty() && home.width >= TARGET && home.height >= TARGET, "{home:?}");
             assert!(back.right() <= home.left && home.right() < 1072 / 2, "the way home stands next to the way back");
-            let foot = Foot::Back { turn: "1 / 6", actions: ["Hide", "Brief"] };
+            let foot = Foot::Back { actions: ["Hide", "Brief"] };
             let [hide, brief] = canvas.frame(&Frame { foot, ..Frame::default() }).taps.actions;
             assert!(hide.right() == brief.left && brief.right() == 1072 && hide.left > 1072 / 2, "{hide:?} {brief:?}");
             assert!([hide, brief].iter().all(|word| word.width >= TARGET && word.height >= TARGET));
@@ -887,7 +897,7 @@ mod tests {
 
     #[test]
     fn front_page_tells_its_state_without_moving() {
-        let foot = Foot::Sections { names: ["One", "Two"], open: 0, turn: "" };
+        let foot = Foot::Sections { names: ["One", "Two"], open: 0 };
         for theme in Theme::ALL {
             let (mut picture, fonts, look) =
                 (Picture::new(1072, 1448, WHITE), Fonts::default(), themes::look(theme, MEDIUM));

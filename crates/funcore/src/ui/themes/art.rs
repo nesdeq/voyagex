@@ -3,15 +3,10 @@ use alloc::string::String;
 
 use crate::domain::power::EDITION;
 use crate::gfx::{Rect, drawing};
-use crate::ui::elements::{Canvas, PAD};
+use crate::ui::elements::{Canvas, NAME, PAD};
 
-const NAME: &str = "Voyagex";
 const LINE: &str = "New articles come at half past six.";
 const _: () = assert!(EDITION.0 == 6 && EDITION.1 == 30, "the line names the edition's time");
-
-fn inset(area: &Rect, by: i32) -> Rect {
-    Rect { left: area.left + by, top: area.top + by, width: area.width - 2 * by, height: area.height - 2 * by }
-}
 
 /// Paints shapes of SVG over the whole page, whose pixels they count.
 fn draw(canvas: &mut Canvas, shapes: &str) {
@@ -45,7 +40,7 @@ pub fn book(canvas: &mut Canvas) {
     let (look, area) = (canvas.look, canvas.area());
     canvas.fill(&area, look.ground);
     for (by, line) in [(56, 8), (76, 2)] {
-        canvas.picture.frame(&inset(&area, by), line, look.ink);
+        canvas.picture.frame(&area.inset(by), line, look.ink);
     }
     let middle = area.height * 2 / 5;
     canvas.centred(look.headline, &area, middle, NAME);
@@ -70,7 +65,7 @@ pub fn newspaper(canvas: &mut Canvas) {
     const GRAYS: [u8; 3] = [0x99, 0xBB, 0xDD];
     let (look, area) = (canvas.look, canvas.area());
     canvas.fill(&area, look.ground);
-    let column = inset(&area, look.margin);
+    let column = area.inset(look.margin);
     let top = column.top + canvas.line(look.masthead);
     canvas.centred(look.masthead, &area, column.top + canvas.ascent(look.masthead), NAME);
     canvas.fill(&Rect { top, height: 8, ..column }, look.ink);
@@ -112,7 +107,7 @@ pub fn mac(canvas: &mut Canvas) {
     let window =
         Rect { left: area.width / 6, top: area.height / 3, width: area.width * 2 / 3, height: area.height / 4 };
     canvas.desktop(&window);
-    canvas.picture.frame(&inset(&window, 2 * square), square, look.ink);
+    canvas.picture.frame(&window.inset(2 * square), square, look.ink);
     canvas.centred(look.headline, &window, window.top + window.height / 2, "Good night.");
     canvas.centred(look.label, &window, window.top + window.height * 3 / 4, LINE);
 }

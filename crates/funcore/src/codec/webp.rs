@@ -705,7 +705,7 @@ mod tests {
 
     const WIDTH: usize = 72;
     const HEIGHT: usize = 52;
-    /// One scene at a high and at a low quality, in gray as libwebp decodes it.
+    /// One scene at a high and at a low quality, and with a transparency, which is not read, in gray as libwebp decodes it.
     const PICTURES: [(&str, &[u8], &[u8]); 3] =
         [picture!("lossy_fine"), picture!("lossy_coarse"), picture!("lossy_clear")];
 

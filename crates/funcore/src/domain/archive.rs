@@ -6,8 +6,8 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::base::lines::{FIELD, field};
 use crate::base::text;
-use crate::domain::edition::Feeds;
 use crate::domain::sources::{self, Source};
 use crate::net::http::Url;
 
@@ -21,7 +21,8 @@ const UNREADABLE: [&str; 17] = [
 const PAGE: &str = ".html";
 /// What a line's file says of one that leads to a further shelf.
 const SHELF: &str = "shelf";
-const FIELD: char = '\t';
+/// What stands between a piece's title and its author in the lists that name both at once.
+const BY: [&str; 2] = [" by ", " By "];
 
 /// A line of a shelf: a piece, or a further shelf.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -43,7 +44,7 @@ pub struct Line {
 impl Line {
     /// The key of the address its piece is asked for at.
     pub fn key(&self) -> String {
-        Url::parse(&self.url).map(|url| sources::reached(url).key()).unwrap_or_default()
+        sources::key(&self.url)
     }
 
     /// Whether it is a piece of somebody else's, of which only its page tells whether it can be read; a text and a thread of the archive's own can.
@@ -74,8 +75,8 @@ impl Line {
     fn write(&self) -> String {
         let Self { group, title, author, url, is_shelf, published, length, said } = self;
         let kind = if *is_shelf { SHELF } else { "" };
-        let fields = [group, title, author, url, kind, published, length, said].map(|field| field.replace(FIELD, " "));
-        fields.join("\t") + "\n"
+        let fields: [&str; 8] = [group, title, author, url, kind, published, length, said];
+        fields.map(field).join("\t") + "\n"
     }
 }
 
@@ -112,11 +113,6 @@ impl Shelf {
     /// The list of an address that no page holds but the archive's own order gives; none where its page does.
     pub fn known(url: &str) -> Option<Self> {
         (url == Source::HackerNews.feed()).then(|| Self { fetched: 0, lines: hackernews::lists() })
-    }
-
-    /// The stories that are not dealt with yet, for the source whose list it is.
-    pub fn open<'a>(&'a self, source: Source, feeds: &'a Feeds) -> impl Iterator<Item = &'a Line> {
-        self.lines.iter().filter(move |line| line.is_story() && !feeds.is_settled(source, line))
     }
 
     /// Reads a shelf's file; a line that is not one of it is left out.
@@ -163,7 +159,7 @@ mod tests {
             url: "https://www.example.org/a".into(),
             published: "1984-01-15".into(),
             length: "about 3500 words".into(),
-            said: "One\tof many.".into(),
+            said: "One\tof\nmany.".into(),
             ..Line::default()
         };
         let further =
@@ -171,7 +167,11 @@ mod tests {
         let shelf = Shelf { fetched: 1_797_352_861, lines: vec![line.clone(), further] };
         let read = Shelf::parse(&shelf.write());
         assert_eq!(read.fetched, shelf.fetched);
-        assert_eq!(read.lines[0], Line { said: "One of many.".into(), ..line.clone() }, "a tab would part fields");
+        assert_eq!(
+            read.lines[0],
+            Line { said: "One of many.".into(), ..line.clone() },
+            "a tab would part fields, and a line end them"
+        );
         assert_eq!(read.lines[1], shelf.lines[1]);
         assert_eq!(Shelf::parse("not a line\n"), Shelf::default(), "another line is none");
         assert_eq!(Shelf::parse("\tA\t\thttps://example.org/a").lines.len(), 1, "what a line ends before is empty");

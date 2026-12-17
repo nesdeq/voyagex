@@ -4,11 +4,21 @@ use alloc::vec::Vec;
 use crate::domain::edition::Order;
 use crate::domain::job::Job;
 use crate::net::http::{Response, Url};
-use crate::net::wpa::Network;
+use crate::net::wpa::{Network, Seen};
 
 /// Why work that a reader waits for brought nothing: no network, or nobody left who does it.
-pub const NO_NETWORK: &str = "No Wi-Fi network in reach.";
+pub const NO_NETWORK: &str = "No known Wi-Fi network in reach.";
 pub const NO_WORKER: &str = "The Kindle\u{2019}s work on the network has ended. Restart it.";
+
+/// What a job hands the interface beside the files it wrote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Made {
+    Nothing,
+    /// The networks in reach.
+    Networks(Vec<Seen>),
+    /// The ids of the models that write briefs.
+    Models(Vec<String>),
+}
 
 /// What a piece of work on the network has the shell do next.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,7 +44,7 @@ pub enum Step {
     /// Take Wi-Fi down.
     Leave,
     /// Tell the interface that a job is over: with what it brought, or with why it failed.
-    Over(Job, Result<String, String>),
+    Over(Job, Result<Made, String>),
 }
 
 impl Step {
@@ -59,8 +69,6 @@ pub enum Outcome<'a> {
     },
     /// The answer, or none where the request failed.
     Got(Option<&'a Response>),
-    /// The request never reached its server: the connection failed before the request was sent whole.
-    Unsent,
 }
 
 /// Work on the network: a state machine that asks for one effect at a time, and is over once it asks for none.
@@ -73,6 +81,8 @@ pub trait Work {
         false
     }
 
-    /// Gives up what is still to come of an order.
-    fn stop(&mut self, _order: &Order) {}
+    /// Gives up what is still to come of an order, and tells whether the step it asked for last was for that.
+    fn stop(&mut self, _order: &Order) -> bool {
+        false
+    }
 }

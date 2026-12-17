@@ -4,6 +4,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cmp::{Ordering, Reverse};
 
+use crate::base::lines::{FIELD, field};
 use crate::base::text;
 use crate::codec::{jpeg, png, webp};
 use crate::domain::sources::{Kind, Source};
@@ -29,7 +30,6 @@ const GUID: &str = "guid";
 const WORDS: &str = "words";
 pub const PUBLICATION: &str = "publication";
 pub const IMAGE: &str = "image";
-const FIELD: char = '\t';
 const HAS_BRIEF: &str = "brief";
 const HIDDEN: &str = "hidden";
 
@@ -153,8 +153,10 @@ pub fn image_ending(image: &[u8]) -> Option<&'static str> {
 pub fn lead(image: &[u8], width: usize) -> Option<Vec<u8>> {
     let decoded = jpeg::decode(image, width).or_else(|_| png::decode(image)).or_else(|_| webp::decode(image));
     let (wide, high, pixels) = decoded.ok()?;
-    let picture = Picture::of(wide, high, pixels);
-    let picture = if wide > width { scale(&picture, width, (high * width / wide).max(1)) } else { picture };
+    let mut picture = Picture::of(wide, high, pixels);
+    if wide > width {
+        picture = scale(&picture, width, (high * width / wide).max(1));
+    }
     Some(png::encode(picture.width(), picture.height(), picture.pixels()))
 }
 
@@ -322,23 +324,22 @@ impl Entry {
     }
 
     fn line(&self) -> String {
-        let clean = |text: &str| text.replace([FIELD, '\n', '\r'], " ");
         let progress = match self.progress {
             Progress::Unread => String::new(),
             Progress::Read => "read".into(),
             Progress::Begun(position, far) => format!("{} {} {far}", position.block, position.byte),
         };
         let fields = [
-            clean(&self.path),
-            clean(&self.published),
-            clean(&self.source),
-            clean(&self.title),
-            clean(&self.author),
+            field(&self.path),
+            field(&self.published),
+            field(&self.source),
+            field(&self.title),
+            field(&self.author),
             self.words.to_string(),
             progress,
             if self.has_brief { HAS_BRIEF.into() } else { String::new() },
-            clean(&self.publication),
-            clean(&self.key),
+            field(&self.publication),
+            field(&self.key),
             self.opened.to_string(),
             if self.is_hidden { HIDDEN.into() } else { String::new() },
         ];
@@ -370,6 +371,11 @@ impl Index {
             entry => (false, Reverse(entry.opened)),
         });
         opened
+    }
+
+    /// How many articles the magazines and digests brought.
+    pub fn delivered(&self) -> usize {
+        self.entries.iter().filter(|entry| entry.section() == Section::Magazines).count()
     }
 
     /// Hides the finished articles, and returns how many that were.

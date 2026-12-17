@@ -6,10 +6,10 @@ use alloc::vec::Vec;
 use crate::domain::job::Job;
 use crate::domain::library::{self, AUTHOR, File, PUBLICATION, PUBLISHED, SOURCE, TITLE};
 use crate::domain::settings::{Language, Settings};
-use crate::domain::work::{NO_NETWORK, Outcome, Step, Work};
+use crate::domain::work::{Made, NO_NETWORK, Outcome, Step, Work};
 use crate::format::json::{self, Value};
 use crate::format::markdown;
-use crate::net::http::Url;
+use crate::net::http::{OK, Url};
 
 /// The path in the home of the OpenAI API key.
 pub const KEY: &str = "secrets/openai";
@@ -23,7 +23,6 @@ const LEAST_MAJOR: u32 = 6;
 const MOST_TOKENS: f64 = 25_000.0;
 /// The seconds OpenAI may take to begin its answer: the time after which its own clients give a request up.
 const PATIENCE: u64 = 600;
-const OK: u16 = 200;
 const SCHEMA: &str = "brief";
 const NO_KEY: &str = "No OpenAI key is kept. Give one from the computer: vx key openai";
 const NO_ANSWER: &str = "OpenAI did not answer.";
@@ -200,82 +199,81 @@ pub fn brief(status: u16, answer: &str, settings: &Settings, article: &str) -> R
     ))
 }
 
-/// A brief being asked for: a state machine that asks for one effect at a time.
+/// What is wanted of OpenAI.
+enum Wanted {
+    /// The brief of an article, from its file and its path.
+    Brief { settings: Settings, article: String, path: String },
+    /// The models that write briefs.
+    Models,
+}
+
+/// Something being asked of OpenAI: a state machine that asks for one effect at a time.
 pub struct Request {
     key: String,
-    settings: Settings,
-    /// The article's file, and its path.
-    article: String,
-    path: String,
+    wanted: Wanted,
 }
 
 impl Request {
     /// The request for a brief of the article at a path, from the key's file, the settings' file and the article's.
-    pub fn new(key: &str, settings: &str, article: &str, path: &str) -> Self {
-        Self { key: key.trim().into(), settings: Settings::parse(settings), article: article.into(), path: path.into() }
+    pub fn brief(key: &str, settings: &str, article: &str, path: &str) -> Self {
+        let (settings, article, path) = (Settings::parse(settings), article.into(), path.into());
+        Self { key: key.trim().into(), wanted: Wanted::Brief { settings, article, path } }
+    }
+
+    /// The request for the models, from the key's file.
+    pub fn models(key: &str) -> Self {
+        Self { key: key.trim().into(), wanted: Wanted::Models }
+    }
+
+    /// The step that sends it.
+    fn sent(&self) -> Option<Step> {
+        match &self.wanted {
+            Wanted::Brief { settings, article, .. } => {
+                let (headers, body) = request(&self.key, settings, article);
+                Some(Step::Post { url: Url::parse(ENDPOINT)?, headers, kind: JSON, body, patience: PATIENCE })
+            }
+            Wanted::Models => Some(Step::Get { url: Url::parse(MODELS)?, headers: authorization(&self.key) }),
+        }
     }
 }
 
 impl Work for Request {
     fn step(&mut self, outcome: Outcome) -> Vec<Step> {
-        let made = match (outcome, Url::parse(ENDPOINT)) {
-            (Outcome::Begun, _) if self.key.is_empty() => Err(NO_KEY.into()),
-            (Outcome::Begun, _) => return vec![Step::Log("brief begins".into()), Step::Join],
-            (Outcome::Joined(true), Some(url)) => {
-                let (headers, body) = request(&self.key, &self.settings, &self.article);
-                return vec![Step::Post { url, headers, kind: JSON, body, patience: PATIENCE }];
+        let answer = match outcome {
+            Outcome::Begun if self.key.is_empty() => Err(NO_KEY.into()),
+            Outcome::Begun => {
+                let told = if matches!(self.wanted, Wanted::Models) { "models asked for" } else { "brief begins" };
+                return vec![Step::Log(told.into()), Step::Join];
             }
-            (Outcome::Joined(_), _) => Err(NO_NETWORK.into()),
-            (Outcome::Got(Some(response)), _) => {
-                let text = String::from_utf8_lossy(&response.body);
-                brief(response.status, &text, &self.settings, &self.article)
-            }
-            _ => Err(NO_ANSWER.into()),
+            Outcome::Joined(is_joined) => match is_joined.then(|| self.sent()).flatten() {
+                Some(step) => return vec![step],
+                None => Err(NO_NETWORK.into()),
+            },
+            Outcome::Got(Some(response)) => Ok((response.status, String::from_utf8_lossy(&response.body))),
+            _ => Err(String::from(NO_ANSWER)),
         };
-        let told = made.as_ref().map_or_else(String::as_str, |_| "written");
-        let mut steps = vec![Step::Log(format!("brief ends: {told}"))];
-        let made = made.map(|markdown| {
-            let path = library::brief_path(&self.path).unwrap_or_default();
-            steps.push(Step::Write { path, bytes: markdown.into_bytes() });
-            String::new()
-        });
-        steps.push(Step::Over(Job::Brief(self.path.clone()), made));
-        steps
-    }
-}
-
-/// The models being asked for: a state machine that asks for one effect at a time.
-pub struct Models {
-    key: String,
-}
-
-impl Models {
-    /// The request for the models, from the key's file.
-    pub fn new(key: &str) -> Self {
-        Self { key: key.trim().into() }
-    }
-}
-
-impl Work for Models {
-    fn step(&mut self, outcome: Outcome) -> Vec<Step> {
-        let found: Result<String, String> = match (outcome, Url::parse(MODELS)) {
-            (Outcome::Begun, _) if self.key.is_empty() => Err(NO_KEY.into()),
-            (Outcome::Begun, _) => return vec![Step::Log("models asked for".into()), Step::Join],
-            (Outcome::Joined(true), Some(url)) => {
-                return vec![Step::Get { url, headers: authorization(&self.key) }];
+        match &self.wanted {
+            Wanted::Brief { settings, article, path } => {
+                let made = answer.and_then(|(status, answer)| brief(status, &answer, settings, article));
+                let told = made.as_ref().map_or_else(String::as_str, |_| "written");
+                let mut steps = vec![Step::Log(format!("brief ends: {told}"))];
+                let made = made.map(|markdown| {
+                    let path = library::brief_path(path).unwrap_or_default();
+                    steps.push(Step::Write { path, bytes: markdown.into_bytes() });
+                    Made::Nothing
+                });
+                steps.push(Step::Over(Job::Brief(path.clone()), made));
+                steps
             }
-            (Outcome::Joined(_), _) => Err(NO_NETWORK.into()),
-            (Outcome::Got(Some(response)), _) => {
-                let answer = String::from_utf8_lossy(&response.body);
-                match response.status {
-                    OK => Ok(models(&answer).join("\n")),
+            Wanted::Models => {
+                let found = answer.and_then(|(status, answer)| match status {
+                    OK => Ok(models(&answer)),
                     status => Err(refusal(status, &answer)),
-                }
+                });
+                let told = found.as_ref().map_or_else(Clone::clone, |ids| format!("{} models", ids.len()));
+                vec![Step::Log(format!("models: {told}")), Step::Over(Job::Models, found.map(Made::Models))]
             }
-            _ => Err(NO_ANSWER.into()),
-        };
-        let told = found.as_ref().map_or_else(Clone::clone, |ids| format!("{} models", ids.lines().count()));
-        vec![Step::Log(format!("models: {told}")), Step::Over(Job::Models, found)]
+        }
     }
 }
 
@@ -401,7 +399,7 @@ mod tests {
 
     #[test]
     fn request_runs_to_a_written_brief() {
-        let mut request = Request::new("sk-test\n", "", ARTICLE, PATH);
+        let mut request = Request::brief("sk-test\n", "", ARTICLE, PATH);
         assert_eq!(request.step(Outcome::Begun), [Step::Log("brief begins".into()), Step::Join]);
         let steps = request.step(Outcome::Joined(true));
         let [Step::Post { url, headers, kind, patience, .. }] = steps.as_slice() else { panic!("a post: {steps:?}") };
@@ -416,12 +414,12 @@ mod tests {
         assert_eq!(told, "brief ends: written");
         assert_eq!(path, "library/aeon/2026-12-14-the-long-way-round.brief.md", "the brief goes beside its article");
         assert!(String::from_utf8_lossy(bytes).starts_with("## Thesis\n\nRivers win slowly.\n\n"));
-        assert_eq!(*over, Step::Over(Job::Brief(PATH.into()), Ok(String::new())), "and is told by its article");
+        assert_eq!(*over, Step::Over(Job::Brief(PATH.into()), Ok(Made::Nothing)), "and is told by its article");
     }
 
     #[test]
     fn request_ends_with_why_it_failed() {
-        let ended = |key: &str, outcome: Outcome| Request::new(key, "", ARTICLE, PATH).step(outcome);
+        let ended = |key: &str, outcome: Outcome| Request::brief(key, "", ARTICLE, PATH).step(outcome);
         let why = |cause: &str| {
             [Step::Log(format!("brief ends: {cause}")), Step::Over(Job::Brief(PATH.into()), Err(cause.into()))]
         };
@@ -440,17 +438,17 @@ mod tests {
         );
         assert!(models("not JSON").is_empty());
 
-        let mut asked = Models::new("sk-test\n");
+        let mut asked = Request::models("sk-test\n");
         assert_eq!(asked.step(Outcome::Begun).last(), Some(&Step::Join));
         let steps = asked.step(Outcome::Joined(true));
         let [Step::Get { url, headers }] = steps.as_slice() else { panic!("a request: {steps:?}") };
         assert_eq!((url.to_string().as_str(), headers[0].1.as_str()), (MODELS, "Bearer sk-test"));
-        let ended = |key: &str, outcome: Outcome| Models::new(key).step(outcome).pop();
-        let over =
-            |found: Result<&str, &str>| Some(Step::Over(Job::Models, found.map(String::from).map_err(String::from)));
+        let ended = |key: &str, outcome: Outcome| Request::models(key).step(outcome).pop();
+        let over = |found: Result<Vec<String>, &str>| {
+            Some(Step::Over(Job::Models, found.map(Made::Models).map_err(String::from)))
+        };
         let answered = Response { status: 200, headers: Vec::new(), body: listed.as_bytes().to_vec() };
-        let found = over(Ok("gpt-7-luna\ngpt-6.3-astra\ngpt-6.1-sol\ngpt-6.1-terra"));
-        assert_eq!(ended("sk-test", Outcome::Got(Some(&answered))), found, "a line an id");
+        assert_eq!(ended("sk-test", Outcome::Got(Some(&answered))), over(Ok(models(listed))));
         assert_eq!(ended("", Outcome::Begun), over(Err(NO_KEY)), "without a key nothing is asked");
         let no = Response { status: 401, headers: Vec::new(), body: b"{\"error\": {\"message\": \"No.\"}}".to_vec() };
         let refused = ended("sk-test", Outcome::Got(Some(&no)));

@@ -1,4 +1,3 @@
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -399,12 +398,9 @@ impl Layout {
     pub fn paint(&mut self, canvas: &mut Canvas, page: usize, actions: [&str; 2], pictures: &Pictures) -> Painted {
         let look = canvas.look;
         let page = page.min(self.pages.len() - 1);
-        let turn = format!("{} / {}", page + 1, self.pages.len());
-        let framed = canvas.frame(&Frame {
-            title: &self.bands[page.min(1)],
-            foot: Foot::Back { turn: &turn, actions },
-            ..Frame::default()
-        });
+        let frame = Frame { title: &self.bands[page.min(1)], foot: Foot::Back { actions }, ..Frame::default() };
+        let framed = canvas.frame(&frame);
+        canvas.number(&framed, page, self.pages.len());
         let content = framed.content;
         let mut y = content.top;
         if page == 0 {
@@ -412,15 +408,7 @@ impl Layout {
                 canvas.picture.draw(content.left + (content.width - lead.width() as i32) / 2, y, lead);
                 y += lead.height() as i32 + look.leading;
             }
-            for line in &self.head {
-                canvas.text(look.headline, content.left, y + canvas.ascent(look.headline), line);
-                y += canvas.line(look.headline);
-            }
-            y += PAD;
-            for line in &self.byline {
-                canvas.text(look.label, content.left, y + canvas.ascent(look.label), line);
-                y += canvas.line(look.label);
-            }
+            canvas.head(content.left, y, &self.head, &self.byline);
             y = content.top + self.head_height(canvas);
         }
         let mut has_picture = page == 0 && self.lead.is_some();

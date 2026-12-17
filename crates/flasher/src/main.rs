@@ -14,6 +14,7 @@ use voyagex_funcore::gfx;
 use voyagex_funcore::session::{self, Ending};
 
 use crate::port::Port;
+use crate::setup::home;
 
 const USAGE: &str = "\
 usage: vx COMMAND
@@ -61,7 +62,6 @@ fn main() -> ExitCode {
 }
 
 fn run(arguments: &[String]) -> io::Result<ExitCode> {
-    let home = |name: &str| format!("{}/{name}", session::HOME);
     match arguments {
         [command] if command == "flash" => {
             let root = workspace()?;

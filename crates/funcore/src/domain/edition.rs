@@ -13,18 +13,17 @@ use crate::domain::library::{self, Article, Index};
 use crate::domain::reader::{self, Extract, Figure};
 use crate::domain::settings::{SIZES, Settings};
 use crate::domain::sources::{self, Kind, Lead, Source};
-use crate::domain::work::{NO_NETWORK, Outcome, Step, Work};
+use crate::domain::work::{Made, NO_NETWORK, Outcome, Step, Work};
 use crate::format::markdown;
 use crate::format::rss::{self, Item};
 use crate::gfx::face::{self, TEXT_POINTS};
-use crate::net::http::{Response, Url};
+use crate::net::http::{OK, Response, Url};
 
 /// The paths in the home of what the feeds last answered with, and of what the last fetch did.
 pub const FEEDS: &str = "state/feeds";
 pub const LAST: &str = "state/edition";
 /// How many times an address may send a request on to another: what RFC 2068 advised clients to follow.
 const MOST_REDIRECTS: usize = 5;
-const OK: u16 = 200;
 const NOT_MODIFIED: u16 = 304;
 const FEED: &str = "feed";
 const ETAG: &str = "etag";
@@ -60,12 +59,12 @@ pub struct Edition {
 
 impl Edition {
     pub fn parse(file: &str) -> Self {
-        let value = |key: &str| lines::pairs(file).find(|(name, _)| *name == key).map_or("", |(_, value)| value);
+        let count = |key: &str| lines::value(file, key).and_then(|value| value.parse().ok()).unwrap_or(0);
         Self {
-            fetched: value(FETCHED).parse().unwrap_or(0),
-            kept: value(KEPT).parse().unwrap_or(0),
-            failed: value(FAILED).parse().unwrap_or(0),
-            closed: value(CLOSED).parse().unwrap_or(0),
+            fetched: lines::value(file, FETCHED).and_then(|value| value.parse().ok()).unwrap_or(0),
+            kept: count(KEPT),
+            failed: count(FAILED),
+            closed: count(CLOSED),
         }
     }
 
@@ -157,9 +156,11 @@ impl Feeds {
         pickers
     }
 
-    /// Whether a piece of an archive is dealt with: its article was kept, or its page holds none that can be read.
-    pub fn is_settled(&self, source: Source, line: &Line) -> bool {
-        self.0.iter().any(|feed| feed.url == source.feed() && feed.guids.contains(&line.url))
+    /// The stories of a source's list that are not dealt with yet: whose articles are not kept, nor their pages known to hold none that can be read.
+    pub fn open<'a>(&'a self, source: Source, shelf: &'a Shelf) -> impl Iterator<Item = &'a Line> {
+        let feed = self.0.iter().find(|feed| feed.url == source.feed());
+        let is_settled = move |line: &Line| feed.is_some_and(|feed| feed.guids.contains(&line.url));
+        shelf.lines.iter().filter(move |line| line.is_story() && !is_settled(line))
     }
 
     /// The key of the article an address leads to, from the address's own: the one it was seen to lead to, or itself.
@@ -253,8 +254,8 @@ struct Run {
     order: Order,
     /// What is still to be asked for.
     waiting: VecDeque<(Want, Url)>,
-    /// What it ends with as it stands: for a piece the key of its article, or why there is none.
-    made: Result<String, String>,
+    /// What it ends with as it stands: why a list or a piece that was asked for did not come.
+    made: Result<Made, String>,
     tally: Edition,
 }
 
@@ -319,7 +320,6 @@ impl Work for Fetch {
                 self.now = now;
                 self.go_on(vec![Step::Log(format!("fetch: clock {}", if is_set { "set" } else { "not set" }))])
             }
-            Outcome::Unsent => self.step(Outcome::Got(None)),
             Outcome::Got(response) => {
                 // The answer to what was given up since is not read.
                 let Some(Getting { order, want, url, hops }) = self.getting.take() else {
@@ -360,17 +360,19 @@ impl Work for Fetch {
             Order::Piece(source, line) => of_line(*source, line).into_iter().collect(),
         };
         let place = if *order == Order::Edition { 0 } else { self.runs.len() };
-        let (made, tally) = (Ok(String::new()), Edition::default());
+        let (made, tally) = (Ok(Made::Nothing), Edition::default());
         self.runs.insert(place, Run { order: order.clone(), waiting, made, tally });
         true
     }
 
-    fn stop(&mut self, order: &Order) {
-        let Some(run) = self.runs.iter_mut().find(|run| run.order == *order) else { return };
+    fn stop(&mut self, order: &Order) -> bool {
+        let Some(run) = self.runs.iter_mut().find(|run| run.order == *order) else { return false };
         let getting = self.getting.take_if(|getting| getting.order == *order).map(|getting| getting.want);
+        let is_asked = getting.is_some();
         for source in run.waiting.drain(..).map(|(want, _)| want).chain(getting).filter_map(|want| want.owner()) {
             self.feeds.of(source.feed()).forget();
         }
+        is_asked
     }
 }
 
@@ -392,15 +394,18 @@ impl Fetch {
     /// The stories of the list of an address that are not dealt with yet, in their order.
     fn stories(&self, url: Option<&Url>, shelf: &Shelf) -> VecDeque<(Want, Url)> {
         let Some(source) = url.and_then(Source::of_page) else { return VecDeque::new() };
-        shelf.open(source, &self.feeds).filter_map(|line| of_line(source, line)).collect()
+        self.feeds.open(source, shelf).filter_map(|line| of_line(source, line)).collect()
     }
 
     /// The steps that were taken, then those that follow; what came is kept and told of before anything ends.
     fn go_on(&mut self, mut steps: Vec<Step>) -> Vec<Step> {
+        let before = self.runs.len();
         let next = self.next();
-        if core::mem::take(&mut self.has_news) {
-            steps.extend([self.kept(), Step::Tell]);
+        let has_news = core::mem::take(&mut self.has_news);
+        if has_news || self.runs.len() < before {
+            steps.push(self.kept());
         }
+        steps.extend(has_news.then_some(Step::Tell));
         steps.extend(next);
         steps
     }
@@ -408,7 +413,7 @@ impl Fetch {
     /// The steps that end an order.
     fn finished(&self, run: Run) -> Vec<Step> {
         let Edition { kept, failed, closed, .. } = run.tally;
-        let mut steps = vec![self.kept()];
+        let mut steps = Vec::new();
         if run.order == Order::Edition {
             let edition = Edition { fetched: self.now, ..run.tally };
             steps.push(Step::Write { path: LAST.into(), bytes: edition.write().into_bytes() });
@@ -457,7 +462,7 @@ impl Fetch {
                 && let Some(key) = self.holds(self.feeds.article(&url.key()))
             {
                 steps.push(Step::Log(format!("fetch: {url} is kept")));
-                self.settle(&mut run, piece, Some(key));
+                self.settle(&mut run.tally, piece, Some(key));
                 self.runs.push(run);
                 continue;
             }
@@ -485,7 +490,7 @@ impl Fetch {
     }
 
     /// Notes that a piece is dealt with and not asked for again: its article is the one of this key, or there is none.
-    fn settle(&mut self, run: &mut Run, piece: &Piece, key: Option<String>) {
+    fn settle(&mut self, tally: &mut Edition, piece: &Piece, key: Option<String>) {
         self.has_news = true;
         let feed = self.feeds.of(piece.source.feed());
         if !feed.guids.contains(&piece.item.guid) {
@@ -493,21 +498,17 @@ impl Fetch {
         }
         match key {
             Some(key) => {
-                let given = Url::parse(&piece.item.link).map(|url| sources::reached(url).key()).unwrap_or_default();
-                let pick = (key.clone(), given);
+                let pick = (key, sources::key(&piece.item.link));
                 if piece.is_pick && !feed.picks.contains(&pick) {
                     feed.picks.push(pick);
                 }
-                if matches!(run.order, Order::Piece(..)) {
-                    run.made = Ok(key);
-                }
             }
-            None => run.tally.closed += usize::from(piece.is_pick),
+            None => tally.closed += usize::from(piece.is_pick),
         }
     }
 
     /// The piece an item of a feed leads to with the address of its page; an item that leads nowhere is settled.
-    fn lead(&mut self, run: &mut Run, source: Source, item: Item) -> Option<(Want, Url)> {
+    fn lead(&mut self, tally: &mut Edition, source: Source, item: Item) -> Option<(Want, Url)> {
         let (link, is_pick) = match source.lead(&item) {
             Some(Lead::Own(link)) => (link, false),
             Some(Lead::Pick(link)) => (link, true),
@@ -523,7 +524,7 @@ impl Fetch {
         let item = Item { title, author, link, ..item };
         let piece = Piece { source, item, publication, published: String::new(), is_pick };
         if url.is_none() {
-            self.settle(run, &piece, None);
+            self.settle(tally, &piece, None);
         }
         Some((Want::Page(Box::new(piece)), url?))
     }
@@ -562,7 +563,7 @@ impl Fetch {
                 items.retain(|item| !kept.guids.contains(&item.guid));
                 let told = format!("fetch: {url} {count} items, {} new", items.len());
                 for item in items {
-                    let page = self.lead(run, source, item);
+                    let page = self.lead(&mut run.tally, source, item);
                     run.waiting.extend(page);
                 }
                 vec![Step::Log(told)]
@@ -581,7 +582,7 @@ impl Fetch {
                         let named = Url::parse(&extract.address).filter(|named| piece.is_pick && named.path != "/");
                         let url = named.map_or_else(|| url.clone(), sources::reached);
                         if let Some(key) = self.holds(&url.key()).filter(|_| piece.is_pick) {
-                            self.settle(run, &piece, Some(key));
+                            self.settle(&mut run.tally, &piece, Some(key));
                             return vec![Step::Log(format!("fetch: {url} is kept"))];
                         }
                         let mut draft =
@@ -603,7 +604,7 @@ impl Fetch {
                     }
                     // A page without an article, as a video's or a paywall's, is not asked for again.
                     Err(lack) => {
-                        self.settle(run, &piece, None);
+                        self.settle(&mut run.tally, &piece, None);
                         run.lacks(format!("{} {lack}.", url.site()));
                         vec![Step::Log(format!("fetch: {url} {lack}"))]
                     }
@@ -628,7 +629,7 @@ impl Fetch {
             }
             (Want::Page(piece), None) if piece.is_pick && status.is_some_and(is_refusal) => {
                 let status = status.unwrap_or_default();
-                self.settle(run, &piece, None);
+                self.settle(&mut run.tally, &piece, None);
                 run.lacks(format!("{} refused with {status}.", url.site()));
                 vec![Step::Log(format!("fetch: {url} refused with {status}"))]
             }
@@ -721,7 +722,7 @@ impl Fetch {
         steps.push(Step::Log(format!("fetch: {} {}", source.name(), article.title)));
         run.tally.kept += 1;
         self.held.push((path, key.clone()));
-        self.settle(run, &piece, Some(key));
+        self.settle(&mut run.tally, &piece, Some(key));
         steps
     }
 }
@@ -764,8 +765,8 @@ mod tests {
     }
 
     /// What an order is over with.
-    fn over(order: &Order, made: Result<&str, &str>) -> Option<Step> {
-        Some(Step::Over(Job::Fetch(order.clone()), made.map(String::from).map_err(String::from)))
+    fn over(order: &Order, made: Result<(), &str>) -> Option<Step> {
+        Some(Step::Over(Job::Fetch(order.clone()), made.map(|()| Made::Nothing).map_err(String::from)))
     }
 
     /// The text that is written last to the file at a path.
@@ -890,7 +891,7 @@ mod tests {
         let told = format!("fetched {NOW}\nkept 2\nfailed 0\nclosed 0\n");
         assert_eq!(file(&steps, LAST), told, "and what this one did");
         assert_eq!(steps[steps.len() - 2], Step::Log("fetch ends: 2 kept, 0 failed, 0 closed".into()));
-        assert_eq!(steps.last().cloned(), over(&Order::Edition, Ok("")), "after the last article nothing is asked for");
+        assert_eq!(steps.last().cloned(), over(&Order::Edition, Ok(())), "after the last article nothing is asked for");
     }
 
     #[test]
@@ -1010,16 +1011,16 @@ mod tests {
         assert_eq!(gets(&steps), ["https://example.org/piece"], "its page, over HTTPS, and no feed");
         let steps = got(&mut fetch, "200 OK", &foreign(""));
         let path = "library/tetw/2026-12-15-a-piece.md";
-        assert_eq!(writes(&steps), [path, FEEDS, FEEDS], "filed by the day it was asked for, and no edition");
+        assert_eq!(writes(&steps), [path, FEEDS], "filed by the day it was asked for, and no edition");
         assert!(
             written(&steps[0]).contains("author: B. Writer\n")
                 && written(&steps[0]).contains("publication: example.org\n")
         );
-        assert_eq!(steps.last().cloned(), over(&asked, Ok("example.org/piece")), "the key of its article");
+        assert_eq!(steps.last().cloned(), over(&asked, Ok(())));
 
         let kept = piece("https://aeon.co/essays/first");
         let (_, steps) = ordered(&kept, &index());
-        assert_eq!(steps.last().cloned(), over(&kept, Ok("aeon.co/essays/first")), "one that is kept is not asked for");
+        assert_eq!(steps.last().cloned(), over(&kept, Ok(())), "one that is kept is not asked for");
 
         let asked = piece("https://example.org/piece");
         let why = |head: &str, body: &str| got(&mut ordered(&asked, "").0, head, body).pop();
@@ -1050,9 +1051,9 @@ mod tests {
         let steps = got(&mut fetch, "402 Payment Required", "");
         assert_eq!(gets(&steps), ["https://c.example/3"], "a thread of its own comes when it is tapped");
         let steps = got(&mut fetch, "200 OK", &foreign(""));
-        assert_eq!(steps.last().cloned(), over(&list, Ok("")), "a story that does not open is no failure of the list");
+        assert_eq!(steps.last().cloned(), over(&list, Ok(())), "a story that does not open is no failure of the list");
         let feeds = Feeds::parse(&file(&steps, FEEDS));
-        assert_eq!(shelf.open(Source::HackerNews, &feeds).count(), 0, "each is dealt with");
+        assert_eq!(feeds.open(Source::HackerNews, &shelf).count(), 0, "each is dealt with");
 
         let why = |head: &str, body: &str| got(&mut ordered(&list, "").0, head, body).pop();
         assert_eq!(why("200 OK", "<p>Nothing.</p>"), over(&list, Err(NO_LIST)), "a page of another form");
@@ -1069,7 +1070,7 @@ mod tests {
         let steps = got(&mut fetch, "200 OK", "<div class=\"has-dropcap\"><p>The text of it.</p></div>");
         assert_eq!(writes(&steps), [FEEDS, LAST], "the answer that was still out is not read");
         assert_eq!(file(&steps, FEEDS), format!("feed {AEON}\nfetched {NOW}\n"), "the feed is asked for whole again");
-        assert_eq!(steps.last().cloned(), over(&Order::Edition, Ok("")));
+        assert_eq!(steps.last().cloned(), over(&Order::Edition, Ok(())));
     }
 
     #[test]

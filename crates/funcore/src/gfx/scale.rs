@@ -20,21 +20,23 @@ pub fn scale(picture: &Picture, width: usize, height: usize) -> Picture {
         return Picture::new(width, height, WHITE);
     }
     let columns: Vec<Vec<(usize, u32)>> = (0..width).map(|x| covered(x, from_width, width)).collect();
-    let mut across = vec![0u16; width * from_height];
-    for (row, means) in picture.pixels().chunks(from_width).zip(across.chunks_mut(width.max(1))) {
-        for (mean, samples) in means.iter_mut().zip(&columns) {
-            let sum: u32 = samples.iter().map(|(at, part)| part * u32::from(row[*at])).sum();
-            *mean = ((sum * PARTS + from_width as u32 / 2) / from_width as u32) as u16;
-        }
-    }
     let whole = from_height as u32 * PARTS;
     let mut pixels = vec![0; width * height];
-    for (y, row) in pixels.chunks_mut(width.max(1)).enumerate() {
-        let samples = covered(y, from_height, height);
-        for (x, pixel) in row.iter_mut().enumerate() {
-            let sum: u32 = samples.iter().map(|(at, part)| part * u32::from(across[at * width + x])).sum();
-            *pixel = ((sum + whole / 2) / whole) as u8;
+    // The row of the picture taken last, across: the next line may cover it too.
+    let (mut taken, mut means) = (None, vec![0; width]);
+    for (y, line) in pixels.chunks_mut(width.max(1)).enumerate() {
+        let mut sums = vec![whole / 2; width];
+        for (at, part) in covered(y, from_height, height) {
+            if taken.replace(at) != Some(at) {
+                let row = &picture.pixels()[at * from_width..][..from_width];
+                for (mean, samples) in means.iter_mut().zip(&columns) {
+                    let sum: u32 = samples.iter().map(|(at, part)| part * u32::from(row[*at])).sum();
+                    *mean = (sum * PARTS + from_width as u32 / 2) / from_width as u32;
+                }
+            }
+            sums.iter_mut().zip(&means).for_each(|(sum, mean)| *sum += part * mean);
         }
+        line.iter_mut().zip(sums).for_each(|(pixel, sum)| *pixel = (sum / whole) as u8);
     }
     Picture::of(width, height, pixels)
 }

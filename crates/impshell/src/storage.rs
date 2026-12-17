@@ -22,9 +22,9 @@ pub fn read(path: &str) -> io::Result<Vec<u8>> {
     }
 }
 
-/// The text of a file in the home; a file that is not there is empty.
-pub fn text(path: &str) -> io::Result<String> {
-    read(path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+/// The text of a file in the home, empty where it is not there or not read.
+pub fn text(path: &str) -> String {
+    String::from_utf8_lossy(&sys::report(read(path)).unwrap_or_default()).into_owned()
 }
 
 /// Writes a file in the home beside its place and moves it into it.

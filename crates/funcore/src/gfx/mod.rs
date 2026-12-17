@@ -86,11 +86,17 @@ impl Rect {
         self.top..self.bottom()
     }
 
-    /// The pixels both hold.
+    /// What is left of it inside an edge of this many pixels.
+    pub fn inset(&self, by: i32) -> Self {
+        Self { left: self.left + by, top: self.top + by, width: self.width - 2 * by, height: self.height - 2 * by }
+    }
+
+    /// The pixels both hold; the empty rectangle at the corner where they share none.
     pub fn meet(&self, other: &Self) -> Self {
         let (left, top) = (self.left.max(other.left), self.top.max(other.top));
         let (right, bottom) = (self.right().min(other.right()), self.bottom().min(other.bottom()));
-        Self { left, top, width: (right - left).max(0), height: (bottom - top).max(0) }
+        let met = Self { left, top, width: right - left, height: bottom - top };
+        if met.is_empty() { Self::default() } else { met }
     }
 
     /// The smallest rectangle that holds the pixels of both.
@@ -160,7 +166,8 @@ mod tests {
         let b = Rect { left: 5, top: 8, width: 10, height: 10 };
         assert_eq!(a.meet(&b), Rect { left: 5, top: 8, width: 5, height: 2 }, "the overlap");
         assert_eq!(a.join(&b), Rect { left: 0, top: 0, width: 15, height: 18 }, "the box around both");
-        assert!(a.meet(&Rect { left: 20, ..a }).is_empty(), "apart, they share nothing");
+        assert_eq!(a.meet(&Rect { left: 20, ..a }), Rect::default(), "apart, they share nothing");
         assert_eq!(Rect::default().join(&b), b, "an empty rectangle adds nothing");
+        assert_eq!(b.inset(2), Rect { left: 7, top: 10, width: 6, height: 6 }, "an edge of two pixels all around");
     }
 }
