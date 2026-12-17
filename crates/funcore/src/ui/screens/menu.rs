@@ -155,6 +155,12 @@ pub fn paint(canvas: &mut Canvas, frame: &Frame, said: &str, rows: &[Row], page:
         (0..rows.len()).map(|at| [false, true].map(|top| name(at, top) + set[at].height)).collect();
     let pages = paged(&heights, room.height - above);
     let page = page.min(pages.len() - 1);
+    // The entries of a page share what it leaves free, as if it held all it has room for, so that they stand alike on a full one and on one that is not.
+    let shown = pages[page].clone();
+    let used: i32 = shown.clone().map(|at| heights[at][usize::from(at == shown.start)]).sum();
+    let (free, entry) = ((room.height - above - used).max(0), tall + look.apart);
+    let count = rows[shown].iter().filter(|row| row.is_entry).count() as i32;
+    let spread = free % entry / (count + free / entry).max(1);
     let turn = if pages.len() > 1 { format!("{} / {}", page + 1, pages.len()) } else { String::new() };
     let framed = canvas.frame(&Frame { foot: frame.foot.at(&turn), ..*frame });
     let content = framed.content;
@@ -175,8 +181,9 @@ pub fn paint(canvas: &mut Canvas, frame: &Frame, said: &str, rows: &[Row], page:
             let group = canvas.fitted(look.emphasis, set.group, content.width);
             canvas.text(look.emphasis, content.left, top + name - named + canvas.ascent(look.emphasis), &group);
         }
-        let area = Rect { top: top + name, height: set.height, ..content };
-        let bracket = area.top + look.apart / 2;
+        let height = set.height + if row.is_entry { spread } else { 0 };
+        let area = Rect { top: top + name, height, ..content };
+        let bracket = area.top + (look.apart + spread) / 2;
         // The capitals of a text's first line, three quarters as high as that line's ascent, reach up to the bracket's top.
         let baseline = match row.over.is_empty() {
             true => canvas.middle(look.title, &area, set.further),
@@ -316,8 +323,16 @@ mod tests {
             for (frame, groups) in [(front, ["Sources", "Opened"]), (list, ["", ""])] {
                 let mut rows: Vec<Row> = (0..15).map(|_| entry("")).collect();
                 (rows[0], rows[3]) = (entry(groups[0]), entry(groups[1]));
-                let menu = paint(&mut canvas, &frame, "", &rows, 0);
-                assert_eq!(menu.pages, [0..5, 5..10, 10..15], "{theme:?}, {groups:?}");
+                let bottom = canvas.frame(&frame).content.bottom();
+                for page in 0..3 {
+                    let menu = paint(&mut canvas, &frame, "", &rows, page);
+                    assert_eq!(menu.pages, [0..5, 5..10, 10..15], "{theme:?}, {groups:?}");
+                    let left = bottom - menu.rows[4].0.bottom();
+                    assert!((0..5).contains(&left), "they fill page {page} down to its foot: {left}, {theme:?}");
+                }
+                let full = paint(&mut canvas, &frame, "", &rows, 0).rows;
+                let begun = paint(&mut canvas, &frame, "", &rows[..4], 0).rows;
+                assert_eq!(begun, full[..4], "and stand at the same places where one is still to come");
             }
         }
     }
