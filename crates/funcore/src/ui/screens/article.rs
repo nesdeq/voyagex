@@ -28,7 +28,7 @@ const CAP_TENTHS: i32 = 7;
 /// The files of an article's pictures, each with its name.
 pub type Pictures = [(String, Vec<u8>)];
 
-/// What stands over a text: in the top band of its first page and of the others, and on the first its headline and the facts of its byline, of which an empty one is left out.
+/// What stands over a text: in the header of its first page and of the others, and on the first its headline and the facts of its byline, of which an empty one is left out.
 pub struct Head<'a> {
     pub bands: [&'a str; 2],
     pub title: &'a str,
@@ -72,7 +72,7 @@ pub struct Layout {
     figures: Vec<Figure>,
     head: Vec<String>,
     byline: Vec<String>,
-    /// What the top band says on the first page, and on the others.
+    /// What the header says on the first page, and on the others.
     bands: [String; 2],
     /// The first letter where it is set large, with the block it begins.
     capital: Option<(usize, String)>,
@@ -395,15 +395,14 @@ impl Layout {
         }
     }
 
-    /// Paints a page with the pictures it names, and the word for what can be done at the right of its foot.
-    pub fn paint(&mut self, canvas: &mut Canvas, page: usize, action: &str, pictures: &Pictures) -> Painted {
+    /// Paints a page with the pictures it names, and the words for what can be done at the right of its foot.
+    pub fn paint(&mut self, canvas: &mut Canvas, page: usize, actions: [&str; 2], pictures: &Pictures) -> Painted {
         let look = canvas.look;
         let page = page.min(self.pages.len() - 1);
         let turn = format!("{} / {}", page + 1, self.pages.len());
         let framed = canvas.frame(&Frame {
             title: &self.bands[page.min(1)],
-            foot: Foot::Back { turn: &turn, action },
-            progress: Some(self.far(page)),
+            foot: Foot::Back { turn: &turn, actions },
             ..Frame::default()
         });
         let content = framed.content;

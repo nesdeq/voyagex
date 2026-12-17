@@ -33,21 +33,33 @@ pub fn pickers(entry: &Entry, name: fn(Source) -> &'static str) -> String {
     if names.is_empty() { String::new() } else { format!("via {}", names.join(", ")) }
 }
 
-/// An article as every list shows it: where and when it appeared, how far it is read, its title, who wrote it, how long it is, whether it has a brief, and who picked it.
+/// How far an article is read; nothing of one that was never opened.
+fn progress(entry: &Entry) -> String {
+    match entry.progress {
+        Progress::Unread => String::new(),
+        Progress::Begun(_, far) => format!("{far} %"),
+        Progress::Read => "Finished".into(),
+    }
+}
+
+/// An article as every list to read from shows it: where and when it appeared, how far it is read, its title, who wrote it, how long it is, whether it has a brief, and who picked it.
 pub fn article(entry: &Entry) -> Row {
-    let (detail, far) = match entry.progress {
-        Progress::Unread => ("Unread".into(), None),
-        Progress::Begun(_, far) => (format!("{far} %"), Some(far)),
-        Progress::Read => ("Finished".into(), Some(100)),
-    };
     let brief = if entry.has_brief { "brief" } else { "" };
     let under = [byline(&entry.author), length(entry.words), brief.into(), pickers(entry, Source::short)];
+    let onward = if matches!(entry.progress, Progress::Begun(..)) { "Continue at " } else { "" };
     Row {
         over: [entry.place(), &entry.published].map(String::from).into(),
         under: under.into(),
-        far,
-        ..Row::new(&entry.title, &detail)
+        is_done: entry.progress == Progress::Read,
+        ..Row::new(&entry.title, &[onward, &progress(entry)].concat())
     }
+}
+
+/// An article as the page that manages them shows it, to be ticked: its title over where and when it appeared, how long it is, how far it is read, and whether it is hidden.
+pub fn managed(entry: &Entry, is_ticked: bool) -> Row {
+    let hidden = if entry.is_hidden { "Hidden" } else { "" };
+    let under = [entry.place().into(), entry.published.clone(), length(entry.words), progress(entry), hidden.into()];
+    Row { under: under.into(), is_done: entry.progress == Progress::Read, ..Row::choice(&entry.title, is_ticked) }
 }
 
 #[cfg(test)]
@@ -82,14 +94,17 @@ mod tests {
             progress,
             ..Entry::default()
         };
-        let [unread, begun, read] =
-            [Progress::Unread, Progress::Begun(Position::default(), 37), Progress::Read].map(|at| article(&entry(at)));
-        assert_eq!((unread.detail.as_str(), unread.far), ("Unread", None));
-        assert_eq!((begun.detail.as_str(), begun.far), ("37 %", Some(37)));
-        assert_eq!((read.detail.as_str(), read.far), ("Finished", Some(100)));
-        for row in [unread, begun, read] {
+        let entries = [Progress::Unread, Progress::Begun(Position::default(), 37), Progress::Read].map(entry);
+        let rows = entries.each_ref().map(article);
+        let told = rows.each_ref().map(|row| (row.detail.as_str(), row.is_done));
+        assert_eq!(told, [("", false), ("Continue at 37 %", false), ("Finished", true)]);
+        for row in rows {
             assert_eq!(row.over, ["Aeon", "2026-12-14"]);
             assert_eq!(row.under, ["No byline", "3420 words", "", ""], "one without an author says so");
         }
+        let [.., read] = entries;
+        let managed = managed(&Entry { is_hidden: true, ..read }, true);
+        assert_eq!((managed.label.as_str(), managed.mark, managed.is_done), ("A Piece", Some(true), true));
+        assert_eq!(managed.under, ["Aeon", "2026-12-14", "3420 words", "Finished", "Hidden"]);
     }
 }

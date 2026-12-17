@@ -4,11 +4,15 @@ Voyagex turns a jailbroken **Kindle Voyage** into an offline **e-ink reader for 
 
 It is also **a base to fork**: a working architecture for your own software on a jailbroken Kindle, with this reader as the first thing built on it. [Make it yours](#fork-it).
 
-<p align="center">
-  <img src="docs/screenshots/kindle-voyage-hacker-news-newspaper-theme.png" width="32%" alt="Hacker News on a Kindle Voyage: its stories as whole articles, with how far each is read, Newspaper theme">
-  <img src="docs/screenshots/kindle-voyage-article-book-theme.png" width="32%" alt="A longform article with its lead image on the Kindle Voyage e-ink display, Book theme">
-  <img src="docs/screenshots/kindle-voyage-ai-brief.png" width="32%" alt="AI brief of a magazine article on a Kindle Voyage: thesis and points, Newspaper theme">
-</p>
+<table>
+  <tr><th width="25%">Front page</th><th width="25%">Hacker News</th><th width="25%">Article</th><th width="25%">AI brief</th></tr>
+  <tr>
+    <td><img src="docs/screenshots/kindle-voyage-front-page-newspaper-theme.png" alt="Voyagex front page on a Kindle Voyage: a list of longform articles with how far each is read"></td>
+    <td><img src="docs/screenshots/kindle-voyage-hacker-news.png" alt="Hacker News on a Kindle Voyage: its stories as whole articles"></td>
+    <td><img src="docs/screenshots/kindle-voyage-article-newspaper-theme.png" alt="A longform article with its lead image on the Kindle Voyage e-ink display"></td>
+    <td><img src="docs/screenshots/kindle-voyage-ai-brief.png" alt="AI brief of a magazine article on a Kindle Voyage: thesis and points"></td>
+  </tr>
+</table>
 
 ## Features
 
@@ -16,7 +20,7 @@ It is also **a base to fork**: a working architecture for your own software on a
 - **Magazines & Digests come to you.** Quanta Magazine, Nautilus, Noema, Aeon and n+1, and what [3 Quarks Daily](https://3quarksdaily.com) and [Arts & Letters Daily](https://www.aldaily.com) pick from the rest of the web, the newest first. An article that several of them name is kept once.
 - **Aggregators & Archives are there to browse.** The stories and threads of [Hacker News](https://news.ycombinator.com), the great essays of [The Electric Typewriter](https://tetw.org) and the bulletin board texts of [textfiles.com](http://textfiles.com). Open a list and it fills with the articles that can be read, each kept like any other.
 - **Whole arXiv papers.** A link to a paper brings its full text with formulas, tables, figures and references, set for the e-ink page instead of shrunk from a PDF.
-- **An offline library.** Articles are Markdown files on the Kindle. Every list shows what is unread, how far an article is read and what is finished, and the one you were reading stands first. Nothing is deleted, and the library copies to a computer over USB.
+- **An offline library.** Articles are Markdown files on the Kindle. The ones you have begun stand first, each at the page you left it, and what is finished is gray. `Hide` in an article takes it out of the lists; `Articles` in the menu hides or deletes many at once, by source and by what is read. The library copies to a computer over USB.
 - **Book typography on e-paper.** Knuth and Plass line breaking, TeX hyphenation, five text sizes that the whole interface follows, 16-gray pictures.
 - **Four themes.** Book, Newspaper, Terminal and Classic Mac.
 - **AI briefs on request.** Thesis, points, evidence, what is contested, why it matters, and quotes checked word for word against the article.
@@ -25,28 +29,51 @@ It is also **a base to fork**: a working architecture for your own software on a
 
 ## Screenshots
 
-| Book | Newspaper | Terminal | Classic Mac |
-|---|---|---|---|
-| ![Kindle Voyage article page, Book theme](docs/screenshots/kindle-voyage-article-book-theme.png) | ![Kindle Voyage article page, Newspaper theme with a drop capital](docs/screenshots/kindle-voyage-article-newspaper-theme.png) | ![Kindle Voyage article page, Terminal theme in a monospace face](docs/screenshots/kindle-voyage-article-terminal-theme.png) | ![Kindle Voyage article page, Classic Mac theme with a window and a pixel font](docs/screenshots/kindle-voyage-article-classic-mac-theme.png) |
+The four themes:
 
-| Front page | Aggregators & Archives | An archive | Old text with its table |
-|---|---|---|---|
-| ![Voyagex front page on a Kindle Voyage: a list of longform articles in the Classic Mac theme](docs/screenshots/kindle-voyage-front-page-classic-mac.png) | ![Aggregators and archives on a Kindle Voyage: Hacker News, The Electric Typewriter, textfiles.com, and what was opened from them](docs/screenshots/kindle-voyage-aggregators-archives.png) | ![Browsing the sections of textfiles.com on a Kindle Voyage](docs/screenshots/kindle-voyage-archive.png) | ![A plain text file from a bulletin board with an 80-column table on a Kindle Voyage](docs/screenshots/kindle-voyage-text-file.png) |
+<table>
+  <tr><th width="25%">Book</th><th width="25%">Newspaper</th><th width="25%">Terminal</th><th width="25%">Classic Mac</th></tr>
+  <tr>
+    <td><img src="docs/screenshots/kindle-voyage-front-page-book-theme.png" alt="Front page on a Kindle Voyage, Book theme"></td>
+    <td><img src="docs/screenshots/kindle-voyage-front-page-newspaper-theme.png" alt="Front page on a Kindle Voyage, Newspaper theme with a blackletter masthead"></td>
+    <td><img src="docs/screenshots/kindle-voyage-front-page-terminal-theme.png" alt="Front page on a Kindle Voyage, Terminal theme with black bands"></td>
+    <td><img src="docs/screenshots/kindle-voyage-front-page-classic-mac-theme.png" alt="Front page on a Kindle Voyage, Classic Mac theme with a window and a pixel font"></td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/kindle-voyage-article-book-theme.png" alt="Article on a Kindle Voyage, Book theme"></td>
+    <td><img src="docs/screenshots/kindle-voyage-article-newspaper-theme.png" alt="Article on a Kindle Voyage, Newspaper theme with a drop capital"></td>
+    <td><img src="docs/screenshots/kindle-voyage-article-terminal-theme.png" alt="Article on a Kindle Voyage, Terminal theme in a monospace face"></td>
+    <td><img src="docs/screenshots/kindle-voyage-article-classic-mac-theme.png" alt="Article on a Kindle Voyage, Classic Mac theme"></td>
+  </tr>
+</table>
 
-| Menu | Settings | Keyboard | Sleep screen |
-|---|---|---|---|
-| ![Menu with the Kindle's frontlight slider, the text size, clock, battery and Wi-Fi state](docs/screenshots/kindle-voyage-menu-frontlight.png) | ![Voyagex settings on a Kindle Voyage](docs/screenshots/kindle-voyage-settings.png) | ![On-screen keyboard for a Wi-Fi passphrase on a Kindle Voyage](docs/screenshots/kindle-voyage-keyboard.png) | ![Kindle Voyage sleep screen in the Classic Mac theme](docs/screenshots/kindle-voyage-sleep-screen.png) |
+More screens, in the Newspaper theme:
 
-<details>
-<summary>The pages of the settings</summary>
+<table>
+  <tr><th width="25%">Aggregators & Archives</th><th width="25%">An archive</th><th width="25%">Old text with its table</th><th width="25%">Menu</th></tr>
+  <tr>
+    <td><img src="docs/screenshots/kindle-voyage-aggregators-archives.png" alt="Aggregators and archives on a Kindle Voyage: Hacker News, The Electric Typewriter, textfiles.com, and what was opened from them"></td>
+    <td><img src="docs/screenshots/kindle-voyage-archive.png" alt="Browsing the sections of textfiles.com on a Kindle Voyage"></td>
+    <td><img src="docs/screenshots/kindle-voyage-text-file.png" alt="A plain text file from a bulletin board with an 80-column table on a Kindle Voyage"></td>
+    <td><img src="docs/screenshots/kindle-voyage-menu-frontlight.png" alt="Menu with the Kindle's frontlight slider, the text size, clock, battery and Wi-Fi state"></td>
+  </tr>
+  <tr><th>Articles</th><th>Filter</th><th>Keyboard</th><th>Sleep screen</th></tr>
+  <tr>
+    <td><img src="docs/screenshots/kindle-voyage-articles.png" alt="Articles ticked to be hidden or deleted on a Kindle Voyage"></td>
+    <td><img src="docs/screenshots/kindle-voyage-articles-filter.png" alt="Filter of the articles: unread, finished, hidden or all, and their source"></td>
+    <td><img src="docs/screenshots/kindle-voyage-keyboard.png" alt="On-screen keyboard for a Wi-Fi passphrase on a Kindle Voyage"></td>
+    <td><img src="docs/screenshots/kindle-voyage-sleep-screen.png" alt="Kindle Voyage sleep screen"></td>
+  </tr>
+  <tr><th>Settings</th><th>Sources</th><th>Briefs</th><th>Device</th></tr>
+  <tr>
+    <td><img src="docs/screenshots/kindle-voyage-settings.png" alt="Voyagex settings on a Kindle Voyage"></td>
+    <td><img src="docs/screenshots/kindle-voyage-settings-sources.png" alt="Sources page: what the last fetch could not read, and the articles of each source"></td>
+    <td><img src="docs/screenshots/kindle-voyage-settings-ai-briefs.png" alt="AI brief settings: OpenAI model, effort and language"></td>
+    <td><img src="docs/screenshots/kindle-voyage-settings-device.png" alt="Device page: battery, storage, clock, version, restart, power off, Amazon's interface"></td>
+  </tr>
+</table>
 
-| Theme | Sources | Briefs | Device |
-|---|---|---|---|
-| ![Theme setting: Book, Newspaper, Terminal, Classic Mac](docs/screenshots/kindle-voyage-settings-theme.png) | ![Sources page: the last fetch, fetch now, and the articles of each source](docs/screenshots/kindle-voyage-settings-sources.png) | ![AI brief settings: OpenAI model, effort and language](docs/screenshots/kindle-voyage-settings-ai-briefs.png) | ![Device page: battery, storage, clock, version, restart, power off, Amazon's interface](docs/screenshots/kindle-voyage-settings-device.png) |
-
-</details>
-
-The article, brief and old text pages and the archives' front page show filler text from `fixtures/`.
+The pictures show filler text from `fixtures/`, drawn by the code that draws the Kindle's screen.
 
 ## Requirements
 
@@ -86,20 +113,22 @@ The first fetch takes everything the feeds list, about 230 articles in 12 minute
 
 ## Use
 
-Every screen says at the top where you are. The row under that says what is happening, with one button for it.
+Every screen says at the top where you are, and what is happening where something is.
 
 | Input | Does |
 |---|---|
-| tap the top, or swipe down from the top edge | the menu: `Fetch now`, light, text size, clock, battery, Wi-Fi, `Settings` |
-| tap the button in the row under the top | what it says: `Fetch now`, `Stop`, `Show`, `Refresh`, `Write brief`, `Try again`, `Join one`, `Join another`, `Look again` |
+| tap the top, or swipe down from the top edge | the menu: `Fetch now` and `Stop`, light, text size, clock, battery, Wi-Fi, `Articles`, `Settings` |
+| tap a word at the right under the title | what it says: `Refresh`, `Stop`, `Show`, `Write brief`, `Try again`, `Join one`, `Join another`, `Look again`, `Filter`, `Hide`, `Unhide`, `Delete`, `Keep` |
+| tap `Show` in place of the date on the front page | the page with what has come since |
 | tap a section's name at the foot of the front page | switches to it; to its first page where it is open |
 | tap an article | opens it where you left it |
+| tap the box before an article in `Articles` | ticks it, to be hidden or deleted |
 | tap the right two thirds of an article, the left third | next, previous page |
 | squeeze the right side, the left side | next, previous page |
 | swipe left, swipe right | next, previous page |
 | tap `Back` at the left of the foot | what you came from |
 | tap `Home` next to it | the front page |
-| tap the word at the right of the foot | `Brief`: the article's brief; `Lists`: the other lists of Hacker News |
+| tap a word at the right of the foot | `Hide`: takes the article out of the lists, `Unhide` takes that back; `Brief`: the article's brief; `Lists`: the other lists of Hacker News; `Tick all`: every article of the filter |
 | power key | sleep, wake |
 
 | Command | Does |

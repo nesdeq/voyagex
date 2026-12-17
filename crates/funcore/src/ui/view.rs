@@ -28,7 +28,7 @@ use crate::text::hyphen::Patterns;
 use crate::ui::elements::{Canvas, Foot, Frame, TARGET, Taps, Touch};
 use crate::ui::keyboard::{self, Keyboard};
 use crate::ui::look::{Chrome, Look};
-use crate::ui::pages::{Act, Facts, Page, Status, battery};
+use crate::ui::pages::{Act, Facts, Filter, Page, Sorting, Status, battery, hiding};
 use crate::ui::screens::absent::{self, Absent};
 use crate::ui::screens::article::{Head, Layout, Painted};
 use crate::ui::screens::listing;
@@ -128,6 +128,8 @@ pub enum Step {
     Read(String),
     /// Write the text to the file at this path from the home.
     Write(String, String),
+    /// Delete the file at this path from the home.
+    Delete(String),
     /// Do work on the network beside the interface; `Worked` tells its end, and `Quiet` that of all work.
     Work(Job),
     /// Give up what is still to come of an order.
@@ -205,8 +207,8 @@ impl Pages {
         self.page = self.layout.page_of(self.place);
     }
 
-    fn paint(&mut self, canvas: &mut Canvas, action: &str) {
-        self.painted = self.layout.paint(canvas, self.page, action, &self.text.pictures);
+    fn paint(&mut self, canvas: &mut Canvas, actions: [&str; 2]) {
+        self.painted = self.layout.paint(canvas, self.page, actions, &self.text.pictures);
     }
 
     /// Takes an input that met nothing of the frame: turns the page, or tells that it leaves the text, as a turn past the last page does.
@@ -311,9 +313,9 @@ impl Screen {
         Self::Menu(Box::new(Menu::at(Page::Front)))
     }
 
-    /// The page of rows it is, where that is not one of the settings.
+    /// The list to read from that it is.
     fn list(&self) -> Option<&Page> {
-        if let Self::Menu(menu) = self { Some(&menu.page).filter(|page| !page.is_setting()) } else { None }
+        if let Self::Menu(menu) = self { Some(&menu.page).filter(|page| page.is_list()) } else { None }
     }
 
     /// The address of the archive's list it shows.
@@ -376,8 +378,11 @@ pub struct View {
     held_before: usize,
     /// The menu, where that lies over the screen.
     panel: Option<Panel>,
-    /// What a tap on the row of state asks for, as it was painted last.
-    offer: Option<Act>,
+    /// What the words for what can be done ask for, as they were painted last.
+    offers: Vec<Act>,
+    /// What the page of articles shows, and the paths of those that are to be deleted once the library is listed.
+    sorting: Sorting,
+    doomed: BTreeSet<String>,
     /// What the settings' pages tell of: the battery as it was last read, the userstore's room, the feeds, the networks that are known, those a scan saw, and the models.
     supply: Option<Supply>,
     storage: (u64, u64),
@@ -427,7 +432,9 @@ impl View {
             is_online: false,
             held_before: 0,
             panel: None,
-            offer: None,
+            offers: Vec::new(),
+            sorting: Sorting::default(),
+            doomed: BTreeSet::new(),
             supply: None,
             storage: (0, 0),
             feeds: Feeds::default(),
@@ -482,14 +489,21 @@ impl View {
                 vec![Step::Light(self.settings.light), Step::Read(edition::FEEDS.into()), Step::List, Step::ReadSupply]
             }
             Happening::Listed(files) => {
-                self.reindex(|index| index.keep(files));
+                let doomed = mem::take(&mut self.doomed);
+                let is_doomed = |file: &String| doomed.iter().any(|article| library::is_part(file, article));
+                let (gone, files): (Vec<String>, Vec<String>) = files.iter().cloned().partition(is_doomed);
+                let before = self.delivered();
+                self.reindex(|index| index.keep(&files));
+                // What went does not count against what comes.
+                self.held_before = self.held_before.saturating_sub(before - self.delivered());
                 self.briefs = files.iter().filter(|file| library::is_brief(file)).cloned().collect();
-                let missing: Vec<String> = self.index.missing(files).into_iter().map(String::from).collect();
+                let missing: Vec<String> = self.index.missing(&files).into_iter().map(String::from).collect();
                 self.awaiting = Awaiting::Entries(missing.len());
-                match missing.is_empty() {
+                let next = match missing.is_empty() {
                     true => self.indexed(now, picture, fonts),
                     false => missing.into_iter().map(Step::Read).collect(),
-                }
+                };
+                gone.into_iter().map(Step::Delete).chain(next).collect()
             }
             Happening::Loaded { path, bytes } if path == edition::LAST => {
                 self.edition = Edition::parse(core::str::from_utf8(bytes).unwrap_or_default());
@@ -776,6 +790,7 @@ impl View {
             newer: self.newer.as_ref(),
             shown: &self.shown,
             opened: self.opened,
+            sorting: &self.sorting,
             running: &self.running,
             failed: &self.failed,
             arrived: self.delivered().saturating_sub(self.held_before),
@@ -801,7 +816,7 @@ impl View {
     fn admit(&mut self, now: &Now, picture: &mut Picture, fonts: &Fonts) {
         let Some(page) = self.screen.list().filter(|_| self.newer.is_none()) else { return };
         for key in self.facts(0).unshown(page) {
-            let pages = |view: &Self| if let Screen::Menu(menu) = &view.screen { menu.painted.pages } else { 0 };
+            let pages = |view: &Self| if let Screen::Menu(menu) = &view.screen { menu.painted.pages.len() } else { 0 };
             if pages(self) > 1 {
                 return;
             }
@@ -823,18 +838,33 @@ impl View {
         }
         let before = picture.clone();
         self.admit(now, picture, fonts);
+        self.repaint(&before, now, picture, fonts)
+    }
+
+    /// Paints the screen anew, and gives the step that shows what of it differs from before.
+    fn repaint(&mut self, before: &Picture, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
         self.paint(now, picture, fonts);
-        let area = picture.changed(&before);
+        let area = picture.changed(before);
         if area.is_empty() { Vec::new() } else { vec![Step::Show(Refresh { area, waveform: TURN, is_full: false })] }
+    }
+
+    /// Takes the open article out of the lists, or has them show it again; it stays open.
+    fn hide_open(&mut self, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
+        let Screen::Article(reading) = &self.screen else { return Vec::new() };
+        let Some(entry) = self.index.entries.get_mut(reading.at) else { return Vec::new() };
+        entry.is_hidden = !entry.is_hidden;
+        let before = picture.clone();
+        [self.index_written()].into_iter().chain(self.repaint(&before, now, picture, fonts)).collect()
     }
 
     /// Paints the screen that is shown.
     fn paint(&mut self, now: &Now, picture: &mut Picture, fonts: &Fonts) {
         let facts = self.facts(now.wall.seconds);
-        let mut sheet = (String::new(), Vec::new());
+        let mut sheet = (String::new(), Vec::new(), "");
         let status = match &self.screen {
             Screen::Menu(menu) if menu.typing.is_none() => {
-                sheet = (menu.page.note(&facts), menu.page.rows(&facts));
+                let action = menu.page.action(&facts).map_or("", |(word, _)| word);
+                sheet = (menu.page.note(&facts), menu.page.rows(&facts), action);
                 menu.page.status(&facts)
             }
             Screen::Awaited(awaited) => facts.state(|job| *job == awaited.job()),
@@ -851,8 +881,11 @@ impl View {
         let mut canvas = Canvas { picture, fonts, look: &self.look };
         match &mut self.screen {
             Screen::Article(reading) => match &mut reading.brief {
-                None => reading.pages.paint(&mut canvas, BRIEF),
-                Some(Brief::Shown(pages)) => pages.paint(&mut canvas, ""),
+                None => {
+                    let is_hidden = self.index.entries.get(reading.at).is_some_and(|entry| entry.is_hidden);
+                    reading.pages.paint(&mut canvas, [hiding(is_hidden), BRIEF]);
+                }
+                Some(Brief::Shown(pages)) => pages.paint(&mut canvas, [""; 2]),
                 Some(Brief::Missing(taps)) => {
                     let title = self.index.entries.get(reading.at).map_or("", |entry| entry.title.as_str());
                     let sends = format!(
@@ -860,7 +893,7 @@ impl View {
                         self.settings.model, self.settings.effort
                     );
                     let status = words.unwrap_or_default();
-                    let said = if status.1.is_empty() { "" } else { &sends };
+                    let said = if status.1[0].is_empty() { "" } else { &sends };
                     *taps = absent::paint(&mut canvas, &Absent { band: BRIEF, status, title, facts: &[], said });
                 }
             },
@@ -877,7 +910,7 @@ impl View {
                     typing.painted = typing.keyboard.paint(&mut canvas, &menu.page.title(), &asked, "join");
                 }
                 None => {
-                    let (said, rows) = sheet;
+                    let (said, rows, action) = sheet;
                     let (rows, acts): (Vec<Row>, Vec<Act>) = rows.into_iter().unzip();
                     let section = self.settings.section;
                     let is_front = menu.page == Page::Front;
@@ -888,13 +921,15 @@ impl View {
                     };
                     let date = if is_front { self.settings.zone().date(now.wall.seconds) } else { String::new() };
                     let foot = match is_front {
-                        true => Foot::Sections(Section::ALL.map(Section::title), section as usize),
-                        false => Foot::Back { turn: "", action: menu.page.action().map_or("", |(word, _)| word) },
+                        true => {
+                            Foot::Sections { names: Section::ALL.map(Section::title), open: section as usize, turn: "" }
+                        }
+                        false => Foot::Back { turn: "", actions: [action, ""] },
                     };
-                    let frame = Frame { title: &title, note: &date, status: words, foot, progress: None };
+                    let frame = Frame { title: &title, note: &date, status: words, foot };
                     let turn = turn_of(menu, &mut self.front_turns, section);
                     let painted = menu::paint(&mut canvas, &frame, &said, &rows, *turn);
-                    *turn = (*turn).min(painted.pages - 1);
+                    *turn = (*turn).min(painted.pages.len() - 1);
                     (menu.painted, menu.acts) = (painted, acts);
                 }
             },
@@ -907,7 +942,8 @@ impl View {
             *panel = panel::paint(&mut canvas, network.words(), self.settings.light, self.settings.size, &state);
             offered = Some(network);
         }
-        self.offer = offered.and_then(|status| status.offer).map(|(_, act)| act);
+        let offers = offered.map_or_else(Vec::new, |status| status.offers);
+        self.offers = offers.into_iter().map(|(_, act)| act).collect();
     }
 
     /// The step that shows a new screen or a page with a picture: every pixel driven, which clears the traces of the pages before.
@@ -949,17 +985,15 @@ impl View {
                 self.paint(now, picture, fonts);
                 self.panel.map(over).into_iter().collect()
             }
-            (_, Some(Touch::Status)) => {
-                let act = self.offer.clone().unwrap_or(Act::Nothing);
-                self.act(act, now, picture, fonts)
-            }
+            (_, Some(Touch::Status(place))) => self.act(self.offered(place), now, picture, fonts),
             (_, Some(Touch::Back)) => self.back(now, picture, fonts),
             (_, Some(Touch::Home)) => self.home(now, picture, fonts),
-            (_, Some(Touch::Action)) => match &self.screen {
+            (_, Some(Touch::Action(place))) => match &self.screen {
                 Screen::Menu(menu) => {
-                    let act = menu.page.action().map_or(Act::Nothing, |(_, page)| Act::Open(page));
+                    let act = menu.page.action(&self.facts(now.wall.seconds)).map_or(Act::Nothing, |(_, act)| act);
                     self.act(act, now, picture, fonts)
                 }
+                _ if place == 0 => self.hide_open(now, picture, fonts),
                 _ => self.open_brief(now, picture, fonts),
             },
             (_, Some(Touch::Section(place))) => self.open_section(place, now, picture, fonts),
@@ -973,8 +1007,18 @@ impl View {
         steps
     }
 
+    /// What the word at a place among those for what can be done asks for.
+    fn offered(&self, place: usize) -> Act {
+        self.offers.get(place).cloned().unwrap_or(Act::Nothing)
+    }
+
+    /// Where the rows of the list that is shown are tapped, each with its place among all rows.
+    pub fn rows(&self) -> &[(Rect, usize)] {
+        if let Screen::Menu(menu) = &self.screen { &menu.painted.rows } else { &[] }
+    }
+
     /// Where the frame of what is shown is tapped.
-    fn taps(&self) -> Taps {
+    pub fn taps(&self) -> Taps {
         match &self.screen {
             Screen::Article(reading) => match &reading.brief {
                 None => reading.pages.painted.taps,
@@ -986,7 +1030,7 @@ impl View {
         }
     }
 
-    /// Does what the row of state offers, sets the light or the text size by the band a finger came down on, or opens the settings; a swipe up or a tap below the menu closes it.
+    /// Does what the row of state offers, sets the light or the text size by the band a finger came down on, or opens the articles or the settings; a swipe up or a tap below the menu closes it.
     fn on_panel(&mut self, panel: Panel, input: Input, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
         let (from, to) = match input {
             Input::Gesture(Gesture::Tap(at)) => (at, at),
@@ -999,8 +1043,10 @@ impl View {
             return vec![over(panel)];
         }
         if from.is_in(&panel.status) {
-            let act = self.offer.clone().unwrap_or(Act::Nothing);
-            return self.act(act, now, picture, fonts);
+            return self.act(self.offered(0), now, picture, fonts);
+        }
+        if from.is_in(&panel.articles) && to.is_in(&panel.articles) {
+            return self.browse(Filter::default(), now, picture, fonts);
         }
         if from.is_in(&panel.settings) && to.is_in(&panel.settings) {
             return self.open_settings();
@@ -1038,6 +1084,20 @@ impl View {
         steps
     }
 
+    /// Opens the page that manages the articles over what is shown, with those of a filter and none ticked.
+    fn browse(&mut self, filter: Filter, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
+        self.panel = None;
+        self.sorting = Sorting { filter, ..Sorting::default() };
+        let mut steps = self.kept();
+        let shown = mem::replace(&mut self.screen, Screen::Menu(Box::new(Menu::at(Page::Articles))));
+        if !matches!(&shown, Screen::Menu(menu) if menu.page.is_managing()) {
+            self.below.push(shown);
+        }
+        self.paint(now, picture, fonts);
+        steps.push(self.full(picture));
+        steps
+    }
+
     /// Opens a section of the front page; a tap on the one that is open leads to its first page.
     fn open_section(&mut self, place: usize, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
         let mut steps = Vec::new();
@@ -1071,11 +1131,17 @@ impl View {
             return vec![Step::Show(Refresh { area, waveform: TURN, is_full: false })];
         }
         if let Input::Gesture(Gesture::Tap(at)) = input {
-            let row = menu.painted.rows.iter().find(|(area, _)| at.is_in(area)).map(|(_, row)| *row);
-            let act = row.and_then(|row| menu.acts.get(row).cloned()).unwrap_or(Act::Nothing);
+            // The margin beside an article's mark is the mark's too.
+            let is_mark = menu.page == Page::Articles && at.x < menu.painted.marks;
+            let is_at = |area: &Rect| at.is_in(area) || is_mark && area.rows().contains(&at.y);
+            let row = menu.painted.rows.iter().find(|(area, _)| is_at(area)).map(|(_, row)| *row);
+            let act = match row.and_then(|row| menu.acts.get(row).cloned()) {
+                Some(Act::Read(article)) if is_mark => Act::Tick(article),
+                act => act.unwrap_or(Act::Nothing),
+            };
             return self.act(act, now, picture, fonts);
         }
-        let pages = menu.painted.pages;
+        let pages = menu.painted.pages.len();
         let turn = turn_of(menu, &mut self.front_turns, self.settings.section);
         match turned(input, *turn).filter(|page| *page < pages && page != turn) {
             Some(page) => *turn = page,
@@ -1109,9 +1175,10 @@ impl View {
 
     /// Shows what the screen was opened over.
     fn uncover(&mut self, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
+        let was_managing = matches!(&self.screen, Screen::Menu(menu) if menu.page.is_managing());
         self.screen = self.below.pop().unwrap_or_else(Screen::front);
-        // A page that showed nothing has nothing that could move.
-        if self.shown.is_empty() {
+        // A page that showed nothing has nothing that could move, and one that the reader comes to from managing it has moved.
+        if was_managing || self.shown.is_empty() {
             self.settle();
         }
         let arrived = self.arrive(now, picture, fonts);
@@ -1157,7 +1224,7 @@ impl View {
             if shelf.fetched == self.newer.as_ref().unwrap_or(&self.shelf).fetched {
                 return Vec::new();
             }
-            let has_room = matches!(&self.screen, Screen::Menu(menu) if menu.page.shelf().filter(is_its).is_some() && menu.painted.pages < 2);
+            let has_room = matches!(&self.screen, Screen::Menu(menu) if menu.page.shelf().filter(is_its).is_some() && menu.painted.pages.len() < 2);
             if self.shelf.lines.is_empty() {
                 self.newer = Some(shelf);
                 self.settle();
@@ -1206,8 +1273,46 @@ impl View {
                 steps.extend(self.refresh(now, picture, fonts));
                 return steps;
             }
-            (Act::Show, _) => self.show_new(),
+            (Act::Show, _) => self.show_new(now, picture, fonts),
             (Act::Read(at), _) => return self.ask_article(at),
+            (Act::Browse(filter), _) => return self.browse(filter, now, picture, fonts),
+            (Act::Filter(filter), Screen::Menu(menu)) => {
+                self.sorting = Sorting { filter, ..Sorting::default() };
+                // The articles are shown from their first page on.
+                menu.turns.iter_mut().last().into_iter().for_each(|turn| *turn = 0);
+                return self.refresh(now, picture, fonts);
+            }
+            (Act::Tick(at), _) => {
+                let Some(path) = self.index.entries.get(at).map(|entry| entry.path.clone()) else { return steps };
+                self.sorting.is_asked = false;
+                if !self.sorting.ticked.remove(&path) {
+                    self.sorting.ticked.insert(path);
+                }
+                return self.refresh(now, picture, fonts);
+            }
+            (Act::TickAll(is_ticked), _) => {
+                let managed = if is_ticked { self.facts(0).managed() } else { Vec::new() };
+                let ticked = managed.into_iter().map(|at| self.index.entries[at].path.clone()).collect();
+                (self.sorting.ticked, self.sorting.is_asked) = (ticked, false);
+                return self.refresh(now, picture, fonts);
+            }
+            (Act::Hide(is_hidden), _) => {
+                let ticked = mem::take(&mut self.sorting.ticked);
+                let entries = self.index.entries.iter_mut().filter(|entry| ticked.contains(&entry.path));
+                entries.for_each(|entry| entry.is_hidden = is_hidden);
+                steps.push(self.index_written());
+                steps.extend(self.refresh(now, picture, fonts));
+                return steps;
+            }
+            (Act::Ask(is_asked), _) => {
+                self.sorting.is_asked = is_asked;
+                return self.refresh(now, picture, fonts);
+            }
+            (Act::Delete, _) => {
+                self.doomed = mem::take(&mut self.sorting.ticked);
+                self.sorting.is_asked = false;
+                return vec![Step::List];
+            }
             (Act::Await(source, line), screen) => {
                 let awaited = Awaited { source, line, taps: Taps::default() };
                 let job = awaited.job();
@@ -1266,12 +1371,17 @@ impl View {
         steps
     }
 
-    /// Has the open list show what came since, from its first page on.
-    fn show_new(&mut self) {
+    /// Has the open list show what came since, at the page that holds the first of it.
+    fn show_new(&mut self, now: &Now, picture: &mut Picture, fonts: &Fonts) {
+        let Some(page) = self.screen.list() else { return };
+        let new: BTreeSet<String> = self.facts(0).unshown(page).into_iter().collect();
         self.settle();
-        if let Screen::Menu(menu) = &mut self.screen {
-            *turn_of(menu, &mut self.front_turns, self.settings.section) = 0;
-        }
+        self.paint(now, picture, fonts);
+        let Screen::Menu(menu) = &mut self.screen else { return };
+        let is_new = |act: &Act| matches!(act, Act::Read(at) if new.contains(&self.index.entries[*at].key));
+        let first = menu.acts.iter().position(is_new).unwrap_or(0);
+        let turn = menu.painted.pages.iter().position(|rows| rows.contains(&first)).unwrap_or(0);
+        *turn_of(menu, &mut self.front_turns, self.settings.section) = turn;
     }
 
     /// Work on the network is over: takes what it brought, or why it failed, and shows what that changes of what the reader looks at.
@@ -1470,10 +1580,10 @@ impl View {
     fn wake(&mut self, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
         self.rest = Rest::Awake;
         (self.idle_from, self.edition_at) = (now.up, Some(self.next_edition(now)));
-        self.tracker = Tracker::new(self.width);
+        self.tracker.let_go();
         let due = self.due(now);
         if self.screen.list().is_some_and(|page| !self.facts(0).unshown(page).is_empty()) {
-            self.show_new();
+            self.show_new(now, picture, fonts);
         }
         self.paint(now, picture, fonts);
         let mut steps =
@@ -1555,9 +1665,11 @@ fn over(panel: Panel) -> Step {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::settings::SIZE_NAMES;
+    use crate::domain::settings::{SIZE_NAMES, SIZES};
     use crate::gfx::WHITE;
+    use crate::gfx::font::samples;
     use crate::input::touch::Point;
+    use crate::ui::pages::Standing;
 
     const BATTERY: &str = "POWER_SUPPLY_VOLTAGE_NOW=4318\nPOWER_SUPPLY_CAPACITY=99\n";
     /// 2026-12-15 16:41:01 UTC.
@@ -1571,7 +1683,7 @@ mod tests {
     const NEWS: &str = "state/archive/news-ycombinator-com-news";
     const FETCH: Step = Step::Work(EDITION);
     const FETCHED: Happening = Happening::Worked { job: &EDITION, outcome: Ok("") };
-    /// Places on the panel: the top band, and the two ends of the foot, at the left of which a step back begins.
+    /// Places on the panel: the header, and the two ends of the foot, at the left of which a step back begins.
     const TOP: (i32, i32) = (500, 40);
     const LEFT: (i32, i32) = (60, 1400);
     const RIGHT: (i32, i32) = (1000, 1400);
@@ -1587,7 +1699,12 @@ mod tests {
         fn on(index: &str, fetched: i64) -> Self {
             let edition = Edition { fetched, ..Edition::default() }.write();
             let setup = Setup { settings: "", index, edition: &edition, patterns: "", exceptions: "" };
-            Self { view: View::new(&setup, 1072), picture: Picture::new(1072, 1448, WHITE), fonts: Fonts::default() }
+            let mut fonts = Fonts::default();
+            let looks = Theme::ALL.into_iter().flat_map(|theme| (0..SIZES).map(move |size| (theme, size)));
+            for kind in looks.flat_map(|(theme, size)| themes::strikes(theme, size)) {
+                fonts.add(kind.face, kind.em, samples::strike());
+            }
+            Self { view: View::new(&setup, 1072), picture: Picture::new(1072, 1448, WHITE), fonts }
         }
 
         fn new() -> Self {
@@ -1671,10 +1788,18 @@ mod tests {
             self.tap((area.left + area.width / 2, area.top + area.height / 2))
         }
 
-        /// Taps what the row of state offers.
+        /// Taps the first of the words for what can be done on the page.
         fn press_status(&mut self) -> Vec<Step> {
-            let area = self.view.taps().status;
+            let [area, _] = self.view.taps().status;
             self.press(&area)
+        }
+
+        /// Taps what the menu offers about the network, and closes the menu again.
+        fn press_network(&mut self) -> Vec<Step> {
+            let menu = self.menu();
+            let steps = self.press(&menu.status);
+            self.tap((500, 1300));
+            steps
         }
 
         fn go_home(&mut self) -> Vec<Step> {
@@ -1737,10 +1862,24 @@ mod tests {
             if let Screen::Menu(menu) = &self.view.screen { Some(&menu.page) } else { None }
         }
 
-        /// What the row of state of the open page says.
+        /// What the state of the open page says.
         fn status(&self) -> String {
             let page = self.page().expect("a page of rows is open");
             page.status(&self.view.facts(EVENING)).map_or(String::new(), |status| status.told)
+        }
+
+        /// What the open page says over its rows, and what the menu tells of the network.
+        fn note(&self) -> String {
+            self.page().expect("a page of rows is open").note(&self.view.facts(EVENING))
+        }
+
+        fn network(&self) -> String {
+            self.view.facts(EVENING).network().told
+        }
+
+        fn labels(&self) -> Vec<String> {
+            let page = self.page().expect("a page of rows is open");
+            page.rows(&self.view.facts(EVENING)).into_iter().map(|(row, _)| row.label).collect()
         }
 
         fn loaded(&mut self, path: &str, text: &str) -> Vec<Step> {
@@ -1810,41 +1949,155 @@ mod tests {
         let steps = bench.feed(Happening::Listed(&[]), EVENING, 0);
         let shown = whole(&bench.picture, Waveform::Gc16, true);
         assert_eq!(steps, [Step::Write(library::INDEX.into(), String::new()), shown], "an empty library too is shown");
-        assert_eq!(bench.status(), "No articles yet");
+        assert_eq!(bench.note(), "No articles yet. Fetch them from the menu.");
         let mut late = Bench::on("", EVENING - 86_400);
         late.feed(Happening::Started, EVENING, 0);
         let begun = late.feed(Happening::Listed(&[]), EVENING, 0);
         assert_eq!(begun.last(), Some(&FETCH), "an edition that is due is fetched once the index knows what is kept");
-        assert_eq!(late.status(), "Fetching new articles, 0 so far", "which the page says from the first");
+        assert_eq!(late.note(), "Fetching new articles, 0 so far", "which the page says from the first");
         late.worked(EDITION, Err("No Wi-Fi network in reach."), EVENING);
         let again = late.feed(Happening::Listed(&[]), EVENING, 0);
         assert!(!again.contains(&FETCH), "one that reached no network is not tried on and on");
-        assert_eq!(late.status(), "No Wi-Fi network in reach.");
-        assert!(late.press_status().contains(&FETCH), "but when the reader says so");
+        assert_eq!(late.note(), "No Wi-Fi network in reach.");
+        assert!(late.press_network().contains(&FETCH), "but when the reader says so");
     }
 
     #[test]
     fn empty_page_fills_and_then_stands_still() {
         let mut bench = Bench::new();
         bench.feed(Happening::Listed(&[]), EVENING, 0);
-        assert_eq!(bench.press_status().last(), Some(&Step::ReadSupply));
-        assert_eq!(bench.view.running, [EDITION], "the empty page offers the fetch itself");
+        assert!(bench.press_network().contains(&FETCH));
+        assert_eq!(bench.view.running, [EDITION]);
         let shown = bench.come_in(1);
         assert!(matches!(shown.last(), Some(Step::Show(refresh)) if !refresh.is_full), "an article shows as it comes");
-        assert_eq!((bench.acts().len(), bench.status().as_str()), (1, "Fetching new articles, 1 so far"));
+        assert_eq!((bench.acts().len(), bench.network().as_str()), (1, "Fetching new articles, 1 so far"));
+        assert_eq!(bench.status(), "", "of which the page itself says nothing");
         bench.come_in(60);
         let full = bench.acts().len();
         let Screen::Menu(menu) = &bench.view.screen else { panic!("the front page") };
-        assert!(full > 1 && menu.painted.pages == 1, "{full} rows on one page");
+        assert!(full > 1 && menu.painted.pages.len() == 1, "{full} rows on one page");
         assert_eq!(bench.status(), format!("{} new", 60 - full), "the rest waits");
         let before = bench.view.shown.clone();
         bench.come_in(61);
         assert_eq!(bench.view.shown, before, "and nothing moves");
         let shown = bench.press_status();
         assert_eq!(shown[1], whole(&bench.picture, Waveform::Reagl, false));
-        assert_eq!((bench.acts().len(), bench.status().as_str()), (61, "Fetching new articles, 61 so far"));
-        assert!(bench.press_status().contains(&Step::Stop(Order::Edition)), "which can be stopped");
+        assert_eq!((bench.acts().len(), bench.network().as_str()), (61, "Fetching new articles, 61 so far"));
+        let is_new = |act: &Act| matches!(act, Act::Read(at) if !before.contains(&bench.view.index.entries[*at].key));
+        let Screen::Menu(menu) = &bench.view.screen else { panic!("the front page") };
+        assert!(menu.painted.rows.iter().any(|(_, row)| is_new(&menu.acts[*row])), "at the page that holds the first");
+        assert!(bench.press_network().contains(&Step::Stop(Order::Edition)), "which can be stopped");
         assert!(bench.view.running.is_empty());
+    }
+
+    #[test]
+    fn articles_are_ticked_hidden_and_deleted() {
+        let mut bench = Bench::with_library(3);
+        let path = |number: usize| format!("library/aeon/2026-12-14-{number}.md");
+        let tick = |bench: &mut Bench, row: usize| {
+            let (area, _) = bench.view.rows()[row];
+            bench.tap((40, area.top + area.height / 2))
+        };
+        let word = |bench: &mut Bench, place: usize| {
+            let area = bench.view.taps().status[place];
+            bench.press(&area)
+        };
+        let menu = bench.menu();
+        bench.press(&menu.articles);
+        assert_eq!((bench.page(), bench.status().as_str()), (Some(&Page::Articles), "3 unread, all sources"));
+        let ticked = tick(&mut bench, 1);
+        assert!(
+            matches!(ticked[1], Step::Show(refresh) if !refresh.is_full),
+            "a mark shows without a flash: {ticked:?}"
+        );
+        assert_eq!(bench.status(), "1 ticked");
+        tick(&mut bench, 1);
+        assert_eq!(bench.status(), "3 unread, all sources", "a second tap takes it back");
+        tick(&mut bench, 1);
+        let hidden = word(&mut bench, 0);
+        assert!(
+            matches!(&hidden[1], Step::Write(file, index) if file == library::INDEX && index.contains("\thidden\n"))
+        );
+        assert_eq!(bench.labels(), [path(0), path(2)]);
+        bench.tap(LEFT);
+        assert_eq!(
+            (bench.labels(), bench.status()),
+            (vec![path(0), path(2)], String::new()),
+            "it has left the front page"
+        );
+
+        let menu = bench.menu();
+        bench.press(&menu.articles);
+        word(&mut bench, 0);
+        assert_eq!(bench.page(), Some(&Page::Filter));
+        let hidden = Filter { standing: Standing::Hidden, source: None };
+        bench.choose(&Act::Filter(hidden));
+        bench.tap(LEFT);
+        assert_eq!((bench.labels(), bench.status().as_str()), (vec![path(1)], "1 hidden, all sources"));
+        bench.tap(RIGHT);
+        assert_eq!(bench.status(), "1 ticked", "all that are shown");
+        word(&mut bench, 0);
+        bench.tap(LEFT);
+        assert_eq!((bench.labels().len(), bench.status()), (3, String::new()), "shown again, at its place");
+
+        let menu = bench.menu();
+        bench.press(&menu.articles);
+        tick(&mut bench, 0);
+        word(&mut bench, 1);
+        assert_eq!(bench.status(), "Delete 1 for good?");
+        word(&mut bench, 1);
+        assert_eq!(bench.status(), "1 ticked", "a second tap at the same place deletes nothing");
+        word(&mut bench, 1);
+        assert_eq!(word(&mut bench, 0)[1..], [Step::List, Step::ReadSupply]);
+        let files =
+            ["0.brief.md", "0.lead.png", "0.md", "1.md", "2.md"].map(|name| format!("library/aeon/2026-12-14-{name}"));
+        let steps = bench.feed(Happening::Listed(&files), EVENING, 0);
+        let deleted = files[..3].iter().cloned().map(Step::Delete).collect::<Vec<_>>();
+        assert_eq!(steps[..3], deleted, "with its brief and its pictures");
+        assert!(matches!(&steps[3], Step::Write(file, index) if file == library::INDEX && index.lines().count() == 2));
+        assert_eq!((bench.labels(), bench.status().as_str()), (vec![path(1), path(2)], "2 unread, all sources"));
+    }
+
+    #[test]
+    fn open_article_is_hidden_and_shown_again() {
+        let mut bench = Bench::reading();
+        let press = |bench: &mut Bench| {
+            let [hide, _] = bench.view.taps().actions;
+            bench.press(&hide)
+        };
+        let before = bench.picture.clone();
+        let hidden = press(&mut bench);
+        assert!(
+            matches!(&hidden[1], Step::Write(file, index) if file == library::INDEX && index.contains("\thidden\n"))
+        );
+        let Step::Show(refresh) = &hidden[2] else { panic!("the word changes: {hidden:?}") };
+        assert!(!refresh.is_full && refresh.area.top > 1448 - TARGET, "and nothing else: {:?}", refresh.area);
+        bench.tap(LEFT);
+        assert!(bench.labels().is_empty(), "it has left the list it was opened from");
+        assert!(bench.note().starts_with("Every article here is hidden."), "{}", bench.note());
+
+        let mut bench = Bench::reading();
+        (0..2).for_each(|_| drop(press(&mut bench)));
+        assert!(bench.picture == before, "a second tap takes it back");
+        bench.tap(LEFT);
+        assert_eq!(bench.labels(), ["A Piece"]);
+    }
+
+    #[test]
+    fn several_articles_are_gone_on_with() {
+        let mut bench = Bench::with_library(3);
+        let long: String = (0..300).map(|number| format!("Paragraph {number} of the piece.\n\n")).collect();
+        for (moment, number) in [(1, 2), (2, 1)] {
+            let path = format!("library/aeon/2026-12-14-{number}.md");
+            let row = bench.labels().iter().position(|label| *label == path).expect("it is listed");
+            let (area, _) = bench.view.rows()[row];
+            bench.press(&area);
+            let file = format!("---\ntitle: {path}\nsource: aeon\n---\n\n{long}");
+            bench.feed(Happening::Loaded { path: &path, bytes: file.as_bytes() }, EVENING + moment, 0);
+            bench.tap(LEFT);
+        }
+        let order = [1, 2, 0].map(|number| format!("library/aeon/2026-12-14-{number}.md"));
+        assert_eq!(bench.labels(), order, "the one opened last first, then the one before it");
     }
 
     #[test]
@@ -1870,7 +2123,7 @@ mod tests {
     #[test]
     fn back_leads_to_what_the_settings_were_opened_over() {
         let mut bench = Bench::reading();
-        bench.tap((900, 700));
+        (0..3).for_each(|_| drop(bench.tap((900, 700))));
         bench.open_settings();
         bench.choose(&Act::Open(Page::Theme));
         bench.choose(&Act::Theme(Theme::Newspaper));
@@ -2074,7 +2327,7 @@ mod tests {
             entry.progress
         );
         assert_eq!(left[2], whole(&bench.picture, Waveform::Gc16, true), "and the front page is shown");
-        assert_eq!(bench.view.index.begun(Section::Magazines), Some(0), "which offers to go on with it");
+        assert_eq!(bench.view.index.begun(Section::Magazines), [0], "which offers to go on with it");
     }
 
     #[test]
@@ -2193,7 +2446,7 @@ mod tests {
         let asked = bench.press_status();
         assert!(matches!(asked[1], Step::Show(refresh) if !refresh.is_full), "the page says that it is written");
         assert_eq!(asked[2], Step::Work(job.clone()), "whatever else runs");
-        assert!(bench.view.taps().status.is_empty(), "while it is written there is nothing to tap");
+        assert!(bench.view.taps().status[0].is_empty(), "while it is written there is nothing to tap");
         let steps = bench.worked(job, Ok(""), EVENING);
         let [Step::Write(_, index), Step::Read(path)] = steps.as_slice() else { panic!("the brief's file: {steps:?}") };
         assert!(Index::parse(index).entries[0].has_brief, "the article is marked");
@@ -2219,7 +2472,7 @@ mod tests {
             assert!(!steps.iter().any(|step| matches!(step, Step::Show(_) | Step::Read(_))), "{steps:?}");
             let left = bench.tap(LEFT);
             assert_eq!(left.contains(&Step::Read(KEPT_BRIEF.into())), is_written, "the brief, or why there is none");
-            let Some(Act::Run(again)) = &bench.view.offer else { continue };
+            let Some(Act::Run(again)) = bench.view.offers.first() else { continue };
             assert_eq!((again, is_written), (&Job::Brief(PATH.into()), false));
         }
     }
@@ -2316,7 +2569,8 @@ mod tests {
         assert_eq!(steps, slept, "and the Kindle sleeps again, until the next edition");
         let woken = bench.feed(Happening::Woke, MORNING + 3600, 0);
         assert_eq!(woken.last(), Some(&Step::ReadSupply), "a wake after it finds the edition in and fetches nothing");
-        assert_eq!((bench.acts().len(), bench.view.front_turns), (61, [0, 0]), "and shows it from the first page on");
+        let new = bench.labels().iter().position(|label| label.ends_with("-60.md")).expect("it is listed");
+        assert!(bench.view.rows().iter().any(|(_, row)| *row == new), "and shows the page that holds it");
     }
 
     #[test]
@@ -2475,7 +2729,7 @@ mod tests {
         bench.choose(&Act::Open(Page::Wifi));
         let asked = bench.press_status();
         assert_eq!(asked[2], Step::Work(Job::Scan), "the page says what it waits for, then the scan starts");
-        assert!(bench.view.taps().status.is_empty(), "one scan at a time");
+        assert!(bench.view.taps().status[0].is_empty(), "one scan at a time");
         bench.worked(Job::Scan, Ok("head\na\t2437\t-50\t[WPA2-PSK-CCMP][ESS]\tCafe\n"), EVENING);
         assert_eq!(bench.page(), Some(&Page::Seen), "what it saw takes the page's place");
         bench.choose(&Act::Type("Cafe".into()));
@@ -2518,18 +2772,22 @@ mod tests {
     }
 
     #[test]
-    fn fetch_runs_from_the_settings() {
+    fn sources_show_what_a_fetch_brought() {
         let mut bench = Bench::in_settings();
         bench.choose(&Act::Open(Page::Sources));
-        assert!(bench.press_status().contains(&FETCH));
+        assert!(bench.press_network().contains(&FETCH));
         bench.feed(FETCHED, EVENING, 0);
         let edition = Edition { fetched: EVENING, kept: 3, failed: 1, closed: 0 }.write();
         let shown = bench.loaded(edition::LAST, &edition);
         assert!(matches!(shown.as_slice(), [Step::Show(_)]), "its end shows the page with what it brought: {shown:?}");
-        bench.press_status();
+        bench.press_network();
         bench.worked(EDITION, Err("No Wi-Fi network in reach."), EVENING);
         bench.loaded(edition::LAST, &edition);
-        assert_eq!(bench.status(), "No Wi-Fi network in reach.", "or why it brought nothing");
+        assert_eq!(bench.network(), "No Wi-Fi network in reach.", "the menu tells why it brought nothing");
+        bench.choose(&Act::Browse(Filter { standing: Standing::Any, source: Some(Source::Aeon) }));
+        assert_eq!(bench.status(), "0 articles, Aeon");
+        bench.tap(LEFT);
+        assert_eq!(bench.page(), Some(&Page::Sources), "a step back leads to the source");
         bench.tap(LEFT);
         bench.choose(&Act::Open(Page::Theme));
         assert_eq!(bench.loaded(edition::LAST, &edition), [], "a page that tells nothing of it stays");

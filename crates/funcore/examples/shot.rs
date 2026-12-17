@@ -7,14 +7,14 @@ use voyagex_funcore::codec::png;
 use voyagex_funcore::domain::edition::Edition;
 use voyagex_funcore::domain::library::{self, INDEX, LEAD, LIBRARY};
 use voyagex_funcore::domain::settings::{SIZE_NAMES, Settings, Theme};
-use voyagex_funcore::gfx::WHITE;
 use voyagex_funcore::gfx::face::{Fonts, MEDIUM, file_name};
 use voyagex_funcore::gfx::picture::Picture;
+use voyagex_funcore::gfx::{Rect, WHITE};
 use voyagex_funcore::input::Input;
 use voyagex_funcore::input::keys::Key;
 use voyagex_funcore::input::touch::{Gesture, Point};
 use voyagex_funcore::session::{EXCEPTIONS, FONTS, HYPHEN, PATTERNS};
-use voyagex_funcore::ui::elements::{Canvas, Frame, TARGET};
+use voyagex_funcore::ui::elements::{Canvas, TARGET};
 use voyagex_funcore::ui::keyboard::Keyboard;
 use voyagex_funcore::ui::themes;
 use voyagex_funcore::ui::view::{Happening, Now, Setup, Stamp, Step, View};
@@ -30,63 +30,78 @@ const MOMENT: i64 = 1_797_352_861;
 const TOP: &str = "tap 500 40";
 const LEFT: &str = "tap 60 1400";
 const RIGHT: &str = "tap 1000 1400";
+const ARTICLES: &str = "articles";
 const SETTINGS: &str = "settings";
 const HOME: &str = "home";
-/// The inputs that walk through the screens, each with the name of the picture that is kept after it, where it has one; `row` taps a row of the list that is shown, counted from 1 with the row of state and the groups' names, `home` the way home at the foot, and `settings` the menu's button.
-const WALK: [(&str, &str); 46] = [
+/// The inputs that walk through the screens, each with the name of the picture that is kept after it, where it has one; `row` taps a row of the list that is shown and `mark` the mark before it, both counted from 1, `word` one of the words for what can be done, `home` the way home at the foot, and `articles` and `settings` the menu's buttons.
+const WALK: [(&str, &str); 63] = [
     ("", "front"),
-    ("row 6", "article"),
+    (TOP, "menu"),
+    ("tap 500 1200", ""),
+    ("row 3", "article"),
     (RIGHT, "brief-offer"),
     (LEFT, ""),
     (LEFT, "front-read"),
     ("key power", "sleep"),
     ("key power", "awake"),
-    ("row 5", "long-1"),
+    ("row 3", "long-1"),
     ("swipe 900 700 200 700", "long-2"),
     (RIGHT, "brief-1"),
     ("key next", "brief-2"),
     (LEFT, ""),
-    (TOP, "menu"),
+    (TOP, "menu-over"),
     ("tap 800 200", "menu-light"),
     ("tap 500 1200", "menu-closed"),
     (LEFT, "front-begun"),
-    ("key next", "front-2"),
     (RIGHT, "archives"),
-    ("row 5", "text-1"),
+    ("row 4", "text-1"),
     (LEFT, ""),
     ("row 1", "shelf-hackernews"),
     (RIGHT, "archive-hackernews"),
     (LEFT, ""),
     (LEFT, ""),
     ("row 2", "archive-typewriter"),
-    ("row 2", "shelf-typewriter"),
+    ("row 1", "shelf-typewriter"),
     (LEFT, ""),
     (LEFT, ""),
     ("row 3", "archive-textfiles"),
-    ("row 2", "shelf-textfiles"),
-    ("row 3", "text-awaited"),
+    ("row 1", "shelf-textfiles"),
+    ("row 2", "text-awaited"),
     (TOP, "menu-busy"),
     ("tap 500 1200", ""),
     (HOME, "archives-home"),
+    (TOP, ""),
+    (ARTICLES, "articles"),
+    ("mark 1", ""),
+    ("mark 3", "articles-ticked"),
+    ("word 2", "articles-delete"),
+    ("word 2", ""),
+    ("word 1", "articles-left"),
+    ("word 1", "filter"),
+    ("row 3", ""),
+    (LEFT, "articles-hidden"),
+    (LEFT, ""),
+    (LEFT, "front-without"),
+    (RIGHT, ""),
     (TOP, ""),
     (SETTINGS, "settings"),
     ("row 1", "settings-theme"),
     (LEFT, ""),
     ("row 2", "settings-sources"),
-    ("row 3", "settings-source"),
+    ("row 4", "settings-source"),
     (LEFT, ""),
+    (LEFT, ""),
+    ("row 3", "settings-briefs"),
     (LEFT, ""),
     ("row 4", "settings-wifi"),
     (LEFT, ""),
     ("row 5", "settings-device"),
     (LEFT, ""),
+    (LEFT, ""),
 ];
-/// The columns a rule crosses that parts two rows, its most pixels, and the lightest gray it is drawn in.
-const ACROSS: core::ops::Range<usize> = 200..872;
-const THICK: usize = 8;
-const RULE: u8 = 0x66;
-/// The bytes free on a userstore and those it holds, as on the Kindle.
+/// The bytes free on a userstore and those it holds, and the battery's file, as on the Kindle.
 const STORAGE: (u64, u64) = (2_890_000_000, 3_260_000_000);
+const BATTERY: &str = "POWER_SUPPLY_VOLTAGE_NOW=4198\nPOWER_SUPPLY_CAPACITY=88\n";
 
 struct Shell {
     view: View,
@@ -124,6 +139,10 @@ impl Shell {
                     )
                 }
                 Step::Suspend => self.view.feed(Happening::Refused, &now, &mut self.picture, &self.fonts),
+                Step::ReadSupply => {
+                    let supply = Happening::Supply { battery: BATTERY, cable: "0" };
+                    self.view.feed(supply, &now, &mut self.picture, &self.fonts)
+                }
                 Step::ReadStorage => {
                     let (free, total) = STORAGE;
                     self.view.feed(Happening::Storage { free, total }, &now, &mut self.picture, &self.fonts)
@@ -142,54 +161,51 @@ impl Shell {
         }
     }
 
-    /// Taps a row of the list that is shown, a little above the rule that ends it; one that the page does not hold is looked for on the next.
-    fn tap_row(&mut self, theme: Theme, row: usize) {
-        let is_ruled = |line: &[u8]| line[ACROSS].iter().all(|pixel| *pixel <= RULE);
-        let lines: Vec<bool> = self.picture.pixels().chunks(WIDTH).map(is_ruled).collect();
-        let mut rules = Vec::new();
-        let mut at = 0;
-        for run in lines.chunk_by(|one, other| one == other) {
-            at += run.len();
-            // Terminal's title band is no rule, nor is what its words leave of it.
-            let is_band = theme == Theme::Terminal && at <= TARGET as usize;
-            if run[0] && run.len() <= THICK && !is_band {
-                rules.push(at as i32);
-            }
-        }
-        // The rules of the chrome over the list and under it; Terminal's foot has one where it holds the sections, which leave half of the last line light.
-        let (above, below) = match theme {
-            Theme::Terminal => (0, usize::from(!lines[HEIGHT - 1])),
-            Theme::Book => (1, 1),
-            Theme::Newspaper => (2, 1),
-            Theme::Mac => (3, 1),
-        };
-        let held = rules.len().saturating_sub(above + below);
-        assert!(held > 0, "{}: a list is shown", theme.name());
-        if row > held {
-            self.feed(Happening::Request(Input::Key(Key::Next)));
-            // The row of state and the group's name stand on every page.
-            return self.tap_row(theme, row - held + 2);
-        }
-        let at = Point { x: WIDTH as i32 / 2, y: rules[above + row - 1] - TARGET / 3 };
-        self.feed(Happening::Request(Input::Gesture(Gesture::Tap(at))));
+    fn tap(&mut self, x: i32, y: i32) {
+        self.feed(Happening::Request(Input::Gesture(Gesture::Tap(Point { x, y }))));
     }
 
-    /// Taps the menu's button, which stands over the black edge the menu ends in.
-    fn tap_settings(&mut self) {
+    /// Taps the middle of an area.
+    fn press(&mut self, area: Rect) {
+        assert!(!area.is_empty(), "there is something to tap");
+        self.tap(area.left + area.width / 2, area.top + area.height / 2);
+    }
+
+    /// Where a row of the list that is shown lies; one that the page does not hold is looked for on the next.
+    fn row(&mut self, row: usize) -> Rect {
+        while !self.view.rows().iter().any(|(_, at)| at + 1 == row) {
+            let before = self.view.rows().to_vec();
+            self.feed(Happening::Request(Input::Key(Key::Next)));
+            assert_ne!(self.view.rows(), before, "there is a row {row}");
+        }
+        self.view.rows().iter().find(|(_, at)| at + 1 == row).map(|(area, _)| *area).unwrap_or_default()
+    }
+
+    /// Taps one of the menu's two buttons, which stand side by side over the black edge the menu ends in.
+    fn tap_button(&mut self, place: i32) {
         let is_edge = |line: &[u8]| line.iter().all(|pixel| *pixel == 0);
         let edge = self.picture.pixels().chunks(WIDTH).position(is_edge).expect("the menu is open");
-        let at = Point { x: WIDTH as i32 / 2, y: edge as i32 - TARGET / 2 };
-        self.feed(Happening::Request(Input::Gesture(Gesture::Tap(at))));
+        self.tap(WIDTH as i32 * (2 * place + 1) / 4, edge as i32 - TARGET / 2);
     }
 
-    /// Taps the way home, which every screen has at the same place.
-    fn tap_home(&mut self) {
-        let look = themes::look(self.view.settings().theme, self.view.settings().size);
-        let mut picture = self.picture.clone();
-        let mut canvas = Canvas { picture: &mut picture, fonts: &self.fonts, look: &look };
-        let home = canvas.frame(&Frame::default()).taps.home;
-        let at = Point { x: home.left + home.width / 2, y: home.top + home.height / 2 };
-        self.feed(Happening::Request(Input::Gesture(Gesture::Tap(at))));
+    /// Does what a line of the walk says.
+    fn walk(&mut self, line: &str) {
+        let number = |text: &str| text.parse::<usize>().expect("a number from 1 on");
+        match line.split_once(' ') {
+            Some(("row", row)) => {
+                let area = self.row(number(row));
+                self.press(area);
+            }
+            Some(("mark", row)) => {
+                let area = self.row(number(row));
+                self.tap(area.left, area.top + area.height / 2);
+            }
+            Some(("word", word)) => self.press(self.view.taps().status[number(word) - 1]),
+            None if line == HOME => self.press(self.view.taps().home),
+            None if line == ARTICLES => self.tap_button(0),
+            None if line == SETTINGS => self.tap_button(1),
+            _ => Input::parse(line).into_iter().for_each(|input| self.feed(Happening::Request(input))),
+        }
     }
 
     fn keep(&self, file: &Path) {
@@ -254,12 +270,7 @@ fn main() {
         };
         shell.feed(Happening::Started);
         for (line, name) in WALK {
-            match line.strip_prefix("row ") {
-                Some(row) => shell.tap_row(theme, row.parse().expect("a row's number")),
-                None if line == SETTINGS => shell.tap_settings(),
-                None if line == HOME => shell.tap_home(),
-                None => Input::parse(line).into_iter().for_each(|input| shell.feed(Happening::Request(input))),
-            }
+            shell.walk(line);
             if !name.is_empty() {
                 shell.keep(&out.join(format!("{}-{name}.png", theme.name())));
             }

@@ -3,13 +3,12 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cmp::Reverse;
 
 use crate::base::time::Zone;
 use crate::domain::archive::{self, Line, Shelf};
 use crate::domain::edition::{Edition, Feeds, Order};
 use crate::domain::job::Job;
-use crate::domain::library::{Index, Section};
+use crate::domain::library::{Entry, Index, Progress, Section};
 use crate::domain::power::Supply;
 use crate::domain::settings::{EFFORTS, Language, Settings, Theme};
 use crate::domain::sources::{Kind, Source};
@@ -20,26 +19,29 @@ use crate::ui::screens::menu::Row;
 
 const NEVER: &str = "none yet";
 const GIGABYTE: u64 = 1_000_000_000;
-/// The names of the front page's groups: the article to go on with, the others by their date, and what was opened from the archives.
-const BEGUN: &str = "Continue reading";
-const LATEST: &str = "Latest";
-const OPENED: &str = "Opened from here, latest first";
+/// The name over what was opened from the archives.
+const OPENED: &str = "Opened from here";
+/// What stands at the right of a row that leads to a list.
+const ONWARD: &str = "\u{203A}";
 /// The word that leads from the first list of Hacker News to the others.
 const LISTS: &str = "Lists";
+const ALL_SOURCES: &str = "All sources";
 const EDITION: Job = Job::Fetch(Order::Edition);
 
-/// A page of rows: the front page, a shelf of an archive, or one of the settings.
+/// A page of rows: the front page, a shelf of an archive, the articles to be managed, or one of the settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Page {
     /// The section that is open.
     Front,
     /// The last of these shelves, each by its name and its address, opened from the one before it; the first is its archive's.
     Shelf(Vec<(String, String)>),
+    /// The articles to be ticked and then hidden or deleted.
+    Articles,
+    /// Which of them are shown.
+    Filter,
     Root,
     Theme,
     Sources,
-    /// The articles of one source.
-    Source(Source),
     Briefs,
     Model,
     Effort,
@@ -54,11 +56,79 @@ pub enum Page {
     Stock,
 }
 
+/// How an article has to stand to be shown among those to be managed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Standing {
+    /// Neither finished nor hidden.
+    #[default]
+    Unread,
+    Finished,
+    Hidden,
+    Any,
+}
+
+impl Standing {
+    pub const ALL: [Self; 4] = [Self::Unread, Self::Finished, Self::Hidden, Self::Any];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Unread => "Unread",
+            Self::Finished => "Finished",
+            Self::Hidden => "Hidden",
+            Self::Any => "All articles",
+        }
+    }
+}
+
+/// Which articles are shown to be managed: how they stand, and the source that brought or picked them where it is one alone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Filter {
+    pub standing: Standing,
+    pub source: Option<Source>,
+}
+
+impl Filter {
+    fn takes(&self, entry: &Entry) -> bool {
+        let is_read = entry.progress == Progress::Read;
+        let is_meant = match self.standing {
+            Standing::Unread => !entry.is_hidden && !is_read,
+            Standing::Finished => !entry.is_hidden && is_read,
+            Standing::Hidden => entry.is_hidden,
+            Standing::Any => true,
+        };
+        is_meant && self.source.is_none_or(|source| entry.is_from(source))
+    }
+}
+
+/// What the page of articles shows, and those of them that are ticked.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sorting {
+    pub filter: Filter,
+    /// Their paths.
+    pub ticked: BTreeSet<String>,
+    /// Whether the reader is asked if they are to be deleted.
+    pub is_asked: bool,
+}
+
 /// What a tap asks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Act {
     Nothing,
     Open(Page),
+    /// Open the page of articles with this filter.
+    Browse(Filter),
+    /// Show the articles of this filter.
+    Filter(Filter),
+    /// Tick the article at this place in the index, or untick it.
+    Tick(usize),
+    /// Tick every article that is shown, or none.
+    TickAll(bool),
+    /// Hide the articles that are ticked, or show them again.
+    Hide(bool),
+    /// Ask whether the articles that are ticked are to be deleted, or leave it.
+    Ask(bool),
+    /// Delete the articles that are ticked.
+    Delete,
     /// Open the article at this place in the index.
     Read(usize),
     /// Open the page of an archive's piece that is not here yet, and fetch it.
@@ -77,21 +147,22 @@ pub enum Act {
     End(Ending),
 }
 
-/// What the row under the top band says, and the word at its right with what a tap there does.
+/// What is the case on a page, and up to two words for what can be done about it, each with what a tap on it does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Status {
     pub told: String,
-    pub offer: Option<(&'static str, Act)>,
+    pub offers: Vec<(&'static str, Act)>,
 }
 
 impl Status {
     pub fn new(told: &str, word: &'static str, act: Act) -> Self {
-        Self { told: told.into(), offer: Some((word, act)) }
+        Self { told: told.into(), offers: vec![(word, act)] }
     }
 
-    /// What is told and the word for what can be done, as the row is set.
-    pub fn words(&self) -> (&str, &str) {
-        (self.told.trim_end_matches('.'), self.offer.as_ref().map_or("", |(word, _)| word))
+    /// What is told and the words for what can be done, as they are set.
+    pub fn words(&self) -> (&str, [&str; 2]) {
+        let word = |place: usize| self.offers.get(place).map_or("", |(word, _)| word);
+        (self.told.trim_end_matches('.'), [word(0), word(1)])
     }
 }
 
@@ -110,6 +181,7 @@ pub struct Facts<'a> {
     /// The keys of what the open list shows: first as many as it was opened with, then what came since, each where it was added.
     pub shown: &'a [String],
     pub opened: usize,
+    pub sorting: &'a Sorting,
     /// What runs on the network, what was asked for last at the end; and what failed when it last ran, each with why.
     pub running: &'a [Job],
     pub failed: &'a [(Job, String)],
@@ -139,6 +211,11 @@ pub fn battery(supply: Option<Supply>) -> String {
         Some(supply) => format!("{} %", supply.percent),
         None => "not read".into(),
     }
+}
+
+/// The word that takes an article out of the lists, or brings back one that is hidden.
+pub fn hiding(is_hidden: bool) -> &'static str {
+    if is_hidden { "Unhide" } else { "Hide" }
 }
 
 /// Rows that stand one under the other in a group of this name.
@@ -173,17 +250,21 @@ impl Facts<'_> {
         places.get(self.feeds.article(&line.key())).copied()
     }
 
+    /// Whether a piece of a list, whose article is at this place where it is here, opens when it is tapped and is not hidden.
+    fn is_open(&self, line: &Line, article: Option<usize>) -> bool {
+        article.map_or(!line.is_story(), |at| !self.index.entries[at].is_hidden)
+    }
+
     /// The keys of all that a page could show by now, in its order: what opens when it is tapped.
     pub fn openable(&self, page: &Page) -> Vec<String> {
         match page {
             Page::Front if self.settings.section == Section::Magazines => {
-                let delivered = self.index.entries.iter().filter(|entry| entry.section() == Section::Magazines);
-                delivered.map(|entry| entry.key.clone()).collect()
+                let is_meant = |entry: &&Entry| !entry.is_hidden && entry.section() == Section::Magazines;
+                self.index.entries.iter().filter(is_meant).map(|entry| entry.key.clone()).collect()
             }
             Page::Shelf(_) => {
                 let places = self.places();
-                let opens =
-                    |line: &&Line| !line.is_shelf && (!line.is_story() || self.article_of(line, &places).is_some());
+                let opens = |line: &&Line| !line.is_shelf && self.is_open(line, self.article_of(line, &places));
                 self.newer.unwrap_or(self.shelf).lines.iter().filter(opens).map(Line::key).collect()
             }
             _ => Vec::new(),
@@ -198,27 +279,61 @@ impl Facts<'_> {
         keys
     }
 
-    /// The rows of the section that is open: what comes by itself, by its date, under the article to go on with; or the archives over what was opened from them.
+    /// The rows of the section that is open: what comes by itself, or the archives over what was opened from them; in both the articles to go on with first, and the others by their date.
     fn front(&self) -> Vec<(Row, Act)> {
         let (entries, section) = (&self.index.entries, self.settings.section);
-        match section {
+        let held: Vec<usize> = match section {
             Section::Magazines => {
-                let (begun, places) = (self.index.begun(section), self.places());
-                let held = self.shown.iter().filter_map(|key| places.get(key.as_str()).copied());
-                let held = held.filter(|at| Some(*at) != begun).map(|at| self.article(at));
-                grouped(BEGUN, begun.into_iter().map(|at| self.article(at))).chain(grouped(LATEST, held)).collect()
+                let places = self.places();
+                self.shown.iter().filter_map(|key| places.get(key.as_str()).copied()).collect()
             }
             Section::Archives => {
-                let mut held: Vec<usize> = (0..entries.len()).filter(|at| entries[*at].section() == section).collect();
-                held.sort_by_key(|at| Reverse(entries[*at].opened));
-                let archives = Source::ALL.into_iter().filter(|source| source.kind() == Kind::Archive).map(|source| {
-                    let row = Row { said: source.about().into(), ..Row::new(source.title(), "") };
-                    (row, Act::Open(Page::archive(source)))
-                });
-                let held = held.into_iter().filter(|at| entries[*at].opened > 0).map(|at| self.article(at));
-                archives.chain(grouped(OPENED, held)).collect()
+                let is_meant = |at: &usize| entries[*at].opened > 0 && entries[*at].section() == section;
+                (0..entries.len()).filter(is_meant).collect()
             }
+        };
+        let begun = self.index.begun(section);
+        let others = held.into_iter().filter(|at| !entries[*at].is_hidden && !begun.contains(at));
+        let articles = begun.iter().copied().chain(others).map(|at| self.article(at));
+        if section == Section::Magazines {
+            return articles.collect();
         }
+        let archives = Source::ALL.into_iter().filter(|source| source.kind() == Kind::Archive).map(|source| {
+            let row = Row { said: source.about().into(), ..Row::new(source.title(), ONWARD) };
+            (row, Act::Open(Page::archive(source)))
+        });
+        let parted = |(row, act): (Row, Act)| (Row { is_parted: !row.group.is_empty(), ..row }, act);
+        archives.chain(grouped(OPENED, articles).map(parted)).collect()
+    }
+
+    /// The places of the articles that the filter takes, the newest first.
+    pub fn managed(&self) -> Vec<usize> {
+        let entries = &self.index.entries;
+        (0..entries.len()).filter(|at| self.sorting.filter.takes(&entries[*at])).collect()
+    }
+
+    /// How many articles are shown to be managed, or how many are ticked with what can be done to them.
+    fn sorted(&self) -> Status {
+        let Sorting { filter, ticked, is_asked } = self.sorting;
+        let count = ticked.len();
+        if *is_asked {
+            // What leaves them stands where deletion was asked for, so that a second tap there deletes nothing.
+            let offers = vec![("Delete", Act::Delete), ("Keep", Act::Ask(false))];
+            return Status { told: format!("Delete {count} for good?"), offers };
+        }
+        if count > 0 {
+            let mut entries = self.index.entries.iter().filter(|entry| ticked.contains(&entry.path));
+            let is_hidden = entries.all(|entry| entry.is_hidden);
+            let offers = vec![(hiding(is_hidden), Act::Hide(!is_hidden)), ("Delete", Act::Ask(true))];
+            return Status { told: format!("{count} ticked"), offers };
+        }
+        let shown = match (self.managed().len(), filter.standing) {
+            (1, Standing::Any) => "1 article".into(),
+            (count, Standing::Any) => format!("{count} articles"),
+            (count, standing) => format!("{count} {}", standing.title().to_lowercase()),
+        };
+        let source = filter.source.map_or("all sources", Source::title);
+        Status::new(&format!("{shown}, {source}"), "Filter", Act::Open(Page::Filter))
     }
 
     /// The rows of the list that is open: in its order its further lists and the pieces it was opened with, then those that came since; the first of each group under its name.
@@ -241,11 +356,15 @@ impl Facts<'_> {
         let mut before = "";
         let mut rows = Vec::new();
         for (group, _, line) in first.chain(then) {
+            let article = self.article_of(line, &places);
             let (row, act) = if line.is_shelf {
                 let further = (archive::title(line), line.url.clone());
                 let trail = trail.iter().cloned().chain([further]).collect();
-                (Row { said: line.said.clone(), ..Row::new(&line.title, "") }, Act::Open(Page::Shelf(trail)))
-            } else if let Some(at) = self.article_of(line, &places) {
+                (Row { said: line.said.clone(), ..Row::new(&line.title, ONWARD) }, Act::Open(Page::Shelf(trail)))
+            } else if !self.is_open(line, article) {
+                // It was hidden or deleted since the list was opened.
+                continue;
+            } else if let Some(at) = article {
                 self.article(at)
             } else {
                 // Who wrote a piece that its list does not say it of may stand on its page.
@@ -271,7 +390,7 @@ impl Facts<'_> {
         let is_silent = answered != 0 && zone.day(answered) < zone.day(self.edition.fetched);
         let said = if is_silent { format!("Last answered {}", zone.day(answered)) } else { String::new() };
         let row = Row { said, ..Row::new(source.title(), &listing::count(self.index, source)) };
-        (row, Act::Open(Page::Source(source)))
+        (row, Act::Browse(Filter { standing: Standing::Any, source: Some(source) }))
     }
 
     /// What is told of a job while it runs.
@@ -293,11 +412,11 @@ impl Facts<'_> {
             Job::Join(network) => format!("Joining {}", network.ssid),
             Job::Models => "Asking OpenAI for its models".into(),
         };
-        let offer = match job {
-            Job::Fetch(order @ (Order::Edition | Order::List { .. })) => Some(("Stop", Act::Stop(order.clone()))),
-            _ => None,
+        let offers = match job {
+            Job::Fetch(order @ (Order::Edition | Order::List { .. })) => vec![("Stop", Act::Stop(order.clone()))],
+            _ => Vec::new(),
         };
-        Status { told, offer }
+        Status { told, offers }
     }
 
     /// How the last of these jobs stands: what it does, or why it failed; nothing where it did neither.
@@ -309,12 +428,16 @@ impl Facts<'_> {
         })
     }
 
+    /// Whether no article has come by itself yet.
+    fn is_bare(&self) -> bool {
+        self.index.entries.iter().all(|entry| entry.section() != Section::Magazines)
+    }
+
     /// How the fetch of new articles stands.
     fn fetch(&self) -> Status {
         self.state(|job| *job == EDITION).unwrap_or_else(|| {
-            let is_bare = self.index.entries.iter().all(|entry| entry.section() != Section::Magazines);
             let told = match self.edition {
-                Edition { fetched, kept, .. } if !is_bare && *fetched > 0 => {
+                Edition { fetched, kept, .. } if !self.is_bare() && *fetched > 0 => {
                     let new = if *kept == 0 { "nothing new".into() } else { format!("{kept} new") };
                     format!("Last fetch {}: {new}", self.clock(*fetched))
                 }
@@ -339,9 +462,19 @@ impl Page {
         Self::Shelf(vec![(source.title().into(), first.unwrap_or_else(|| source.feed().into()))])
     }
 
+    /// Whether it is a list to read from: the front page or a shelf.
+    pub fn is_list(&self) -> bool {
+        matches!(self, Self::Front | Self::Shelf(_))
+    }
+
+    /// Whether it is the page of articles to be managed or that of its filter.
+    pub fn is_managing(&self) -> bool {
+        matches!(self, Self::Articles | Self::Filter)
+    }
+
     /// Whether it is a page of the settings.
     pub fn is_setting(&self) -> bool {
-        !matches!(self, Self::Front | Self::Shelf(_))
+        !self.is_list() && !self.is_managing()
     }
 
     /// The address of the shelf it shows.
@@ -349,13 +482,13 @@ impl Page {
         if let Self::Shelf(trail) = self { trail.last().map(|(_, url)| url.as_str()) } else { None }
     }
 
-    /// The page a step back leads to; none from the front page and from the first of the settings.
+    /// The page a step back leads to; none from the front page, from the articles and from the first of the settings.
     pub fn parent(&self) -> Option<Self> {
         match self {
-            Self::Front | Self::Root => None,
+            Self::Front | Self::Articles | Self::Root => None,
             Self::Shelf(trail) if trail.len() > 1 => Some(Self::Shelf(trail[..trail.len() - 1].into())),
             Self::Shelf(_) => Some(Self::Front),
-            Self::Source(_) => Some(Self::Sources),
+            Self::Filter => Some(Self::Articles),
             Self::Known(_) | Self::Seen => Some(Self::Wifi),
             Self::Model | Self::Effort | Self::Language => Some(Self::Briefs),
             Self::Stock => Some(Self::Device),
@@ -367,10 +500,11 @@ impl Page {
         let title = match self {
             Self::Front => "Voyagex",
             Self::Shelf(trail) => trail.last().map_or("", |(title, _)| title.as_str()),
+            Self::Articles => "Articles",
+            Self::Filter => "Filter",
             Self::Root => "Settings",
             Self::Theme => "Theme",
             Self::Sources => "Sources",
-            Self::Source(source) => source.title(),
             Self::Briefs => "Briefs",
             Self::Model => "Model",
             Self::Effort => "Effort",
@@ -382,7 +516,7 @@ impl Page {
         title.into()
     }
 
-    /// The row of state of a page whose rows come over the network; none for any other.
+    /// The state of a page whose rows come over the network or are to be managed; none for any other.
     pub fn status(&self, facts: &Facts) -> Option<Status> {
         let new = facts.unshown(self).len();
         if new > 0 {
@@ -390,8 +524,7 @@ impl Page {
         }
         let count = |count: usize| if count == 1 { "1 network".into() } else { format!("{count} networks") };
         match self {
-            Self::Front if facts.settings.section == Section::Archives => None,
-            Self::Front | Self::Sources => Some(facts.fetch()),
+            Self::Articles => Some(facts.sorted()),
             Self::Shelf(_) => {
                 let url = self.shelf().filter(|url| Shelf::known(url).is_none())?;
                 let is_its = |job: &Job| matches!(job, Job::Fetch(order) if order.list() == Some(url));
@@ -426,12 +559,14 @@ impl Page {
     /// What the page says over its rows; nothing on most.
     pub fn note(&self, facts: &Facts) -> String {
         match self {
+            Self::Front if facts.front().is_empty() => match facts.state(|job| *job == EDITION) {
+                Some(status) => status.told,
+                None if facts.is_bare() => "No articles yet. Fetch them from the menu.".into(),
+                None => "Every article here is hidden. Articles, in the menu, shows them again.".into(),
+            },
             Self::Sources if facts.edition.closed + facts.edition.failed > 0 => {
                 let Edition { closed, failed, .. } = facts.edition;
                 format!("Of the last fetch {closed} were not readable, and {failed} failed.")
-            }
-            Self::Source(source) if !facts.index.entries.iter().any(|entry| entry.is_from(*source)) => {
-                "There is no article of it here.".into()
             }
             Self::Known(ssid) => ssid.clone(),
             Self::Model if facts.models.is_empty() => "OpenAI lists no model from version 6 on.".into(),
@@ -440,12 +575,20 @@ impl Page {
         }
     }
 
-    /// The word at the right of the page's foot with the page a tap on it opens.
-    pub fn action(&self) -> Option<(&'static str, Self)> {
-        let Self::Shelf(trail) = self else { return None };
-        let lists = (LISTS.into(), Source::HackerNews.feed().into());
-        let is_first = *self == Self::archive(Source::HackerNews);
-        is_first.then(|| (LISTS, Self::Shelf(trail.iter().cloned().chain([lists]).collect())))
+    /// The word at the right of the page's foot with what a tap on it does.
+    pub fn action(&self, facts: &Facts) -> Option<(&'static str, Act)> {
+        match self {
+            Self::Shelf(trail) if *self == Self::archive(Source::HackerNews) => {
+                let lists = (LISTS.into(), Source::HackerNews.feed().into());
+                Some((LISTS, Act::Open(Self::Shelf(trail.iter().cloned().chain([lists]).collect()))))
+            }
+            Self::Articles => match facts.managed().len() {
+                0 => None,
+                all if all == facts.sorting.ticked.len() => Some(("Untick all", Act::TickAll(false))),
+                _ => Some(("Tick all", Act::TickAll(true))),
+            },
+            _ => None,
+        }
     }
 
     /// The page's rows, each with what a tap on it asks for.
@@ -475,9 +618,21 @@ impl Page {
                 };
                 Section::ALL.into_iter().flat_map(of).collect()
             }
-            Self::Source(source) => {
-                let held = facts.index.entries.iter().enumerate().filter(|(_, entry)| entry.is_from(*source));
-                held.map(|(at, _)| facts.article(at)).collect()
+            Self::Articles => {
+                let row = |at: usize| {
+                    let entry = &facts.index.entries[at];
+                    (listing::managed(entry, facts.sorting.ticked.contains(&entry.path)), Act::Read(at))
+                };
+                facts.managed().into_iter().map(row).collect()
+            }
+            Self::Filter => {
+                let now = facts.sorting.filter;
+                let choice = |title: &str, filter: Filter| (Row::choice(title, filter == now), Act::Filter(filter));
+                let standings = Standing::ALL.map(|standing| choice(standing.title(), Filter { standing, ..now }));
+                let sources = [None].into_iter().chain(Source::ALL.map(Some));
+                let sources =
+                    sources.map(|source| choice(source.map_or(ALL_SOURCES, Source::title), Filter { source, ..now }));
+                grouped("Show", standings.into_iter()).chain(grouped("From", sources)).collect()
             }
             Self::Briefs => vec![
                 (Row::new(&Self::Model.title(), &settings.model), Act::Run(Job::Models)),
@@ -541,7 +696,7 @@ impl Page {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::library::{Entry, Position, Progress};
+    use crate::domain::library::Position;
 
     /// 2026-12-15 16:41:01 UTC.
     const NOW: i64 = 1_797_352_861;
@@ -574,12 +729,13 @@ mod tests {
         }
     }
 
-    /// What a page is shown of: a section, the articles there are, what of them the page does not show yet, with how many it was opened where not with all, and what runs and what failed.
+    /// What a page is shown of: a section, the articles there are, how they are managed, what of them the page does not show yet, with how many it was opened where not with all, and what runs and what failed.
     #[derive(Default)]
     struct Case<'a> {
         section: Section,
         entries: &'a [Entry],
-        hidden: &'a [&'a str],
+        sorting: Sorting,
+        coming: &'a [&'a str],
         opened: Option<usize>,
         running: &'a [Job],
         failed: &'a [(Job, String)],
@@ -592,13 +748,20 @@ mod tests {
         acts: Vec<Act>,
         note: String,
         status: Option<Status>,
+        action: Option<(&'static str, Act)>,
         network: Status,
     }
 
+    /// What a state says, and the words for what can be done about it.
+    fn words(status: &Status) -> (&str, Vec<&str>) {
+        let (told, words) = status.words();
+        (told, words.into_iter().filter(|word| !word.is_empty()).collect())
+    }
+
     impl Shown {
-        /// What the row of state says, and its word.
-        fn told(&self) -> (&str, &str) {
-            self.status.as_ref().map_or(("", ""), Status::words)
+        /// What the page's state says, and its words.
+        fn told(&self) -> (&str, Vec<&str>) {
+            self.status.as_ref().map_or(("", Vec::new()), words)
         }
 
         /// Of each row its label and its detail.
@@ -633,6 +796,7 @@ mod tests {
             newer: None,
             shown: &[],
             opened: 0,
+            sorting: &case.sorting,
             running: case.running,
             failed: case.failed,
             arrived: 34,
@@ -651,10 +815,11 @@ mod tests {
             now: NOW,
         };
         let mut keys = facts.openable(page);
-        keys.retain(|key| !case.hidden.contains(&key.as_str()));
+        keys.retain(|key| !case.coming.contains(&key.as_str()));
         (facts.shown, facts.opened) = (&keys, case.opened.unwrap_or(keys.len()));
         let (rows, acts) = page.rows(&facts).into_iter().unzip();
-        Shown { rows, acts, note: page.note(&facts), status: page.status(&facts), network: facts.network() }
+        let (note, status, action) = (page.note(&facts), page.status(&facts), page.action(&facts));
+        Shown { rows, acts, note, status, action, network: facts.network() }
     }
 
     /// A page with one article of Aeon's, never opened.
@@ -667,68 +832,128 @@ mod tests {
         shown(page, &Case { entries: &entries, running, ..Case::default() })
     }
 
+    /// The same article at another stage.
+    fn at(progress: Progress, entry: Entry) -> Entry {
+        Entry { progress, ..entry }
+    }
+
     #[test]
-    fn magazines_stand_by_their_date_under_the_one_to_go_on_with() {
-        let entries = [
-            entry(Source::Aeon, "new", "2026-12-15", 0),
-            entry(Source::Aeon, "begun", "2026-12-01", 7),
-            entry(Source::ThreeQuarks, "before", "2026-12-10", 5),
-            entry(Source::HackerNews, "thread", "2026-12-14", 9),
-        ];
-        let front = shown(&Page::Front, &Case { entries: &entries, ..Case::default() });
-        let expected = [("Continue reading", "begun"), ("Latest", "new"), ("", "before")];
-        assert_eq!(front.groups(), expected, "each once, and nothing of an archive");
-        assert_eq!(front.acts[0], Act::Read(3), "at its place in the index");
-        assert_eq!(front.told(), ("Last fetch 2026-12-14 17:41: 3 new", "Fetch now"));
-        let front = shown(&Page::Front, &Case { entries: &entries[..1], ..Case::default() });
-        assert_eq!(front.groups(), [("Latest", "new")], "without one to go on with there is no such group");
-        let front = shown(&Page::Front, &Case { entries: &entries, hidden: &["aeon.co/new"], ..Case::default() });
-        assert_eq!(front.groups()[1], ("Latest", "before"), "what came since stands behind the row of state");
+    fn both_sections_stand_in_one_order() {
+        let of = |source: Source| {
+            [
+                at(Progress::Unread, entry(source, "new", "2026-12-15", 4)),
+                at(Progress::Read, entry(source, "finished", "2026-12-14", 8)),
+                entry(source, "begun", "2026-12-01", 7),
+                entry(source, "begun before", "2026-12-10", 5),
+                Entry { is_hidden: true, ..entry(source, "hidden", "2026-12-12", 9) },
+            ]
+        };
+        let entries = [of(Source::Aeon), of(Source::HackerNews)].concat();
+        let order = ["begun", "begun before", "new", "finished"];
+        let labels = |front: &Shown| front.rows.iter().map(|row| row.label.clone()).collect::<Vec<_>>();
+        let magazines = shown(&Page::Front, &Case { entries: &entries, ..Case::default() });
+        assert_eq!(labels(&magazines), order, "those to go on with first, then by date, and none that is hidden");
+        assert!(magazines.rows.iter().all(|row| row.group.is_empty() && !row.is_parted));
+        assert_eq!((&magazines.status, &magazines.rows[0].detail[..]), (&None, "Continue at 10 %"));
+        let archives = shown(&Page::Front, &Case { section: Section::Archives, entries: &entries, ..Case::default() });
+        assert_eq!(labels(&archives)[3..], order, "alike under the archives");
+        let parted: Vec<bool> = archives.rows.iter().map(|row| row.is_parted).collect();
+        assert_eq!(parted, [false, false, false, true, false, false, false], "with one line between");
+    }
+
+    #[test]
+    fn what_came_since_stands_behind_the_date() {
+        let entries = ["new", "before"].map(|name| at(Progress::Unread, entry(Source::Aeon, name, "2026-12-15", 0)));
+        let front = shown(&Page::Front, &Case { entries: &entries, coming: &["aeon.co/new"], ..Case::default() });
+        assert_eq!(front.groups(), [("", "before")]);
         assert_eq!(front.status, Some(Status::new("1 new", "Show", Act::Show)));
     }
 
     #[test]
-    fn empty_page_tells_what_happens_and_what_can_be_done() {
+    fn empty_page_tells_why() {
         let of = |running: &[Job], failed: &[(Job, String)]| {
             shown(&Page::Front, &Case { running, failed, is_first: true, ..Case::default() })
         };
         let empty = of(&[], &[]);
-        assert!(empty.rows.is_empty());
-        assert_eq!(empty.status, Some(Status::new("No articles yet", "Fetch now", Act::Run(EDITION))));
-        assert_eq!(of(&[EDITION], &[]).told(), ("Fetching new articles, 34 so far", "Stop"));
-        let failed = of(&[], &[(EDITION, "No Wi-Fi network in reach.".into())]);
-        assert_eq!(
-            failed.status.as_ref().and_then(|status| status.offer.clone()),
-            Some(("Try again", Act::Run(EDITION)))
-        );
-        assert_eq!(failed.told().0, "No Wi-Fi network in reach");
-        assert_eq!(failed.network, failed.status.expect("a row of state"), "the menu tells it too");
+        assert_eq!((empty.rows.len(), empty.status), (0, None));
+        assert_eq!(empty.note, "No articles yet. Fetch them from the menu.");
+        assert_eq!(words(&empty.network), ("No articles yet", vec!["Fetch now"]), "which offers it");
+        assert_eq!(of(&[EDITION], &[]).note, "Fetching new articles, 34 so far");
+        assert_eq!(of(&[], &[(EDITION, "No Wi-Fi network in reach.".into())]).note, "No Wi-Fi network in reach.");
+        let entries = [Entry { is_hidden: true, ..entry(Source::Aeon, "a", "", 0) }];
+        let hidden = shown(&Page::Front, &Case { entries: &entries, ..Case::default() });
+        assert!(hidden.rows.is_empty() && hidden.note.starts_with("Every article here is hidden."), "{}", hidden.note);
     }
 
     #[test]
     fn archives_stand_over_what_was_opened_from_them() {
         let entries = [
             entry(Source::TextFiles, "old", "1984-01-15", 9),
-            entry(Source::HackerNews, "thread", "2026-12-14", 5),
-            entry(Source::HackerNews, "unopened", "2026-12-14", 0),
+            at(Progress::Unread, entry(Source::HackerNews, "unopened", "2026-12-14", 0)),
             entry(Source::Aeon, "new", "2026-12-15", 12),
         ];
         let front = shown(&Page::Front, &Case { section: Section::Archives, entries: &entries, ..Case::default() });
-        let expected = [
-            ("", "Hacker News"),
-            ("", "The Electric Typewriter"),
-            ("", "textfiles.com"),
-            ("Opened from here, latest first", "old"),
-            ("", "thread"),
-        ];
+        let expected =
+            [("", "Hacker News"), ("", "The Electric Typewriter"), ("", "textfiles.com"), ("Opened from here", "old")];
         assert_eq!(front.groups(), expected, "and not over what only its list shows");
-        assert!(front.rows[..3].iter().all(|row| !row.said.is_empty()), "each with what it holds");
+        assert!(
+            front.rows[..3].iter().all(|row| !row.said.is_empty() && row.detail == ONWARD),
+            "each with what it holds"
+        );
         let Act::Open(news) = &front.acts[0] else { panic!("an archive is opened: {:?}", front.acts[0]) };
         assert_eq!(news.shelf(), Some("https://news.ycombinator.com/news"), "at its stories, not at its lists");
         assert_eq!(news.parent(), Some(Page::Front));
-        let Some(("Lists", lists)) = news.action() else { panic!("{:?}", news.action()) };
-        assert_eq!((lists.parent().as_ref(), lists.action()), (Some(news), None), "which stand behind them");
+        let Some(("Lists", Act::Open(lists))) = plain(news).action else { panic!("{:?}", plain(news).action) };
+        assert_eq!((lists.parent().as_ref(), plain(&lists).action), (Some(news), None), "which stand behind them");
         assert_eq!(plain(&lists).status, None, "and are known without asking");
+    }
+
+    #[test]
+    fn articles_are_filtered_ticked_and_managed() {
+        let entries = [
+            entry(Source::Aeon, "begun", "2026-12-15", 1),
+            at(Progress::Read, entry(Source::Aeon, "finished", "2026-12-14", 1)),
+            Entry { is_hidden: true, ..entry(Source::Quanta, "hidden", "2026-12-13", 1) },
+        ];
+        let page = |standing: Standing, source: Option<Source>, ticked: &[&str], is_asked: bool| {
+            let path =
+                |name: &&str| entries.iter().find(|entry| entry.title == **name).expect("it is there").path.clone();
+            let ticked = ticked.iter().map(path).collect();
+            let sorting = Sorting { filter: Filter { standing, source }, ticked, is_asked };
+            shown(&Page::Articles, &Case { entries: &entries, sorting, ..Case::default() })
+        };
+        let labels = |page: &Shown| page.rows.iter().map(|row| row.label.clone()).collect::<Vec<_>>();
+        for (standing, source, held, told) in [
+            (Standing::Unread, None, &["begun"][..], "1 unread, all sources"),
+            (Standing::Finished, None, &["finished"], "1 finished, all sources"),
+            (Standing::Hidden, None, &["hidden"], "1 hidden, all sources"),
+            (Standing::Any, Some(Source::Aeon), &["begun", "finished"], "2 articles, Aeon"),
+            (Standing::Hidden, Some(Source::Aeon), &[], "0 hidden, Aeon"),
+        ] {
+            let page = page(standing, source, &[], false);
+            assert_eq!(
+                (labels(&page), page.told()),
+                (held.iter().map(|name| name.to_string()).collect(), (told, vec!["Filter"]))
+            );
+            assert_eq!(page.action.is_some(), !held.is_empty(), "there is something to tick");
+        }
+        let any = |ticked: &[&str], is_asked: bool| page(Standing::Any, None, ticked, is_asked);
+        let some = any(&["finished"], false);
+        assert_eq!(some.rows.iter().map(|row| row.mark).collect::<Vec<_>>(), [Some(false), Some(true), Some(false)]);
+        assert_eq!((some.acts[1].clone(), some.action), (Act::Read(1), Some(("Tick all", Act::TickAll(true)))));
+        let offers = |page: Shown| page.status.map(|status| status.offers);
+        assert_eq!(any(&["finished"], false).told(), ("1 ticked", vec!["Hide", "Delete"]));
+        assert_eq!(
+            offers(any(&["hidden"], false)),
+            Some(vec![("Unhide", Act::Hide(false)), ("Delete", Act::Ask(true))])
+        );
+        let asked = any(&["begun", "finished", "hidden"], true);
+        assert_eq!(asked.told(), ("Delete 3 for good?", vec!["Delete", "Keep"]));
+        assert_eq!(asked.action, Some(("Untick all", Act::TickAll(false))));
+        assert_eq!(Page::Filter.parent(), Some(Page::Articles));
+        let filter = plain(&Page::Filter);
+        assert_eq!((filter.rows.len(), filter.rows[0].mark, filter.rows[4].mark), (15, Some(true), Some(true)));
+        assert_eq!(filter.acts[1], Act::Filter(Filter { standing: Standing::Finished, source: None }));
     }
 
     #[test]
@@ -757,15 +982,14 @@ mod tests {
     fn sources_tell_what_they_brought() {
         let sources = plain(&Page::Sources);
         assert_eq!(sources.note, "Of the last fetch 2 were not readable, and 1 failed.");
-        assert_eq!(sources.told(), ("Last fetch 2026-12-14 17:41: 3 new", "Fetch now"));
+        assert_eq!(sources.status, None, "the menu alone offers the fetch");
         let groups: Vec<&str> = sources.rows.iter().map(|row| row.group.as_str()).collect();
         let expected = ["Magazines & Digests", "", "", "", "", "", "", "Aggregators & Archives", "", ""];
         assert_eq!(groups, expected, "under the names of their sections");
         assert_eq!((sources.rows[3].detail.as_str(), sources.rows[3].said.as_str()), ("1 article", ""));
         assert_eq!(sources.rows[1].said, "Last answered 2026-12-12", "one that has fallen silent");
-        assert_eq!(sources.acts[3], Act::Open(Page::Source(Source::Aeon)), "each leads to its articles");
-        assert_eq!(plain(&Page::Source(Source::Aeon)).acts, [Act::Read(0)]);
-        assert_eq!(plain(&Page::Source(Source::Quanta)).note, "There is no article of it here.");
+        let its = Filter { standing: Standing::Any, source: Some(Source::Aeon) };
+        assert_eq!(sources.acts[3], Act::Browse(its), "each leads to its articles");
     }
 
     #[test]
@@ -774,7 +998,11 @@ mod tests {
         let list = plain(&archive);
         let expected = [("Time", "a"), ("Space", "Text"), ("", "More")];
         assert_eq!(list.groups(), expected, "neither what is closed nor what is still to come, each group by its name");
-        assert_eq!(list.labels()[0], ("a", "Unread"), "a kept article as any list shows it");
+        assert_eq!(
+            (list.labels()[0], list.labels()[2]),
+            (("a", ""), ("More", ONWARD)),
+            "a kept article as any list has it"
+        );
         assert_eq!(list.acts[0], Act::Read(0), "whatever form its address has");
         assert!(matches!(&list.acts[1], Act::Await(Source::Typewriter, line) if line.title == "Text"));
         assert_eq!(list.rows[1].over, ["textfiles.com", "1996-12-01"], "where and when a text appeared");
@@ -785,6 +1013,9 @@ mod tests {
         let filled = shown(&archive, &Case { entries: &entries, opened: Some(0), ..Case::default() });
         let expected = [("Space", "More"), ("Time", "a"), ("Space", "Text")];
         assert_eq!(filled.groups(), expected, "what comes while it is open stands under what is there");
+        let hidden = [Entry { is_hidden: true, ..entry(Source::Aeon, "a", "", 0) }];
+        let without = shown(&archive, &Case { entries: &hidden, ..Case::default() });
+        assert_eq!(without.groups(), [("Space", "Text"), ("", "More")], "nor what is hidden");
     }
 
     #[test]
@@ -798,11 +1029,11 @@ mod tests {
         assert_eq!(told(false, &[], &[]), Status::new("List from 17:40", "Refresh", Act::Run(job.clone())));
         assert_eq!(told(true, &[], &[]), Status::new("No articles yet", "Fetch now", Act::Run(job.clone())));
         let running = [job.clone(), EDITION];
-        assert_eq!(told(true, &running, &[]).words(), ("Fetching the list", "Stop"));
+        assert_eq!(told(true, &running, &[]).words(), ("Fetching the list", ["Stop", ""]));
         let stop = Status::new("Fetching articles, 2 of 3", "Stop", Act::Stop(order));
         assert_eq!(told(false, &running, &[]), stop, "whatever else runs");
         let failed = [(job.clone(), "tetw.org failed with 500.".to_string())];
-        assert_eq!(told(false, &[], &failed).words(), ("tetw.org failed with 500", "Try again"));
+        assert_eq!(told(false, &[], &failed).words(), ("tetw.org failed with 500", ["Try again", ""]));
     }
 
     #[test]
@@ -811,23 +1042,24 @@ mod tests {
         let told = |jobs: &[Job]| running(&Page::Theme, jobs).network.told;
         assert_eq!(told(&[EDITION, brief.clone()]), "Fetching new articles, 34 so far");
         assert_eq!(told(&[brief]), "Writing the brief");
-        assert_eq!(running(&Page::Theme, &[]).network.words(), ("Last fetch 2026-12-14 17:41: 3 new", "Fetch now"));
+        let told = running(&Page::Theme, &[]).network;
+        assert_eq!(words(&told), ("Last fetch 2026-12-14 17:41: 3 new", vec!["Fetch now"]));
         assert_eq!(running(&Page::Theme, &[EDITION]).status, None, "a page that does not wait for it says nothing");
     }
 
     #[test]
     fn networks_are_joined_and_forgotten() {
         let wifi = plain(&Page::Wifi);
-        assert_eq!((wifi.labels(), wifi.told()), (vec![("Home", "known")], ("1 network known", "Join another")));
+        assert_eq!((wifi.labels(), wifi.told()), (vec![("Home", "known")], ("1 network known", vec!["Join another"])));
         assert_eq!(wifi.acts, [Act::Open(Page::Known("Home".into()))]);
         assert_eq!(plain(&Page::Known("Home".into())).acts, [Act::Forget("Home".into())]);
         let seen = plain(&Page::Seen);
         let open = Network { ssid: "Cafe".into(), passphrase: String::new() };
-        assert_eq!(seen.told(), ("2 networks in reach", "Look again"));
+        assert_eq!(seen.told(), ("2 networks in reach", vec!["Look again"]));
         assert_eq!(seen.acts[0], Act::Run(Job::Join(open.clone())), "an open network is joined at once");
         assert_eq!(seen.acts[1], Act::Type("Library".into()), "a keyed one asks for its passphrase");
-        assert_eq!(running(&Page::Wifi, &[Job::Join(open)]).told(), ("Joining Cafe", ""));
-        assert_eq!(running(&Page::Wifi, &[Job::Scan]).told(), ("Looking for networks", ""));
+        assert_eq!(running(&Page::Wifi, &[Job::Join(open)]).told(), ("Joining Cafe", vec![]));
+        assert_eq!(running(&Page::Wifi, &[Job::Scan]).told(), ("Looking for networks", vec![]));
     }
 
     #[test]

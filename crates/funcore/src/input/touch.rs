@@ -1,3 +1,5 @@
+use alloc::collections::BTreeMap;
+
 use crate::gfx::Rect;
 use crate::input::evdev::Event;
 
@@ -11,8 +13,8 @@ const ABS_MT_TRACKING_ID: u16 = 0x39;
 
 /// A touch that ends this near to where it began is a tap: 9 mm at 300 pixels an inch.
 const TAP_REACH: i64 = 106;
-/// A tap that ends this near to the panel's left or right edge is a squeeze of a page key, whose touch ends within 5 pixels of it (measured).
-const EDGE: i32 = 16;
+/// A tap that begins or ends this near to the panel's left or right edge is a squeeze of a page key, whose touch begins up to 36 pixels from it (measured).
+const EDGE: i32 = 36;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Point {
@@ -70,7 +72,6 @@ struct Contact {
     slot: i32,
     /// Where it touched down, once its first report is whole.
     from: Option<Point>,
-    at: Point,
     is_lifted: bool,
     /// Whether a page key was down while it touched.
     is_squeeze: bool,
@@ -80,13 +81,20 @@ struct Contact {
 pub struct Tracker {
     width: i32,
     slot: i32,
+    /// Where each slot was last: the kernel sends a coordinate only where it is another than the slot's last, also for a new finger.
+    places: BTreeMap<i32, Point>,
     contact: Option<Contact>,
     is_squeezed: bool,
 }
 
 impl Tracker {
     pub fn new(width: i32) -> Self {
-        Self { width, slot: 0, contact: None, is_squeezed: false }
+        Self { width, slot: 0, places: BTreeMap::new(), contact: None, is_squeezed: false }
+    }
+
+    /// Lets go of the finger and of the key that were down when the Kindle went to sleep.
+    pub fn let_go(&mut self) {
+        (self.contact, self.is_squeezed) = (None, false);
     }
 
     /// Takes that a page key went down or came up: what a finger does meanwhile is the squeeze's and no gesture.
@@ -103,22 +111,23 @@ impl Tracker {
         match (event.kind, event.code, &mut self.contact) {
             (EV_ABS, ABS_MT_SLOT, _) => self.slot = event.value,
             (EV_ABS, ABS_MT_TRACKING_ID, contact @ None) if event.value >= 0 => {
-                let is_squeeze = self.is_squeezed;
-                *contact = Some(Contact { slot, from: None, at: Point::default(), is_lifted: false, is_squeeze });
+                *contact = Some(Contact { slot, from: None, is_lifted: false, is_squeeze: self.is_squeezed });
             }
             (EV_ABS, ABS_MT_TRACKING_ID, Some(contact)) if event.value < 0 && contact.slot == slot => {
                 contact.is_lifted = true;
             }
-            (EV_ABS, ABS_MT_POSITION_X, Some(contact)) if contact.slot == slot => contact.at.x = event.value,
-            (EV_ABS, ABS_MT_POSITION_Y, Some(contact)) if contact.slot == slot => contact.at.y = event.value,
+            (EV_ABS, ABS_MT_POSITION_X, _) => self.places.entry(slot).or_default().x = event.value,
+            (EV_ABS, ABS_MT_POSITION_Y, _) => self.places.entry(slot).or_default().y = event.value,
             (EV_SYN, SYN_REPORT, Some(contact)) => {
-                let from = *contact.from.get_or_insert(contact.at);
+                let to = self.places.get(&contact.slot).copied().unwrap_or_default();
+                let from = *contact.from.get_or_insert(to);
                 if contact.is_lifted {
-                    let (to, is_squeeze) = (contact.at, contact.is_squeeze);
+                    let is_squeeze = contact.is_squeeze;
                     self.contact = None;
                     let gesture = Gesture::between(from, to);
-                    let is_at_edge = matches!(gesture, Gesture::Tap(_)) && (to.x < EDGE || to.x >= self.width - EDGE);
-                    return (!is_squeeze && !is_at_edge).then_some(gesture);
+                    let is_at_edge = |point: Point| point.x < EDGE || point.x >= self.width - EDGE;
+                    let is_pressed = matches!(gesture, Gesture::Tap(_)) && (is_at_edge(from) || is_at_edge(to));
+                    return (!is_squeeze && !is_pressed).then_some(gesture);
                 }
             }
             _ => {}
@@ -182,13 +191,30 @@ mod tests {
     fn squeezes_dropped() {
         assert_eq!(gestures(&touch(&[(35, 879), (3, 880), (1, 859)])), [], "a squeeze of a left page key, as measured");
         assert_eq!(gestures(&touch(&[(1052, 902), (1071, 931)])), [], "and of a right one");
+        assert_eq!(gestures(&touch(&[(1060, 937), (1050, 940)])), [], "and one that slides off the edge, as logged");
         let swipe = gestures(&touch(&[(600, 700), (1071, 700)]));
         assert_eq!(swipe.len(), 1, "a swipe that runs off the edge is no squeeze");
     }
 
     #[test]
+    fn coordinate_that_stays_is_not_sent_again() {
+        let first = touch(&[(886, 1447)]);
+        let mut second = touch(&[(880, 1447), (878, 1445)]);
+        second.remove(2);
+        let mut tracker = Tracker::new(WIDTH);
+        let mut made = |events: &[Event]| events.iter().find_map(|event| tracker.feed(event));
+        assert_eq!(made(&first), Some(Gesture::Tap(Point { x: 886, y: 1447 })));
+        let tap = Some(Gesture::Tap(Point { x: 880, y: 1447 }));
+        assert_eq!(made(&second), tap, "a second finger at the same height is where the first was");
+        second.iter().take(3).for_each(|event| assert_eq!(tracker.feed(event), None));
+        tracker.let_go();
+        let after = second.iter().find_map(|event| tracker.feed(event));
+        assert_eq!(after, Some(Gesture::Tap(Point { x: 880, y: 1445 })), "also after a sleep that a finger went into");
+    }
+
+    #[test]
     fn touches_under_a_page_key_dropped() {
-        let events = touch(&[(17, 883)]);
+        let events = touch(&[(117, 883)]);
         let mut tracker = Tracker::new(WIDTH);
         let mut touched = |squeezes: [(usize, bool); 2]| {
             let mut made = Vec::new();
@@ -203,7 +229,7 @@ mod tests {
         assert_eq!(touched([(4, true), (9, false)]), [], "the finger leaves while the key is down");
         tracker.squeeze(false);
         let tap = events.iter().filter_map(|event| tracker.feed(event)).collect::<Vec<_>>();
-        assert_eq!(tap, [Gesture::Tap(Point { x: 17, y: 883 })], "with no key down the same touch is a tap");
+        assert_eq!(tap, [Gesture::Tap(Point { x: 117, y: 883 })], "with no key down the same touch is a tap");
     }
 
     #[test]

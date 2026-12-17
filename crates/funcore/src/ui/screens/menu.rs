@@ -4,23 +4,22 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use crate::gfx::Rect;
-use crate::ui::elements::{Canvas, Foot, Frame, HAIRLINE, PAD, TARGET, Taps};
+use crate::ui::elements::{Canvas, Frame, HAIRLINE, PAD, TARGET, Taps};
 use crate::ui::look::Type;
 
-/// The height of the bar under a row that shows how far what it leads to is read.
-const BAR: i32 = 6;
 /// The most lines a label takes, and what is said of it.
 const LABEL_LINES: usize = 3;
 const SAID_LINES: usize = 3;
 /// The gray of what is read to its end: the panel's lightest that still stands out from white by the 4.5 to 1 that text needs.
 const DONE: u8 = 0x66;
-const WHOLE: u8 = 100;
 
 /// A line of a list: what it is, what stands for it now, and for a choice whether it is the one taken.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Row {
     /// The name of the group it is the first row of, which stands over it and again at the top of each further page.
     pub group: String,
+    /// Whether a line parts its group from what stands before.
+    pub is_parted: bool,
     /// The facts over its label and those beneath it.
     pub over: Vec<String>,
     pub label: String,
@@ -30,8 +29,8 @@ pub struct Row {
     /// At the right of its first line.
     pub detail: String,
     pub mark: Option<bool>,
-    /// How far what it leads to is read, in hundredths; none for what was never opened.
-    pub far: Option<u8>,
+    /// Whether what it leads to is read to its end.
+    pub is_done: bool,
 }
 
 impl Row {
@@ -61,11 +60,12 @@ struct Set<'a> {
     height: i32,
 }
 
-/// Where a painted list can be tapped: its rows, each with its place among all rows, and what stands around them.
+/// Where a painted list can be tapped: its rows, each with its place among all rows, left of which pixel a row's mark is meant, and what stands around them; and the rows of each page.
 #[derive(Default)]
 pub struct Menu {
     pub rows: Vec<(Rect, usize)>,
-    pub pages: usize,
+    pub marks: i32,
+    pub pages: Vec<Range<usize>>,
     pub taps: Taps,
 }
 
@@ -84,7 +84,7 @@ fn paged(heights: &[[i32; 2]], room: i32) -> Vec<Range<usize>> {
     pages
 }
 
-/// Paints a page of a list's rows in its frame, under what is to be said over them. The page's number stands at the foot, or where the foot holds the sections beside the last group's name.
+/// Paints a page of a list's rows in its frame, under what is to be said over them.
 pub fn paint(canvas: &mut Canvas, frame: &Frame, said: &str, rows: &[Row], page: usize) -> Menu {
     let look = canvas.look;
     let room = canvas.frame(frame).content;
@@ -120,20 +120,21 @@ pub fn paint(canvas: &mut Canvas, frame: &Frame, said: &str, rows: &[Row], page:
             Set { group, over, label, under, first, further, height }
         })
         .collect();
-    let name = |at: usize, is_on_top: bool| {
-        let is_named = !rows[at].group.is_empty() || is_on_top && !set[at].group.is_empty();
-        if is_named { small + 2 * PAD } else { 0 }
+    // A group's name stands clear of the row before it, and clear of the line where one parts them.
+    let named = canvas.line(look.emphasis);
+    let name = |at: usize, is_on_top: bool| match (is_on_top, rows[at].group.is_empty(), rows[at].is_parted) {
+        (true, _, _) if set[at].group.is_empty() => 0,
+        (true, _, _) => named + PAD / 2,
+        (false, true, _) => 0,
+        (false, false, false) => named + 3 * PAD / 2,
+        (false, false, true) => named + 4 * PAD,
     };
     let heights: Vec<[i32; 2]> =
         (0..rows.len()).map(|at| [false, true].map(|top| name(at, top) + set[at].height)).collect();
     let pages = paged(&heights, room.height - above);
     let page = page.min(pages.len() - 1);
     let turn = if pages.len() > 1 { format!("{} / {}", page + 1, pages.len()) } else { String::new() };
-    let foot = match frame.foot {
-        Foot::Back { action, .. } => Foot::Back { turn: &turn, action },
-        sections => sections,
-    };
-    let framed = canvas.frame(&Frame { foot, ..*frame });
+    let framed = canvas.frame(&Frame { foot: frame.foot.at(&turn), ..*frame });
     let content = framed.content;
     let mut painted = Vec::new();
     for (place, line) in said.iter().enumerate() {
@@ -141,16 +142,16 @@ pub fn paint(canvas: &mut Canvas, frame: &Frame, said: &str, rows: &[Row], page:
         canvas.text(look.regular, content.left, baseline, line);
     }
     let mut top = content.top + above;
-    let mut named = None;
     for at in pages[page].clone() {
         let (row, set) = (&rows[at], &set[at]);
-        let name = name(at, at == pages[page].start);
+        let is_on_top = at == pages[page].start;
+        let name = name(at, is_on_top);
         if name > 0 {
-            let group = canvas.fitted(look.label, set.group, content.width - canvas.width(look.label, &turn) - PAD);
-            let baseline = top + PAD + canvas.ascent(look.label);
-            canvas.text(look.label, content.left, baseline, &group);
-            canvas.fill(&Rect { top: top + name - HAIRLINE, height: HAIRLINE, ..content }, look.ink);
-            named = Some(baseline);
+            if row.is_parted && !is_on_top {
+                canvas.part(&content, top + 3 * PAD / 2);
+            }
+            let group = canvas.fitted(look.emphasis, set.group, content.width);
+            canvas.text(look.emphasis, content.left, top + name - named + canvas.ascent(look.emphasis), &group);
         }
         let area = Rect { top: top + name, height: set.height, ..content };
         let mut baseline = canvas.middle(set.first, &area, set.further);
@@ -168,7 +169,7 @@ pub fn paint(canvas: &mut Canvas, frame: &Frame, said: &str, rows: &[Row], page:
             canvas.text(look.label, left, baseline, shown);
             baseline += if place + 1 < set.over.len() { small } else { line };
         }
-        let gray = if row.far == Some(WHOLE) { DONE } else { look.ink };
+        let gray = if row.is_done { DONE } else { look.ink };
         for (place, shown) in set.label.iter().enumerate() {
             baseline += if place > 0 { line } else { 0 };
             canvas.text_in(look.title, left, baseline, shown, gray);
@@ -177,18 +178,10 @@ pub fn paint(canvas: &mut Canvas, frame: &Frame, said: &str, rows: &[Row], page:
             baseline += if place > 0 { small } else { beneath };
             canvas.text(look.label, left, baseline, shown);
         }
-        canvas.fill(&Rect { top: area.bottom() - HAIRLINE, height: HAIRLINE, ..area }, look.ink);
-        if let Some(far) = row.far {
-            let width = area.width * i32::from(far) / i32::from(WHOLE);
-            canvas.fill(&Rect { top: area.bottom() - BAR, height: BAR, width, ..area }, gray);
-        }
         painted.push((area, at));
         top = area.bottom();
     }
-    if let (Foot::Sections(..), Some(baseline)) = (foot, named) {
-        canvas.flush_right(look.label, content.right(), baseline, &turn);
-    }
-    Menu { rows: painted, pages: pages.len(), taps: framed.taps }
+    Menu { rows: painted, marks: (content.left + side + PAD).max(TARGET), pages, taps: framed.taps }
 }
 
 #[cfg(test)]
@@ -222,9 +215,11 @@ mod tests {
     fn rows_fill_pages() {
         let rows: Vec<Row> = (0..30).map(|number| Row::choice(&format!("Row {number}"), number == 3)).collect();
         let (first, _, look) = shown("", &rows, 0);
-        assert!(first.pages > 1 && first.rows.len() * first.pages >= 30, "as many rows a page as the room takes");
+        let pages = first.pages.len();
+        assert!(pages > 1 && first.rows.len() * pages >= 30, "as many rows a page as the room takes");
         assert!(first.rows.iter().all(|(area, _)| area.height >= TARGET), "each row large enough for a finger");
-        assert!(first.rows[0].0.top >= first.taps.top, "the rows lie under the top band");
+        assert!(first.rows[0].0.top >= first.taps.top, "the rows lie under the header");
+        assert!(first.marks >= TARGET && first.marks > first.rows[0].0.left, "and so is what stands before its label");
         let (last, ..) = shown("", &rows, 99);
         assert_eq!(last.rows.last().map(|(_, at)| *at), Some(29), "a page past the last is the last");
         let (told, ..) = shown("Something to say.", &rows, 0);
@@ -238,7 +233,7 @@ mod tests {
         let (menu, ..) = shown("", &rows, 0);
         let [(one, _), (two, _), (piece, _)] = menu.rows[..] else { panic!("three rows") };
         assert!(
-            one.top > menu.taps.top && two.top == one.bottom(),
+            one.top > menu.taps.top + PAD && two.top == one.bottom(),
             "the group's name takes room over its first row alone"
         );
         assert_eq!((one.height, two.height), (TARGET, TARGET), "and is no part of what is tapped");
@@ -256,16 +251,18 @@ mod tests {
     }
 
     #[test]
-    fn bar_shows_how_far_a_row_is_read() {
-        let rows = [None, Some(50), Some(100)].map(|far| Row { far, ..Row::new("A Piece", "") });
-        let (menu, picture, _) = shown("", &rows, 0);
-        let bar = |place: usize, hundredth: i32| {
-            let area = menu.rows[place].0;
-            let (x, y) = (area.left + (area.width - 1) * hundredth / 100, area.bottom() - BAR);
-            picture.pixels()[y as usize * picture.width() + x as usize]
+    fn line_stands_only_where_a_group_is_parted() {
+        let lines = |is_parted: bool| {
+            let rows = [Row::new("One", ""), Row { is_parted, ..Row::new("Two", "").under_group("Group") }];
+            let (menu, picture, look) = shown("", &rows, 0);
+            let [(one, _), (two, _)] = menu.rows[..] else { panic!("two rows") };
+            let dark = |y: &i32| picture.pixels()[*y as usize * picture.width() + one.left as usize] == look.ink;
+            ((one.bottom()..two.top).filter(dark).count(), (one.top..one.bottom()).filter(dark).count())
         };
-        assert_eq!((bar(0, 0), bar(0, 100)), (WHITE, WHITE), "none under what was never opened");
-        assert_eq!((bar(1, 40), bar(1, 60)), (0, WHITE), "half of the row's width");
-        assert_eq!((bar(2, 0), bar(2, 100)), (DONE, DONE), "all of it, in gray, under what is finished");
+        assert_eq!(
+            (lines(true), lines(false)),
+            ((HAIRLINE as usize, 0), (0, 0)),
+            "over its name, and none under a row"
+        );
     }
 }

@@ -37,6 +37,11 @@ pub fn write(path: &str, bytes: &[u8]) -> io::Result<()> {
     fs::rename(&staged, &path).map_err(sys::at(&path))
 }
 
+pub fn delete(path: &str) -> io::Result<()> {
+    let path = home(path);
+    fs::remove_file(&path).map_err(sys::at(&path))
+}
+
 /// The bytes the home's filesystem has free, and how many it holds.
 pub fn space() -> io::Result<(u64, u64)> {
     let home = CString::new(session::HOME)?;

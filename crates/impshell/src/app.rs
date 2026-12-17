@@ -19,7 +19,7 @@ use voyagex_funcore::ui::view::{Happening, Now, Setup, Stamp, Step, View};
 use crate::display::Display;
 use crate::sys::report;
 use crate::worker::Ask;
-use crate::{Message, console, input, power, storage, sys, worker};
+use crate::{Message, console, input, power, storage, sys, wifi, worker};
 
 const KERNEL_RELEASE: &str = "/proc/sys/kernel/osrelease";
 
@@ -78,7 +78,10 @@ impl App {
                 Step::Suspend => {
                     // The console answers before the Kindle sleeps: a suspend takes the port with it.
                     self.taken = None;
-                    match report(power::suspend()) {
+                    let slept = report(power::suspend());
+                    // Taken or refused, a suspend ends with the kernel probing the Wi-Fi chip's slot.
+                    wifi::probed();
+                    match slept {
                         Some(()) => self.tell(Happening::Woke),
                         None => self.tell(Happening::Refused),
                     }
@@ -97,6 +100,10 @@ impl App {
                 }
                 Step::Write(path, text) => {
                     report(storage::write(&path, text.as_bytes()));
+                    Vec::new()
+                }
+                Step::Delete(path) => {
+                    report(storage::delete(&path));
                     Vec::new()
                 }
                 Step::Work(job) => match self.worker.send(Ask::Do(job.clone())) {

@@ -37,6 +37,11 @@ pub fn site(host: &str) -> &str {
     host.strip_prefix("www.").unwrap_or(host)
 }
 
+/// An address without the tabs and line breaks a page may write within it, which no request can carry (WHATWG URL, 4.4).
+pub fn unbroken(address: &str) -> String {
+    address.chars().filter(|character| !matches!(character, '\t' | '\n' | '\r')).collect()
+}
+
 /// Where a request goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Url {
@@ -50,6 +55,7 @@ pub struct Url {
 impl Url {
     /// The address a text is; the place within the page it may name after a `#` is not part of it.
     pub fn parse(text: &str) -> Option<Self> {
+        let text = unbroken(text);
         let text = text.trim().split('#').next().unwrap_or_default();
         let (is_secure, rest) = match text.strip_prefix(SECURE) {
             Some(rest) => (true, rest),
@@ -69,6 +75,7 @@ impl Url {
 
     /// The address a `Location` header names from this one: whole, from the host's root, or beside this path.
     pub fn join(&self, location: &str) -> Option<Self> {
+        let location = unbroken(location);
         let location = location.split('#').next().unwrap_or_default();
         let scheme = if self.is_secure { SECURE } else { PLAIN };
         if location.starts_with(SECURE) || location.starts_with(PLAIN) {
@@ -212,6 +219,9 @@ mod tests {
         assert_eq!(to("/top").as_deref(), Some("https://example.org/top"), "from the root");
         assert_eq!(to("next").as_deref(), Some("https://example.org/feed/next"), "beside this path");
         assert_eq!(to("/a#notes").as_deref(), Some("https://example.org/a"), "a place within the page is not sent");
+        assert_eq!(to("/a-\r\n\tb").as_deref(), Some("https://example.org/a-b"), "nor a break within an address");
+        let broken = Url::parse("https://example.org/a-\n\nb").map(|url| url.to_string());
+        assert_eq!(broken.as_deref(), Some("https://example.org/a-b"));
     }
 
     #[test]

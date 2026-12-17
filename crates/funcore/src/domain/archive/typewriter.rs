@@ -4,6 +4,7 @@ use alloc::vec::Vec;
 use crate::domain::archive::{Line, is_readable};
 use crate::domain::sources::Source;
 use crate::format::html::{self, Token};
+use crate::net::http::unbroken;
 
 /// The ids of the elements of a page that its lists stand between.
 const LISTS: &str = "containerone";
@@ -31,7 +32,8 @@ pub fn lines(page: &str) -> Vec<Line> {
                 if let Some(level) = [GROUP, LINE].into_iter().find(|level| name.eq_ignore_ascii_case(level)) {
                     heading = Some(level);
                 } else if name.eq_ignore_ascii_case("a") && is_listed && heading.is_some() {
-                    link = html::attribute(attributes, "href").map(|url| (url.trim().into(), String::new()));
+                    let href = html::attribute(attributes, "href");
+                    link = href.map(|href| (unbroken(&href).trim().into(), String::new()));
                 } else if !html::is_inline(name) {
                     link.iter_mut().for_each(|(_, text)| text.push(' '));
                 }
@@ -67,7 +69,7 @@ pub fn lines(page: &str) -> Vec<Line> {
 mod tests {
     use super::*;
 
-    const PAGE: &str = "<body><nav><h4><a href=\"https://tetw.org/About\">About</a></h4></nav><div id=\"containerone\"><h1>Great Articles</h1><h3><a href=\"https://tetw.org/Clocks\">Clocks &amp; Time</a></h3><hr><h4><a href=\"https://aeon.co/essays/a\">The Long Second<br>by A. Writer</a></h4><h4><a href=\"\nhttp://www.example.org/b\">Side by Side by B. Writer</a><h4><a href=\"https://example.org/c.pdf\">A File by C. Writer</a></h4><hr><h4><a href=\"https://tetw.org/Clocks\">20 more articles about time</a></h4><h3><a href=\"https://tetw.org/Life\">Life</a></h3><br><h3><a href=\"https://tetw.org/Death\">Death</a></h3></div><div id=\"containerauth\"><h4><a href=\"https://tetw.org/Contact\">Contact</a></h4></div></body>";
+    const PAGE: &str = "<body><nav><h4><a href=\"https://tetw.org/About\">About</a></h4></nav><div id=\"containerone\"><h1>Great Articles</h1><h3><a href=\"https://tetw.org/Clocks\">Clocks &amp; Time</a></h3><hr><h4><a href=\"https://aeon.co/essays/a\">The Long Second<br>by A. Writer</a></h4><h4><a href=\"\nhttp://www.example.org/\n\nb\">Side by Side by B. Writer</a><h4><a href=\"https://example.org/c.pdf\">A File by C. Writer</a></h4><hr><h4><a href=\"https://tetw.org/Clocks\">20 more articles about time</a></h4><h3><a href=\"https://tetw.org/Life\">Life</a></h3><br><h3><a href=\"https://tetw.org/Death\">Death</a></h3></div><div id=\"containerauth\"><h4><a href=\"https://tetw.org/Contact\">Contact</a></h4></div></body>";
 
     #[test]
     fn page_into_lines() {

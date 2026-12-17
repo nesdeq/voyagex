@@ -12,11 +12,11 @@ pub struct Type {
 /// How what stands around the text is built.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Chrome {
-    /// Hairlines and little else.
+    /// A hairline under the title and one over the foot.
     Bare,
-    /// A masthead over a date line between rules, rules between items.
+    /// A masthead over a date line, and a thick line under both.
     Ruled,
-    /// Bands of white on black, lines of box-drawing characters.
+    /// Bands of white on black.
     Inverse,
     /// A menu bar over a desktop, and a window with a title bar.
     Windows,

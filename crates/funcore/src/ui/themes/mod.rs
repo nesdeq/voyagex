@@ -61,8 +61,8 @@ pub fn look(theme: Theme, size: usize) -> Look {
             gap: 0,
             margin: margin(110, 15),
             capital: None,
-            headline: scaled(Face::LiterataBold, 22),
-            title: scaled(Face::LiterataBold, 12),
+            headline: scaled(Face::LiterataBold, 16),
+            title: scaled(Face::LiterataBold, 10),
             label: scaled(Face::Literata, 8),
             masthead: Type { face: Face::LiterataItalic, em: pixels(14) },
             chrome: Chrome::Bare,
@@ -83,8 +83,8 @@ pub fn look(theme: Theme, size: usize) -> Look {
             gap: 0,
             margin: margin(64, 8),
             capital: Some(Type { face: Face::Playfair, em: em * 29 / 10 }),
-            headline: scaled(Face::Playfair, 24),
-            title: scaled(Face::Playfair, 13),
+            headline: scaled(Face::Playfair, 18),
+            title: scaled(Face::Playfair, 10),
             label: scaled(Face::Newsreader, 8),
             masthead: Type { face: Face::Fraktur, em: pixels(28) },
             chrome: Chrome::Ruled,
@@ -195,6 +195,6 @@ mod tests {
         }
         let book = strikes(Theme::Book, MEDIUM);
         assert!(book.contains(&Type { face: Face::Literata, em: 38 }), "the text at 9 pt");
-        assert!(book.contains(&Type { face: Face::LiterataBold, em: 92 }), "the headline at 22 pt");
+        assert!(book.contains(&Type { face: Face::LiterataBold, em: 67 }), "the headline at 16 pt");
     }
 }

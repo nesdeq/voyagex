@@ -43,7 +43,7 @@ A source of a kind that is there is a new variant of `Source`.
 
 ## The edition
 
-The Kindle wakes itself at **06:30 local time** (the alarm of `/dev/rtc0`), fetches, and sleeps again. The screen keeps what it showed. A Kindle that is awake at 06:30 fetches beside what is read. The same fetch runs from `Fetch now` on the front page, in the menu and in Settings, `Sources`, and from `vx fetch`; `Stop` in the same places ends it, and what it has not fetched comes with the next. If the Kindle was off or without Wi-Fi at 06:30, the fetch runs at the next start or wake that finds the last edition (`state/edition`) begun before the last 06:30. Each article is in the library, and can be read, as soon as it has come. The power key pressed while a fetch runs shows the sleep screen at once, and the Kindle suspends when the fetch is over.
+The Kindle wakes itself at **06:30 local time** (the alarm of `/dev/rtc0`), fetches, and sleeps again. The screen keeps what it showed. A Kindle that is awake at 06:30 fetches beside what is read. The same fetch runs from `Fetch now` in the menu and from `vx fetch`; `Stop` in the menu ends it, and what it has not fetched comes with the next. If the Kindle was off or without Wi-Fi at 06:30, the fetch runs at the next start or wake that finds the last edition (`state/edition`) begun before the last 06:30. Each article is in the library, and can be read, as soon as it has come. The power key pressed while a fetch runs shows the sleep screen at once, and the Kindle suspends when the fetch is over.
 
 One fetch, in order, one request at a time:
 
@@ -71,7 +71,7 @@ Everything voyagex keeps lies under `voyagex/` on the userstore, as files a pers
 | `library/SOURCE/DATE-SLUG.N.png` | the picture at place N within its text as the panel shows it: gray, no wider than it is shown at the largest text size |
 | `library/SOURCE/DATE-SLUG.N.svg` | a diagram that its page draws, its words as Markdown |
 | `library/SOURCE/DATE-SLUG.brief.md` | its brief, once one was asked for |
-| `state/index` | one line per article: path, date, source, title, author, words, position, brief or not, publication, key, when it was last opened (seconds of UTC, 0 for never) |
+| `state/index` | one line per article: path, date, source, title, author, words, position, brief or not, publication, key, when it was last opened (seconds of UTC, 0 for never), hidden or not |
 | `state/feeds` | per feed: `ETag`, `Last-Modified`, when it last answered, the `guid`s that are dealt with (of a feed those it still lists), its picks: the key of the article and that of the address the source gives for it |
 | `state/edition` | the last fetch that reached a network: when it began, the articles it kept, the requests that failed, the picks that are not readable |
 | `state/archive/NAME` | a list of an archive that was looked at: the moment it came, then a line each, with its group, title, author, address, `shelf` where it leads to a further list, date, length and description |
@@ -79,7 +79,7 @@ Everything voyagex keeps lies under `voyagex/` on the userstore, as files a pers
 | `secrets/openai`, `secrets/networks` | the API key; SSID and passphrase pairs |
 | `fonts/`, `hyphen/` | baked font strikes and hyphenation patterns ([Typography](#typography)) |
 
-`SOURCE` is the source's short name (`quanta`, `nautilus`, `noema`, `aeon`, `nplusone`, `3quarks`, `aldaily`, `tetw`, `textfiles`, `hackernews`), `DATE` the day the article came as `yyyy-mm-dd`: for a magazine the day it was published, for a digest the day of the pick, for an archive the day it was asked for. `SLUG` is the title in lower-case ASCII letters, digits and hyphens, cut at 80 characters.
+`SOURCE` is the source's short name (`quanta`, `nautilus`, `noema`, `aeon`, `nplusone`, `3quarks`, `aldaily`, `tetw`, `textfiles`, `hackernews`), `DATE` the day the article came as `yyyy-mm-dd`: for a magazine the day it was published, for a digest the day of the pick, for an archive the day it was asked for. `SLUG` is the title in lower-case ASCII letters, digits and hyphens, cut at 80 characters; where another article of the source has the same day and title, `-2`, `-3` and so on follow it.
 
 An article file:
 
@@ -105,7 +105,7 @@ A picture is a line by itself: its width in tenths of the text's em, empty where
 
 `state/index` is a cache of the files: at each start it takes in the article files it does not know, or whose key it does not, and drops the entries whose files are gone. The position in an article is a paragraph and a character in it, so that it holds across themes and text sizes; the index keeps it when the article is left, when the Kindle sleeps and when the session ends. An article is read once its last page has shown.
 
-Nothing is ever deleted, opened or not. The secrets are plain files; whoever holds the cable reads them through the console.
+Nothing is hidden or deleted but by the reader: hidden in the article or on the page of articles, deleted on that page alone ([Screens](#screens)). Hiding is a mark in the index. Deleting takes the article's file with its brief and its pictures; its item of the feed or the list stays known, so that it is not fetched again unless another source names it later. The secrets are plain files; whoever holds the cable reads them through the console.
 
 **Export.** `vx export DIR` copies the whole library to the computer, every article with its image and brief, skipping files that are there with the same size and checksum. *Measured:* 644 files of 364 MB take 5 min 20 s, a second run with nothing to copy 35 s.
 
@@ -150,16 +150,18 @@ One tree, the same in every theme:
 
 ```
 Front page
-├── Magazines & Digests     Continue reading, Latest
+├── Magazines & Digests     what came by itself
 │   └── Article
 │       └── Brief
 └── Aggregators & Archives  Hacker News, The Electric Typewriter, textfiles.com; what was opened from them
     └── List                pieces and further lists
         └── Article
 Menu                        over any screen: the fetch, light, text size, the Kindle's state
+├── Articles                all that is kept, to be ticked and then hidden or deleted
+│   └── Filter              unread, finished, hidden or all; from one source or all
 └── Settings
     ├── Theme               Book, Newspaper, Terminal, Classic Mac
-    ├── Sources             the last fetch, Fetch now; per source its articles
+    ├── Sources             what the last fetch could not read; per source its articles
     ├── Briefs              model, effort, language
     ├── Wi-Fi               known networks; Join another (scan, keyboard); Forget
     └── Device              battery, storage, clock, version; Restart, Power off, Amazon's interface
@@ -167,48 +169,58 @@ Menu                        over any screen: the fetch, light, text size, the Ki
 
 Two things decide the tree. What comes by itself and what is looked for are two sections, one tap apart, and nothing stands in both. What is used often lies under the thumbs at the foot, what is used seldom at the top.
 
-**The same everywhere.** The top band says where the reader is, and a tap on it opens the menu. The foot (`elements::Foot`) has `Back` and `Home` on the left, the page in the middle and on the right the one further page the screen leads to, if it does; the front page has its two sections there. `Back` leads to what the screen was opened over, as it was left: `View` keeps the open screens in a stack with the front page under all. `Home` leads to the front page from everywhere. An article looks the same in every list, painted by one function (`listing::article` into `menu::paint`):
+**One line.** What a screen is run with stands over one line and under another, what it shows between them, with no line in it: in Book and Newspaper a line under the header, in Terminal the edge of its band, in Classic Mac that of the window's title. The one line within a page parts the archives from what was opened from them. Rows stand apart by space.
+
+**The same everywhere.** The header says where the reader is, and a tap on it opens the menu. The foot (`elements::Foot`) has `Back` and `Home` on the left, the page in the middle and on the right up to two words for what the screen does or leads to; the front page has its two sections at either side of the page, whose number stands at the same place on every screen. `Back` leads to what the screen was opened over, as it was left: `View` keeps the open screens in a stack with the front page under all. `Home` leads to the front page from everywhere. An article looks the same in every list to read from, made by one function (`listing::article`) and painted by one (`menu::paint`):
 
 | Line | Holds |
 |---|---|
-| first | publication and date; at the right how far it is read: `Unread`, `37 %` or `Finished` |
+| first | publication and date; at the right `Continue at 37 %` or `Finished`, nothing for one that was never opened |
 | title | in gray once the article is finished |
 | last | author or `No byline`, word count, `brief` where there is one, who picked it (`via 3QD`); it breaks between two facts, and none is left out |
-| rule | a bar as long as the part that is read |
 
-**The row of state** (`pages::Status`, `Canvas::status`) lies directly under the top band of every screen whose content comes over the network, and at the top of the menu. At the left it says what is happening, at the right stands the one button for it:
+A row that leads to a list has `›` at its right.
 
-| It says | Button |
+**The state** (`pages::Status`, `Canvas::status`) of a screen whose content comes over the network stands under its title, over the line: at the left what is happening, at the right the word for what can be done about it. The menu has the same for the fetch, or for what else runs, and is the only place for it. The front page has one state, which takes the date's place, so that nothing moves: `Show 12 new`.
+
+| It says | Word |
 |---|---|
-| `No articles yet`, `Last fetch 06:30: 12 new`, `Last fetch 06:30: nothing new` | `Fetch now` |
+| in the menu: `No articles yet`, `Last fetch 06:30: 12 new`, `Last fetch 06:30: nothing new` | `Fetch now` |
 | `Fetching new articles, 34 so far`; `Fetching the list`; `Fetching stories, 9 of 28` | `Stop` |
 | `12 new` | `Show` |
 | `List from 17:48` | `Refresh` |
 | `No brief yet` | `Write brief` |
 | `1 network known`, `2 networks in reach` | `Join another`, `Look again` |
+| `41 unread, all sources` | `Filter` |
+| `2 ticked` | `Hide` or `Unhide`, and `Delete` |
+| `Delete 2 for good?` | `Delete` and `Keep` |
 | why something failed | `Try again` |
 | `Fetching this text`, `Writing the brief`, `Looking for networks`, `Joining NAME`, `Asking OpenAI for its models` | none |
 
-**What is seen opens.** A list shows an article once it can be read. Articles join an open list as they come, under those that are there, until its page is full; from then on they wait behind `12 new` and `Show`, so that nothing moves under a finger. A list that is opened anew shows all there is, each at its place.
+**What is seen opens.** A list shows an article once it can be read. Articles join an open list as they come, under those that are there, until its page is full; from then on they wait behind `Show`, so that nothing moves under a finger; a tap on it leads to the page that holds the first of them, as does a wake. A list that is opened anew shows all there is, each at its place. What is hidden is in no list but that of the page of articles.
 
-**A tap is answered at once.** Where what was tapped has to be fetched first, its page opens with its title and the row of state, and the text takes its place when it has come.
+**A tap is answered at once.** Where what was tapped has to be fetched first, its page opens with its title and its state, and the text takes its place when it has come.
 
-**Front page.** The name of the paper in the theme's manner with the date, the rows of the section that is open, and at the foot both sections, each half the panel wide and at least 9 mm high, the open one inverted. Each keeps the page it was left at; a tap on the open one leads to its first page. Which is open is kept. The page's number stands beside the name of the last group on it, and a page that begins within a group names it again.
+**Front page.** The name of the paper in the theme's manner with the date, the rows of the section that is open, and at the foot both sections, each tapped on at least 9 mm, the open one inverted. Each keeps the page it was left at; a tap on the open one leads to its first page. Which is open is kept. A page without a row says why.
 
-- `Magazines & Digests` has the article that was opened last and is not finished under `Continue reading`, then every other under `Latest`, by the date its row shows, the newest first; one without a date by the day it came.
-- `Aggregators & Archives` has the three archives, each with a line of what it holds, then under `Opened from here, latest first` the articles of theirs that were opened.
+- `Magazines & Digests` has every article that came by itself.
+- `Aggregators & Archives` has the three archives, each with a line of what it holds, then under a line and `Opened from here` the articles of theirs that were opened.
+
+Both have their articles in one order: first those that are begun, the one opened last on top, then all others by the date their row shows, the newest first; one without a date by the day it came. An article that is finished stays at its place in gray.
 
 **Archives.** The Electric Typewriter's lists go by subject, author or publication; those of textfiles.com by section, with what the site says of each text. Hacker News opens at its top stories, each with its points and comments; `Lists` at the foot leads to the best ones, yesterday's front page, `Ask HN` and `Show HN`. A list's lines stand under the names of their groups, and `Back` leads to the list before at the page it was left at. A list is asked of the archive the first time and kept, `Refresh` asks anew, and one of Hacker News is asked for each time it is opened, the kept one standing in until the new one is there. What is no text is not listed: pictures, films, packed files, PDFs but those of arXiv's papers, advertisements for jobs.
 
 The articles a list links to are fetched for as long as it is open, under an article that is read from it too; leaving it or the power key ends that, and the next visit goes on where it stopped. *Measured on the Kindle:* of 28 stories 20 came, with one that was kept already; 7 gave none.
 
-**Article.** The first page carries the lead image at the column's width, the headline, the author, the date, the word count and who picked it; the text follows in pages. The top band holds the publication on the first page and the title on the others. The foot's word is `Brief`, and the rule over it a bar as long as the part that is read. A turn past the last page goes back. A picture within the text is as wide, in ems, as its page has it, and no wider than the screen; pictures that follow each other stand side by side where they fit, and a caption stays on the page of its picture.
+**Article.** The first page carries the lead image at the column's width, the headline, the author, the date, the word count and who picked it; the text follows in pages. The header holds the publication on the first page and the title on the others. The foot's words are `Hide` and `Brief`. `Hide` takes the article out of every list but that of the page of articles and becomes `Unhide`, which takes that back; the article stays open. A turn past the last page goes back. A picture within the text is as wide, in ems, as its page has it, and no wider than the screen; pictures that follow each other stand side by side where they fit, and a caption stays on the page of its picture.
 
-**Brief.** The brief in pages of its own, `Brief` in the top band of each, in this order: thesis, points, evidence, contested, why it matters, quotes. A turn past its last page goes back to the article. Where none is kept, the page says what is sent where, and its row of state offers `Write brief`, or `Try again` after one that failed, with why.
+**Brief.** The brief in pages of its own, `Brief` in the header of each, in this order: thesis, points, evidence, contested, why it matters, quotes. A turn past its last page goes back to the article. Where none is kept, the page says what is sent where, and its state offers `Write brief`, or `Try again` after one that failed, with why.
 
-**Menu.** A tap on the top band of any screen, or a swipe down that begins within 9 mm of the top edge, opens it over the top of the screen: the row of state of the fetch, or of what else runs, the frontlight, the text size, the clock, the battery with whether a cable is plugged in, whether Wi-Fi is on, and the way to the settings. The light's position f from 0 to 1 sets the brightness to 4095·f², so that even steps of the finger look like even steps of light. The text size has a step for each of the five, which a tap sets at once under the open menu. Both are kept. A swipe up or a tap below the menu closes it.
+**Articles.** All that the library keeps, the newest first, each with a mark to tick; a tap on the mark or in the margin beside it ticks the article, one on its text opens it. `Filter` chooses what is shown: the unread at first, which those that are begun count among, else the finished, the hidden or all, of every source or of one. `Tick all` at the foot ticks every article of the filter, also those of its other pages. `Hide` takes what is ticked out of every other list, and `Unhide` brings back what is hidden. `Delete` asks before it deletes, with `Keep` where `Delete` was, so that a second tap at one place deletes nothing.
 
-**Settings.** Pages of rows, each row with what stands for it now or, for a choice, a mark on the one taken. They open over what is shown, and `Back` from their first page leads to it. A choice is kept and shown at once; the strikes of a theme at a text size are read from the userstore when either is chosen. `Sources` says when the last fetch was, what it brought and what it could not read; a source that did not answer the last fetch says since when, and a tap on one shows its articles. What a page has the network do (a scan, the joining of a network, the list of models, a fetch) its row of state tells. `Forget` is on the page of a known network. `Amazon's interface` leads to a page that says what it does before it does it.
+**Menu.** A tap on the header of any screen, or a swipe down that begins within 9 mm of the top edge, opens it over the top of the screen: the state of the fetch, or of what else runs, the frontlight, the text size, the clock, the battery with whether a cable is plugged in, whether Wi-Fi is on, and the ways to the articles and to the settings. The light's position f from 0 to 1 sets the brightness to 4095·f², so that even steps of the finger look like even steps of light. The text size has a step for each of the five, which a tap sets at once under the open menu. Both are kept. A swipe up or a tap below the menu closes it.
+
+**Settings.** Pages of rows, each row with what stands for it now or, for a choice, a mark on the one taken. They open over what is shown, and `Back` from their first page leads to it. A choice is kept and shown at once; the strikes of a theme at a text size are read from the userstore when either is chosen. `Sources` says what the last fetch could not read; a source that did not answer it says since when, and a tap on one opens the page of articles with those of that source. What a page has the network do (a scan, the joining of a network, the list of models) its state tells. `Forget` is on the page of a known network. `Amazon's interface` leads to a page that says what it does before it does it.
 
 **Join another.** A scan, then the networks by strength. An open one is joined at once, one with a passphrase asks for it on the keyboard. The Kindle joins that network and no other, and knows it from then on if the network gave it an address; a refusal shows after 30 s.
 
@@ -220,16 +232,16 @@ The articles a list links to are fetched for as long as it is open, under an art
 
 | Input | In a list | In an article or brief | In the menu |
 |---|---|---|---|
-| tap | top band: the menu; row of state: what its button says; foot: what its words say; a row: what it stands for | top band: the menu; foot: what its words say; right two thirds: next page; left third: previous page | does what the button says, sets the light or the text size, opens the settings; below it: closes it |
+| tap | header: the menu; the words under the title and at the foot: what they say; a row: what it stands for; a mark: ticks | header: the menu; foot: what its words say; right two thirds: next page; left third: previous page | does what the button says, sets the light or the text size, opens the articles or the settings; below it: closes it |
 | swipe left, swipe right | next, previous page | next, previous page; past the last page: back | along the light or the text size: sets it |
 | swipe down from the top edge | the menu | the menu | |
 | swipe up | | | closes it |
 | page keys: right side, left side | next, previous page | next, previous page; past the last page: back | |
 | power key, short | sleep | sleep | sleep |
 
-- A touch is the first contact of the panel's protocol B; further fingers are ignored.
+- A touch is the first contact of the panel's protocol B; further fingers are ignored. The kernel sends a coordinate only where it differs from the last one of its slot, also for a new finger, so `Tracker` keeps where each slot was last (*seen:* without that, 13 of 967 touches had a coordinate of 0, which opened the menu).
 - A touch that ends within 9 mm (106 px at 300 px per inch) of where it began is a tap; one that travels further is a swipe along the axis it travelled most. Nothing that is tapped is smaller than 9 mm.
-- A tap that ends within 16 px of the left or right edge is dropped: a squeeze of a page key shows up as a touch that begins up to 35 px from the edge and ends within 5 px of it (measured). What a finger does while a page key is down is the squeeze's too, wherever it ends.
+- A tap that begins or ends within 36 px of the left or right edge is dropped: a squeeze of a page key shows up as a touch that begins up to 36 px from the edge (measured), mostly ends within 5 px of it, and may come without the key. What a finger does while a page key is down is the squeeze's too, wherever it ends.
 - The power key acts when it is let go.
 - The press of the power key that woke the Kindle is no request to sleep: it is the one whose event time is not later than the moment the write to `/sys/power/state` returned (*checked* on two wakes).
 
@@ -239,9 +251,9 @@ A theme is a `Look`: for each element one style value (faces and sizes, rules, m
 
 | Theme | Text | Headlines and chrome | Manner |
 |---|---|---|---|
-| Book | a book serif, justified and hyphenated | the same serif | wide margins, hairline rules, almost no chrome |
-| Newspaper | a newspaper serif, justified and hyphenated | a high-contrast display serif; a blackletter masthead with the date line | rules between items, a denser front page, a drop capital |
-| Terminal | a monospace, ragged right | the same, inverse bands | a fixed grid |
+| Book | a book serif, justified and hyphenated | the same serif | wide margins, a hairline under the header, almost no chrome |
+| Newspaper | a newspaper serif, justified and hyphenated | a high-contrast display serif; a blackletter masthead with the date under it | a thick line under the header, narrow margins, a drop capital |
+| Terminal | a monospace, ragged right | the same, in black bands at the top and the foot, of which the open section is a piece of the page | a fixed grid |
 | Classic Mac | a bitmap face of the 1980s desktop, ragged right, at whole multiples of its pixels | a bitmap system face; title bars with stripes, a menu bar, 1-bit patterns | windows on a desktop, rounded buttons |
 
 The faces are open-licensed fonts fetched by `scripts/fetchfonts.sh` from their projects' repositories, each with its license file; a face without an open license is not used. All are under the SIL Open Font License 1.1: Literata (Book); Newsreader, Playfair Display and UnifrakturCook (Newspaper); IBM Plex Mono (Terminal, and fixed lines in the first three); Ark Pixel at 10 and 12 px, its monospaced cut for fixed lines, and Jersey 10 (Classic Mac); STIX Two Math (the signs of formulas in all four). The art and every icon are drawn by the theme's own code and copy no existing artwork.
@@ -274,7 +286,7 @@ A page turn is a partial update, which leaves a trace of the page before; the si
 
 ## Wi-Fi
 
-voyagex drives Amazon's own tools, which are on the root filesystem: the driver module with the arguments Amazon's job gives it, `wpa_supplicant` (driver `nl80211`, as Amazon's job starts it) with a configuration written from `secrets/networks`, and `udhcpc` with `device/dhcp.sh`, which sets the address, the route and `/var/run/resolv.conf` (where `/etc/resolv.conf` points). The driver is ready once `wlan0` shows a hardware address of its own, the test of Amazon's scripts; voyagex waits 20 s for that, as they do. impshell talks to `wpa_supplicant` over its control socket: it attaches and waits up to 30 s for the event that says the link stands. For a scan it starts the supplicant without a network, asks for `SCAN` and then every 100 ms for `SCAN_RESULTS` until they list one, up to 30 s, for this supplicant has no event for a scan's end (its binary holds none); a scan takes about 6 s. funcore owns the configuration's text and the control messages. *Checked:* the Kindle joins a WPA2 network and takes a lease this way.
+voyagex drives Amazon's own tools, which are on the root filesystem: the driver module with the arguments Amazon's job gives it, `wpa_supplicant` (driver `nl80211`, as Amazon's job starts it) with a configuration written from `secrets/networks`, and `udhcpc` with `device/dhcp.sh`, which sets the address, the route and `/var/run/resolv.conf` (where `/etc/resolv.conf` points). The driver is loaded no sooner than 1 s after a suspend ended, as after an unload ([architecture.md](architecture.md), Device). It is ready once `wlan0` shows a hardware address of its own, the test of Amazon's scripts; voyagex waits 20 s for that, as they do. impshell talks to `wpa_supplicant` over its control socket: it attaches and waits up to 30 s for the event that says the link stands. For a scan it starts the supplicant without a network, asks for `SCAN` and then every 100 ms for `SCAN_RESULTS` until they list one, up to 30 s, for this supplicant has no event for a scan's end (its binary holds none); a scan takes about 6 s. funcore owns the configuration's text and the control messages. *Checked:* the Kindle joins a WPA2 network and takes a lease this way.
 
 Leaving kills `wpa_supplicant`, takes `wlan0` down, unloads the module and then waits 1 s before anything else may use the network: the unload returns while the kernel still probes the emptied slot, and the driver must not be loaded into that ([architecture.md](architecture.md), Device).
 
@@ -333,7 +345,7 @@ funcore's modules stand in layers, each importing only lower ones:
 | `net` | `http`, `sntp`, `wpa` (configuration and control messages), `dhcp` (the lease `dhcp.sh` reports) |
 | `input` | `evdev`, `touch` (protocol B to taps and swipes), `keys` |
 | `domain` | `sources`, `reader` (the extractors, under it `paper`), `library` (article files, the index), `work` (the steps and outcomes of work on the network), `job` (what can be asked of the network, and the order it is done in), `archive` (the archives' lists, and under it a parser for each archive), `edition` (the fetch of every feed, of a list's articles or of one piece), `brief` (the prompt, the schema, the checks, a request, the models), `networks` (a scan, the joining of a network), `settings`, `power` |
-| `ui` | `look` and `themes/`, `elements`, `screens/`, `keyboard`, `pages` (the pages of rows: the front page, the archives' lists, the settings, what their rows ask for, and the row of state), `view` (composition) |
+| `ui` | `look` and `themes/`, `elements`, `screens/`, `keyboard`, `pages` (the pages of rows: the front page, the archives' lists, the articles to be managed, the settings, what their rows ask for, and their state), `view` (composition) |
 | `console` | the lines of the serial console |
 
 The interface and each piece of work on the network are state machines in funcore that return their next step as an enum (`work::Step`: join, scan, sync the clock, get this URL, post this body, write this file, leave); impshell does the step and hands back its outcome. The interface asks for a `job::Job` (a fetch, a brief, a scan, a join, the models), which names the files its work begins with and makes that `work::Work`. `job::Errands` holds all that was asked for, chooses whose step is next and sends an unsent request once more. The interface is told `Told` when something came into the library, `Worked` when a job is over, and `Quiet` when nothing is left to do and Wi-Fi is down; only then may the Kindle suspend.

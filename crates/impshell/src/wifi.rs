@@ -1,5 +1,6 @@
 use std::os::unix::net::UnixDatagram;
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use std::{fs, io, process, thread};
 
@@ -29,8 +30,21 @@ const POLL: Duration = Duration::from_millis(100);
 const DRIVER_WAIT: Duration = Duration::from_secs(20);
 /// Two rounds of the supplicant's scan (5 s) and authentication (10 s).
 const LINK_WAIT: Duration = Duration::from_secs(30);
-/// The time Amazon's board code gives the slot to power down: the kernel still probes the emptied slot when an unload returns, and a load must not meet that.
+/// The time Amazon's board code gives the slot to power down. The kernel probes the empty slot for a third of a second after an unload and after a suspend, and a load that meets that fails or hangs.
 const SETTLE: Duration = Duration::from_secs(1);
+/// When the kernel last began to probe the slot.
+static PROBED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Notes that the kernel begins to probe the slot now.
+pub fn probed() {
+    *PROBED.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+}
+
+/// Waits until the slot has settled since it was last probed.
+fn settle() {
+    let probed = *PROBED.lock().unwrap_or_else(PoisonError::into_inner);
+    thread::sleep(probed.map_or(Duration::ZERO, |at| SETTLE.saturating_sub(at.elapsed())));
+}
 
 /// Waits until a check holds, looking every `POLL`, and fails with what was waited for once the wait is over.
 fn wait_for(what: &str, wait: Duration, mut holds: impl FnMut() -> bool) -> io::Result<()> {
@@ -53,6 +67,7 @@ struct Control {
 impl Control {
     /// Loads the driver, starts the supplicant with these networks and has it tell of its events.
     fn open(networks: &[Network]) -> io::Result<Self> {
+        settle();
         sys::run("modprobe", &[&[MODULE], &MODULE_ARGUMENTS[..]].concat())?;
         let is_ready = || fs::read_to_string(ADDRESS).is_ok_and(|address| wpa::is_ready(&address));
         wait_for("the Wi-Fi driver", DRIVER_WAIT, is_ready)?;
@@ -134,5 +149,6 @@ pub fn leave() {
         sys::report(sys::run("ifconfig", &[INTERFACE, "down"]));
     }
     sys::report(sys::run("modprobe", &["-r", MODULE]));
-    thread::sleep(SETTLE);
+    probed();
+    settle();
 }

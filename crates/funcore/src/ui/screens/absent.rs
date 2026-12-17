@@ -5,7 +5,7 @@ use crate::ui::elements::{Canvas, Frame, Taps};
 /// What stands for a text that is not here yet: where it belongs, its state with what can be done about it, the headline it will have, and what is to be said of it.
 pub struct Absent<'a> {
     pub band: &'a str,
-    pub status: (&'a str, &'a str),
+    pub status: (&'a str, [&'a str; 2]),
     pub title: &'a str,
     pub facts: &'a [String],
     pub said: &'a str,

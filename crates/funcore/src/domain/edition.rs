@@ -281,8 +281,8 @@ pub struct Fetch {
     zone: Zone,
     /// The width of the panel the pictures are made ready for.
     width: usize,
-    /// The keys of the articles the library holds.
-    held: Vec<String>,
+    /// The articles the library holds, each by its path and its key.
+    held: Vec<(String, String)>,
     /// What the clocks showed when they were last set; 0 where they are to be set first.
     now: i64,
     /// The orders, the first in turn last.
@@ -381,7 +381,7 @@ impl Fetch {
             feeds: Feeds::parse(feeds),
             zone: Settings::parse(settings).zone(),
             width,
-            held: Index::parse(index).entries.into_iter().map(|entry| entry.key).collect(),
+            held: Index::parse(index).entries.into_iter().map(|entry| (entry.path, entry.key)).collect(),
             now: 0,
             runs: Vec::new(),
             getting: None,
@@ -471,7 +471,17 @@ impl Fetch {
 
     /// The key itself where the library holds its article.
     fn holds(&self, key: &str) -> Option<String> {
-        self.held.iter().find(|held| *held == key).cloned()
+        self.held.iter().map(|(_, held)| held).find(|held| *held == key).cloned()
+    }
+
+    /// The path without its ending that an article of a key is written at: numbered where another article has its source, its day and its title.
+    fn place(&self, stem: &str, key: &str) -> String {
+        let is_free = |stem: &String| {
+            let path = library::article_path(stem);
+            !self.held.iter().any(|(held, other)| *held == path && other != key)
+        };
+        let numbered = (2..).map(|number| format!("{stem}-{number}"));
+        [stem.to_string()].into_iter().chain(numbered).find(is_free).unwrap_or_default()
     }
 
     /// Notes that a piece is dealt with and not asked for again: its article is the one of this key, or there is none.
@@ -680,7 +690,9 @@ impl Fetch {
             image: None,
             body: &extract.markdown,
         };
-        let (stem, path) = (article.stem(), article.path());
+        let key = Url::parse(&link).map(|url| url.key()).unwrap_or_default();
+        let stem = self.place(&article.stem(), &key);
+        let path = library::article_path(&stem);
         let named = stem.rsplit('/').next().unwrap_or_default();
         let name = image.as_ref().map(|(ending, _, _)| [named, *ending].concat());
         article.image = name.as_deref();
@@ -705,11 +717,10 @@ impl Fetch {
         for (place, ending, shown) in figures {
             steps.push(Step::Write { path: format!("{stem}.{place}{ending}"), bytes: shown });
         }
-        steps.push(Step::Write { path, bytes: article.file().into_bytes() });
+        steps.push(Step::Write { path: path.clone(), bytes: article.file().into_bytes() });
         steps.push(Step::Log(format!("fetch: {} {}", source.name(), article.title)));
-        let key = Url::parse(&link).map(|url| url.key()).unwrap_or_default();
         run.tally.kept += 1;
-        self.held.push(key.clone());
+        self.held.push((path, key.clone()));
         self.settle(run, &piece, Some(key));
         steps
     }
@@ -955,6 +966,18 @@ mod tests {
             "aeon.co/essays/first",
             "and the other address is known from then on"
         );
+    }
+
+    #[test]
+    fn articles_of_one_title_have_a_file_each() {
+        let items = ["first", "second", "third"].map(|name| ("Darkness", format!("https://aeon.co/essays/{name}")));
+        let (mut fetch, _) = begun("");
+        got(&mut fetch, "200 OK", &feed(&items.each_ref().map(|(title, link)| (*title, link.as_str()))));
+        let page = "<div class=\"has-dropcap\"><p>The text.</p></div>";
+        let written: Vec<String> =
+            items.iter().map(|_| writes(&got(&mut fetch, "200 OK", page))[0].to_string()).collect();
+        let expected = ["", "-2", "-3"].map(|number| format!("library/aeon/2026-12-14-darkness{number}.md"));
+        assert_eq!(written, expected, "none is written over another");
     }
 
     #[test]

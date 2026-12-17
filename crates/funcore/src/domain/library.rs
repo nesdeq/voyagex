@@ -2,7 +2,7 @@ use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::cmp::Ordering;
+use core::cmp::{Ordering, Reverse};
 
 use crate::base::text;
 use crate::codec::{jpeg, png, webp};
@@ -31,6 +31,7 @@ pub const PUBLICATION: &str = "publication";
 pub const IMAGE: &str = "image";
 const FIELD: char = '\t';
 const HAS_BRIEF: &str = "brief";
+const HIDDEN: &str = "hidden";
 
 /// Where in an article the reader is: a block and a byte of its text, which hold across looks and sizes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -96,6 +97,8 @@ pub struct Entry {
     pub key: String,
     /// When it was last opened, in seconds of UTC; 0 where it never was.
     pub opened: i64,
+    /// Whether the reader took it out of the lists; the page of articles alone still shows it.
+    pub is_hidden: bool,
     /// The sources that picked it, which the index's file leaves to the feeds'.
     pub picked: Vec<Source>,
 }
@@ -103,6 +106,17 @@ pub struct Entry {
 /// Whether a file of the library is an article.
 pub fn is_article(path: &str) -> bool {
     path.ends_with(ARTICLE) && !path.ends_with(BRIEF)
+}
+
+/// The path of an article's file, from its path without the ending.
+pub fn article_path(stem: &str) -> String {
+    [stem, ARTICLE].concat()
+}
+
+/// Whether a file of the library belongs to the article at a path: is the article, its brief or one of its pictures.
+pub fn is_part(path: &str, article: &str) -> bool {
+    let rest = article.strip_suffix(ARTICLE).and_then(|stem| path.strip_prefix(stem));
+    rest.is_some_and(|rest| rest.starts_with('.'))
 }
 
 /// The path of the picture an article's lead image is kept ready as, from the article's path.
@@ -199,10 +213,6 @@ impl Article<'_> {
         format!("{LIBRARY}/{}/{}-{}", self.source, self.day, text::slug(self.title))
     }
 
-    pub fn path(&self) -> String {
-        self.stem() + ARTICLE
-    }
-
     /// The article's file: the front matter, then the body.
     pub fn file(&self) -> String {
         let line = |text: &str| text.replace(['\n', '\r'], " ");
@@ -293,7 +303,7 @@ impl Entry {
         let has_brief = fields.next()? == HAS_BRIEF;
         let mut last = || fields.next().unwrap_or_default();
         let (publication, key, opened) = (last().into(), last().into(), last().parse().unwrap_or(0));
-        let picked = Vec::new();
+        let (is_hidden, picked) = (last() == HIDDEN, Vec::new());
         Some(Self {
             path,
             published,
@@ -306,6 +316,7 @@ impl Entry {
             publication,
             key,
             opened,
+            is_hidden,
             picked,
         })
     }
@@ -329,6 +340,7 @@ impl Entry {
             clean(&self.publication),
             clean(&self.key),
             self.opened.to_string(),
+            if self.is_hidden { HIDDEN.into() } else { String::new() },
         ];
         fields.join(&FIELD.to_string())
     }
@@ -348,11 +360,13 @@ impl Index {
         Self { entries }
     }
 
-    /// The place of the article to go on with in a section: of those that are begun the one opened last.
-    pub fn begun(&self, section: Section) -> Option<usize> {
-        let is_begun = |entry: &Entry| entry.opened > 0 && matches!(entry.progress, Progress::Begun(..));
-        let begun = self.entries.iter().enumerate().filter(|(_, entry)| is_begun(entry) && entry.section() == section);
-        begun.max_by_key(|(_, entry)| entry.opened).map(|(at, _)| at)
+    /// The places of the articles to go on with in a section: those that are begun and not hidden, the one opened last first.
+    pub fn begun(&self, section: Section) -> Vec<usize> {
+        let is_begun = |entry: &Entry| !entry.is_hidden && matches!(entry.progress, Progress::Begun(..));
+        let is_meant = |at: &usize| is_begun(&self.entries[*at]) && self.entries[*at].section() == section;
+        let mut begun: Vec<usize> = (0..self.entries.len()).filter(is_meant).collect();
+        begun.sort_by_key(|at| Reverse(self.entries[*at].opened));
+        begun
     }
 
     /// The index file's text.
@@ -367,11 +381,12 @@ impl Index {
         files.iter().map(String::as_str).filter(|path| is_article(path) && !known.contains(path)).collect()
     }
 
-    /// Takes in an entry at its place, for the one of its path, of which it keeps how far and when it was read.
-    pub fn add(&mut self, entry: Entry) {
-        let known = self.entries.iter().position(|known| known.path == entry.path).map(|at| self.entries.remove(at));
-        let (progress, opened) = known.map_or((entry.progress, entry.opened), |known| (known.progress, known.opened));
-        let entry = Entry { progress, opened, ..entry };
+    /// Takes in an entry at its place, for the one of its path, of which it keeps how far and when it was read and whether it is hidden.
+    pub fn add(&mut self, mut entry: Entry) {
+        if let Some(at) = self.entries.iter().position(|known| known.path == entry.path) {
+            let known = self.entries.remove(at);
+            (entry.progress, entry.opened, entry.is_hidden) = (known.progress, known.opened, known.is_hidden);
+        }
         self.entries.insert(self.entries.partition_point(|before| before.order(&entry).is_le()), entry);
     }
 
@@ -412,14 +427,11 @@ mod tests {
             image: Some("2026-12-14-the-long-way-round.jpg"),
             body: "First paragraph.\n\nSecond.\n\n",
         };
-        assert_eq!(
-            article.path(),
-            "library/aeon/2026-12-14-the-long-way-round.md",
-            "the source, the date and the slug"
-        );
+        let path = article_path(&article.stem());
+        assert_eq!(path, "library/aeon/2026-12-14-the-long-way-round.md", "the source, the date and the slug");
         let file = article.file();
         assert!(file.ends_with("image: 2026-12-14-the-long-way-round.jpg\n---\n\nFirst paragraph.\n\nSecond.\n"));
-        let entry = Entry::of_file(&article.path(), &file).expect("an article file");
+        let entry = Entry::of_file(&path, &file).expect("an article file");
         assert_eq!((entry.title.as_str(), entry.words), ("The Long Way: Round", 3), "it reads back");
         assert_eq!(
             (entry.key.as_str(), entry.place()),
@@ -427,8 +439,8 @@ mod tests {
             "told by its address, shown by its source"
         );
         let picked = Article { source: "3quarks", publication: "The Review", published: "1996-12-01", ..article };
-        assert_eq!(picked.path(), "library/3quarks/2026-12-14-the-long-way-round.md", "filed by the day it was picked");
-        let entry = Entry::of_file(&picked.path(), &picked.file()).expect("an article file");
+        assert_eq!(picked.stem(), "library/3quarks/2026-12-14-the-long-way-round", "filed by the day it was picked");
+        let entry = Entry::of_file(&article_path(&picked.stem()), &picked.file()).expect("an article file");
         assert_eq!(
             (entry.place(), entry.published.as_str()),
             ("The Review", "1996-12-01"),
@@ -474,9 +486,14 @@ mod tests {
         let [magazines, archives] = Section::ALL;
         let sections: Vec<Section> = index.entries.iter().map(Entry::section).collect();
         assert_eq!(sections, [magazines, magazines, archives, magazines], "what a digest picks is delivered");
-        assert_eq!((index.begun(magazines), index.begun(archives)), (Some(1), Some(2)), "the one opened last");
+        assert_eq!(
+            (index.begun(magazines), index.begun(archives)),
+            (vec![1, 0, 3], vec![2]),
+            "the one opened last first"
+        );
         index.entries[1].progress = Progress::Read;
-        assert_eq!(index.begun(magazines), Some(0), "a finished one is not gone on with");
+        index.entries[3].is_hidden = true;
+        assert_eq!(index.begun(magazines), [0], "neither a finished one nor a hidden one is gone on with");
         for section in Section::ALL {
             assert_eq!(Section::of_title(section.title()), Some(section));
         }
@@ -504,11 +521,12 @@ mod tests {
         entry.opened = 1_797_352_861;
         let older =
             Entry { path: "library/quanta/2026-12-01-b.md".into(), published: "2026-12-01".into(), ..Entry::default() };
-        let read = Entry { progress: Progress::Read, ..older.clone() };
+        let read = Entry { progress: Progress::Read, is_hidden: true, ..older.clone() };
         let mut index = Index::default();
         index.add(read.clone());
         index.add(entry.clone());
-        assert_eq!(index.entries, [entry, read], "the newest first");
+        index.add(older);
+        assert_eq!(index.entries, [entry, read], "the newest first, and one that comes again as the reader left it");
         let text = index.write();
         assert_eq!(text.lines().count(), 2, "a line an entry");
         assert_eq!(Index::parse(&text), index, "the file reads back as what wrote it");
@@ -531,5 +549,10 @@ mod tests {
         );
         index.keep(&files);
         assert_eq!(index.entries.len(), 1, "an entry whose file is gone is dropped");
+        let more = ["library/aeon/a.lead.png", "library/aeon/a.2.svg", "library/aeon/a-b.md", "library/noema/a.md"];
+        let parts = files.iter().map(String::as_str).chain(more).filter(|path| is_part(path, "library/aeon/a.md"));
+        let expected =
+            ["a.md", "a.brief.md", "a.jpg", "a.lead.png", "a.2.svg"].map(|name| format!("library/aeon/{name}"));
+        assert_eq!(parts.collect::<Vec<_>>(), expected, "all that is of an article, and nothing of another");
     }
 }
