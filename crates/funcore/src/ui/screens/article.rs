@@ -240,10 +240,9 @@ impl Layout {
         let content = framed.content;
         let em = i32::from(look.regular.em);
         // A whole number of lines fills a page from its top to its foot: as many as the look's leading gives room for, to the nearest.
-        let tall = content.height * PIXEL;
-        let leading = tall / ((content.height + look.leading / 2) / look.leading).max(1);
-        // The space between paragraphs keeps its part of the leading.
-        let between = look.gap * leading / look.leading;
+        let count = ((content.height + look.leading / 2) / look.leading).max(1);
+        let leading = content.height * PIXEL / count;
+        let (tall, between) = (count * leading, look.gap * leading);
         let mut blocks = markdown::parse(body);
         let fixed = Fixed::of(canvas, &blocks, &framed);
         let (mut lines, mut rows, mut capital) = (Vec::new(), Vec::new(), None);
@@ -271,7 +270,9 @@ impl Layout {
                 Kind::Paragraph => (0, look.indent, after),
                 Kind::Heading => (0, 0, leading),
                 Kind::Quote => (quoted, 0, leading / 2),
-                Kind::Item => (em, 0, leading / 4),
+                // An item follows the one before it closely; over the first a line is free, as over a quote.
+                Kind::Item if index > 0 && blocks[index - 1].kind == Kind::Item => (em, 0, 0),
+                Kind::Item => (em, 0, leading / 2),
                 Kind::Fixed => (0, 0, leading / 2),
                 // Further lines of the same pictures stand as close as those beside each other.
                 Kind::Picture(_) => (0, 0, if index > 0 && index == placed { PAD * PIXEL } else { leading }),
@@ -318,7 +319,6 @@ impl Layout {
                 }
                 _ => (set::set(block, &column, &Faces(canvas)), leading),
             };
-            let count = set.len();
             for (line, runs) in set.into_iter().enumerate() {
                 let beside = column.drop.as_ref().filter(|drop| line < drop.lines).map_or(0, |drop| drop.width / PIXEL);
                 lines.push(Line { runs, inset: inset + beside });
@@ -326,11 +326,12 @@ impl Layout {
                 rows.push(Row {
                     block: index,
                     line,
-                    lines: count,
                     is_kept: matches!(kind, Kind::Heading | Kind::Picture(_))
                         || column.drop.as_ref().is_some_and(|drop| line + 1 < drop.lines),
                     height,
                     gap,
+                    // A line of text begins on one of the page's lines, so half a line over it leaves a whole one free.
+                    grid: if matches!(kind, Kind::Fixed | Kind::Picture(_)) { 1 } else { leading },
                 });
             }
         }
@@ -426,18 +427,11 @@ impl Layout {
             canvas.head(content.left, top, &self.head, &self.byline);
             y += self.under_head(canvas);
         }
-        let shown = self.pages[page].clone();
-        let gap = |at: usize| if at > shown.start { self.rows[at].gap } else { 0 };
-        let used: i32 = shown.clone().map(|at| gap(at) + self.rows[at].height).sum();
-        // The rows of a page share what its gaps, fixed lines and pictures leave of a line, as if it held all the lines it has room for.
-        let (tall, part) = (content.height * PIXEL, (content.bottom() * PIXEL - y - used).max(0) % self.leading);
-        let shared = |space: i32| space + space * part / (tall - part);
+        let first = y;
         let mut has_picture = page == 0 && self.lead.is_some();
-        for (place, at) in shown.enumerate() {
+        for (place, at) in self.pages[page].clone().enumerate() {
             let (row, line) = (&self.rows[at], &self.lines[at]);
-            if place > 0 {
-                y += shared(row.gap);
-            }
+            y = first + row.top(y - first, place == 0);
             if matches!(self.blocks[row.block].kind, Kind::Picture(_)) {
                 for figure in self.figures.iter_mut().filter(|figure| figure.block == row.block) {
                     if figure.shown.is_none() {
@@ -453,8 +447,7 @@ impl Layout {
             }
             let (block, left) = (&self.blocks[row.block], content.left + line.inset);
             let kind = if block.kind == Kind::Fixed { self.fixed.kind } else { look.regular };
-            let height = shared(row.height);
-            let baseline = (y + (height + i32::from(kind.em) * CAP_TENTHS / 10 * PIXEL) / 2) / PIXEL;
+            let baseline = (y + (row.height + i32::from(kind.em) * CAP_TENTHS / 10 * PIXEL) / 2) / PIXEL;
             for run in line.runs.iter().filter(|_| block.kind == Kind::Fixed) {
                 canvas.text(kind, self.fixed.left, baseline, &block.text[run.text.clone()]);
             }
@@ -470,7 +463,7 @@ impl Layout {
             {
                 canvas.text(kind, content.left, baseline, letter);
             }
-            y += height;
+            y += row.height;
         }
         Painted { taps: framed.taps, has_picture }
     }
@@ -490,37 +483,38 @@ mod tests {
         Theme::ALL.into_iter().flat_map(|theme| (0..SIZES).map(move |size| themes::look(theme, size)))
     }
 
-    /// A text of the sample's letters set in a look and painted at each of these pages: what the frame leaves for it, its leading, and for each page how far the capitals of its first line stand under the top and its last baseline over the foot.
-    fn painted(look: &Look, body: &str, pages: Range<usize>) -> (Rect, i32, Vec<[i32; 2]>) {
+    /// A text of the sample's letters set in a look and painted at each of these pages: what the frame leaves for it, its leading, and of each page the baselines of its lines under that room's top.
+    fn painted(look: &Look, body: &str, pages: Range<usize>) -> (Rect, i32, Vec<Vec<i32>>) {
         let (mut picture, mut fonts) = (Picture::new(1072, 1448, WHITE), Fonts::default());
         look.types().for_each(|kind| fonts.add(kind.face, kind.em, samples::strike()));
         let mut canvas = Canvas { picture: &mut picture, fonts: &fonts, look };
         let content = canvas.frame(&Frame::default()).content;
         let head = Head { bands: [""; 2], title: "", facts: Vec::new() };
         let mut layout = Layout::new(&mut canvas, &head, body, None, None, &[]);
-        let capitals = i32::from(look.regular.em) * CAP_TENTHS / 10;
-        let mut rooms = Vec::new();
+        let mut baselines = Vec::new();
         for page in pages.start..pages.end.min(layout.pages()) {
             layout.paint(&mut canvas, page, [""; 2], &[]);
             let (pixels, width) = (canvas.picture.pixels(), canvas.picture.width());
-            let is_inked = |y: &i32| content.columns().any(|x| pixels[*y as usize * width + x as usize] == look.ink);
-            // The sample's letter is two pixels high and stands on its baseline.
-            let over = content.rows().find(is_inked).map_or(0, |y| y + 2 - capitals - content.top);
-            let under = content.rows().rev().find(is_inked).map_or(0, |y| content.bottom() - y - 1);
-            rooms.push([over, under]);
+            let is_inked = |y: i32| content.columns().any(|x| pixels[y as usize * width + x as usize] == look.ink);
+            // What the sample's strike draws stands on its baseline: the row under its ink.
+            let under = content.rows().filter(|y| is_inked(*y) && !is_inked(y + 1)).map(|y| y + 1 - content.top);
+            baselines.push(under.collect());
         }
-        (content, layout.leading, rooms)
+        (content, layout.leading, baselines)
     }
 
     #[test]
     fn lines_fill_a_page_from_its_top_to_its_foot() {
         let body = "aaa ".repeat(20_000);
         for look in looks() {
-            let (content, leading, rooms) = painted(&look, &body, 0..2);
-            let [[_, first], [over, under]] = rooms[..] else { panic!("two pages: {rooms:?}") };
+            let (content, leading, pages) = painted(&look, &body, 0..2);
+            let [first, full] = &pages[..] else { panic!("two pages: {pages:?}") };
             let face = look.regular.face.name();
+            // The capitals of the first line stand as far under the top as the last baseline over the foot.
+            let over = full[0] - i32::from(look.regular.em) * CAP_TENTHS / 10;
+            let under = content.height - full[full.len() - 1];
             assert!((0..=2).contains(&(under - over)), "{face} at {}: {over} over, {under} under", look.regular.em);
-            assert_eq!(first, under, "{face}: the first page's lines stand where a full one's do");
+            assert_eq!(first.last(), full.last(), "{face}: the first page's lines stand where a full one's do");
             let lines = content.height * PIXEL / leading;
             let spare = (content.height - lines * look.leading).abs();
             assert!(2 * spare <= look.leading, "{face}: {lines} lines are the nearest to its leading, {spare} apart");
@@ -528,18 +522,18 @@ mod tests {
     }
 
     #[test]
-    fn rows_share_what_gaps_leave_of_a_line() {
-        let body = "aaa\n\n> aaa\n\n".repeat(60);
+    fn text_stands_on_the_same_lines_on_every_page() {
+        // The fixed lines are of a letter without a shape: they take their room and leave no ink.
+        let body = "aaa\n\naaa\n\n> aaa\n\n- aaa\n- aaa\n\naaa\n\n```\nc\nc\nc\n```\n\n".repeat(8);
         for look in looks() {
-            let (_, leading, rooms) = painted(&look, &body, 1..usize::MAX);
-            assert!(rooms.len() > 2, "pages between the first and the last");
-            for [over, under] in &rooms[..rooms.len() - 1] {
-                let free = under - over;
-                assert!(
-                    free <= 2 || free >= leading / PIXEL,
-                    "{}: a full page ends at its foot or whole lines over it, not {free} pixels",
-                    look.regular.face.name()
-                );
+            let (content, leading, pages) = painted(&look, &body, 0..usize::MAX);
+            let half = (leading + i32::from(look.regular.em) * CAP_TENTHS / 10 * PIXEL) / 2;
+            let lines: Vec<i32> =
+                (0..content.height * PIXEL / leading).map(|line| (line * leading + half) / PIXEL).collect();
+            assert!(pages.len() > 1, "more pages than one");
+            for baselines in &pages {
+                let is_lined = baselines.iter().all(|baseline| lines.contains(baseline));
+                assert!(is_lined, "{}: {baselines:?} stand on {lines:?}", look.regular.face.name());
             }
         }
     }

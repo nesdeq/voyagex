@@ -43,7 +43,7 @@ pub struct Look {
     /// From one baseline of the text to the next.
     pub leading: i32,
     pub is_justified: bool,
-    /// How far a paragraph's first line stands in, and the space between paragraphs.
+    /// How far a paragraph's first line stands in, and the lines left free between paragraphs.
     pub indent: i32,
     pub gap: i32,
     pub margin: i32,
