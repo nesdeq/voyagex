@@ -141,7 +141,7 @@ Every screen says at the top where you are, and what is happening where somethin
 | swipe left, swipe right | next, previous page |
 | tap `Back` at the left of the foot | what you came from |
 | tap `Home` next to it | the front page |
-| tap a word at the right of the foot | `Hide`: takes the article out of the lists, `Unhide` takes that back; `Brief`: the article's brief; `Lists`: the other lists of Hacker News; `Tick all`: every article of the filter |
+| tap a word at the right of the foot | `Hide`: takes the article out of the lists, `Unhide` takes that back; `Brief`: the article's brief; `Article`: back from the brief; `Lists`: the other lists of Hacker News; `Tick all`: every article of the filter |
 | power key | sleep, wake |
 
 | Command | Does |

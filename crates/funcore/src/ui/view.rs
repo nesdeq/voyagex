@@ -45,6 +45,7 @@ const FULL_EVERY: u32 = 6;
 /// The waveform of a partial page turn.
 const TURN: Waveform = Waveform::Reagl;
 const BRIEF: &str = "Brief";
+const ARTICLE: &str = "Article";
 const EDITION: Job = Job::Fetch(Order::Edition);
 
 /// The files the interface begins with, each as its text; a file that is not there is empty.
@@ -852,28 +853,30 @@ impl View {
         let words = status.as_ref().map(Status::words);
         let mut canvas = Canvas { picture, fonts, look: &self.look };
         match &mut self.screen {
-            Screen::Article(reading) => match &mut reading.brief {
-                None => {
-                    let is_hidden = self.index.entries.get(reading.at).is_some_and(|entry| entry.is_hidden);
-                    reading.pages.paint(&mut canvas, [hiding(is_hidden), BRIEF]);
+            Screen::Article(reading) => {
+                let entry = self.index.entries.get(reading.at);
+                let hide = hiding(entry.is_some_and(|entry| entry.is_hidden));
+                match &mut reading.brief {
+                    None => reading.pages.paint(&mut canvas, [hide, BRIEF]),
+                    Some(Brief::Shown(pages)) => pages.paint(&mut canvas, [hide, ARTICLE]),
+                    Some(Brief::Missing(taps)) => {
+                        let title = entry.map_or("", |entry| entry.title.as_str());
+                        let sends = format!(
+                            "Writing one sends its text to OpenAI, to {} at effort {}, over Wi-Fi.",
+                            self.settings.model, self.settings.effort
+                        );
+                        let status = words.unwrap_or_default();
+                        let said = if status.1[0].is_empty() { "" } else { &sends };
+                        let absent = Absent { band: BRIEF, status, title, facts: &[], said, actions: [hide, ARTICLE] };
+                        *taps = absent::paint(&mut canvas, &absent);
+                    }
                 }
-                Some(Brief::Shown(pages)) => pages.paint(&mut canvas, [""; 2]),
-                Some(Brief::Missing(taps)) => {
-                    let title = self.index.entries.get(reading.at).map_or("", |entry| entry.title.as_str());
-                    let sends = format!(
-                        "Writing one sends its text to OpenAI, to {} at effort {}, over Wi-Fi.",
-                        self.settings.model, self.settings.effort
-                    );
-                    let status = words.unwrap_or_default();
-                    let said = if status.1[0].is_empty() { "" } else { &sends };
-                    *taps = absent::paint(&mut canvas, &Absent { band: BRIEF, status, title, facts: &[], said });
-                }
-            },
+            }
             Screen::Awaited(awaited) => {
                 let ([place, published], [author, length]) = awaited.line.facts();
                 let facts = [author, published, length];
                 let (status, title) = (words.unwrap_or_default(), awaited.line.title.as_str());
-                let absent = Absent { band: &place, status, title, facts: &facts, said: "" };
+                let absent = Absent { band: &place, status, title, facts: &facts, said: "", actions: [""; 2] };
                 awaited.taps = absent::paint(&mut canvas, &absent);
             }
             Screen::Menu(menu) => match &mut menu.typing {
@@ -964,6 +967,7 @@ impl View {
                     self.act(act, now, picture, fonts)
                 }
                 _ if place == 0 => self.hide_open(now, picture, fonts),
+                Screen::Article(reading) if reading.brief.is_some() => self.back(now, picture, fonts),
                 _ => self.open_brief(now, picture, fonts),
             },
             (_, Some(Touch::Section(place))) => self.open_section(place, now, picture, fonts),
@@ -2471,6 +2475,24 @@ mod tests {
         assert_eq!(again[1], Step::Read(KEPT_BRIEF.into()), "a brief that is kept is read, not asked for again");
         bench.loaded(KEPT_BRIEF, text);
         assert_eq!(bench.tap(LEFT)[1], article, "as does the way back");
+        bench.tap(RIGHT);
+        bench.loaded(KEPT_BRIEF, text);
+        let [hide, back] = bench.view.taps().actions;
+        let hidden = bench.press(&hide);
+        assert!(
+            matches!(&hidden[1], Step::Write(_, index) if index.contains("\thidden\n")),
+            "the brief's foot hides the article as the article's does: {hidden:?}"
+        );
+        assert!(matches!(hidden[2], Step::Show(refresh) if !refresh.is_full && refresh.area.top > 1448 - TARGET));
+        assert_eq!(bench.press(&back)[1], article, "and its other word leads back to the article");
+        assert!(reading_of(&mut bench.view.screen).is_some_and(|reading| reading.brief.is_none()));
+
+        let mut offered = Bench::offered();
+        let [hide, back] = offered.view.taps().actions;
+        let hidden = offered.press(&hide);
+        assert!(matches!(&hidden[1], Step::Write(_, index) if index.contains("\thidden\n")), "{hidden:?}");
+        assert_eq!(offered.press(&back)[1], article, "the page that offers a brief has the same foot");
+        assert!(reading_of(&mut offered.view.screen).is_some_and(|reading| reading.brief.is_none()));
     }
 
     #[test]

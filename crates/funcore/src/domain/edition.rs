@@ -571,7 +571,10 @@ impl Fetch {
             (Want::Page(piece), Some(page)) => {
                 let owner = if piece.is_pick { Source::of_page(url) } else { Some(piece.source) };
                 let is_plain = page.header("Content-Type").is_some_and(|kind| kind.starts_with(PLAIN));
+                // A page that is gone sends its readers on to its site's front, which is not what was asked for.
+                let is_gone = url.path == "/" && Url::parse(&piece.item.link).is_some_and(|asked| asked.path != "/");
                 let extract = match owner {
+                    _ if is_gone => Err(reader::NO_ARTICLE),
                     Some(Source::TextFiles) => reader::plain(&text::decode_dos(&page.body)),
                     _ if is_plain => reader::plain(&text()),
                     owner => reader::extract(owner, &text()),
@@ -793,6 +796,11 @@ mod tests {
         format!("<html><head>{head}</head><body><div><p>{}</p></div></body></html>", "word ".repeat(120))
     }
 
+    /// A page of Aeon's, whose article of as many words ends with these.
+    fn own(text: &str) -> String {
+        format!("<div class=\"has-dropcap\"><p>{}</p><p>{text}</p></div>", "word ".repeat(120))
+    }
+
     /// The index of a library that holds Aeon's first piece.
     fn index() -> String {
         let entry = library::Entry {
@@ -861,8 +869,8 @@ mod tests {
         assert_eq!(steps[0], Step::Log(format!("fetch: {AEON} 2 items, 2 new")));
         assert_eq!(gets(&steps), ["https://aeon.co/essays/first"], "then the first new item's page");
 
-        let page = "<meta property=\"og:image\" content=\"https://images.example.org/lead?w=9\"><div class=\"has-dropcap\"><p>The text of it.</p></div>";
-        let steps = got(&mut fetch, "200 OK", page);
+        let image = "<meta property=\"og:image\" content=\"https://images.example.org/lead?w=9\">";
+        let steps = got(&mut fetch, "200 OK", &[image, &own("The text of it.")].concat());
         assert_eq!(gets(&steps), ["https://images.example.org/lead?w=9"], "then its lead image");
         let image = png::encode(16, 2, &[40; 32]);
         let steps = fetch.step(Outcome::Got(Some(&response("200 OK", &image))));
@@ -879,10 +887,10 @@ mod tests {
         assert_eq!(png::decode(bytes), Ok((8, 1, vec![40; 8])), "made no wider than the panel");
         let article = written(&steps[2]);
         let image = "image: 2026-12-14-first-piece.png\n";
-        assert!(article.contains(image) && article.ends_with("---\n\nThe text of it.\n"), "{article}");
+        assert!(article.contains(image) && article.ends_with("\n\nThe text of it.\n"), "{article}");
         assert_eq!(gets(&steps), ["https://aeon.co/essays/second"], "then the next page");
 
-        let steps = got(&mut fetch, "200 OK", "<div class=\"has-dropcap\"><p>More text.</p></div>");
+        let steps = got(&mut fetch, "200 OK", &own("More text."));
         assert_eq!(writes(&steps)[0], "library/aeon/2026-12-14-second-piece.md", "an article without an image");
         let kept = format!(
             "feed {AEON}\netag \"v1\"\nfetched {NOW}\nguid https://aeon.co/essays/first\nguid https://aeon.co/essays/second\n"
@@ -948,7 +956,7 @@ mod tests {
         ];
         let steps = got(&mut fetch, "200 OK", &feed(&picks));
         assert_eq!(gets(&steps), ["https://aeon.co/essays/second?utm_source=rss"], "the magazine's own comes first");
-        let steps = got(&mut fetch, "200 OK", "<div class=\"has-dropcap\"><p>The text.</p></div>");
+        let steps = got(&mut fetch, "200 OK", &own("The text."));
         assert_eq!(writes(&steps), ["library/aeon/2026-12-14-second.md", FEEDS]);
         assert_eq!(
             gets(&steps),
@@ -974,9 +982,9 @@ mod tests {
         let items = ["first", "second", "third"].map(|name| ("Darkness", format!("https://aeon.co/essays/{name}")));
         let (mut fetch, _) = begun("");
         got(&mut fetch, "200 OK", &feed(&items.each_ref().map(|(title, link)| (*title, link.as_str()))));
-        let page = "<div class=\"has-dropcap\"><p>The text.</p></div>";
+        let page = own("The text.");
         let written: Vec<String> =
-            items.iter().map(|_| writes(&got(&mut fetch, "200 OK", page))[0].to_string()).collect();
+            items.iter().map(|_| writes(&got(&mut fetch, "200 OK", &page))[0].to_string()).collect();
         let expected = ["", "-2", "-3"].map(|number| format!("library/aeon/2026-12-14-darkness{number}.md"));
         assert_eq!(written, expected, "none is written over another");
     }
@@ -1028,6 +1036,15 @@ mod tests {
         assert_eq!(why("403 Forbidden", ""), lacks("example.org refused with 403."));
         assert_eq!(why("200 OK", "<p>Log in.</p>"), lacks("example.org holds no article."));
         assert_eq!(why("500 Oops", ""), lacks("example.org failed with 500."));
+
+        let (mut fetch, _) = ordered(&asked, "");
+        let steps = got(&mut fetch, "301 Moved\r\nLocation: https://www.example.org/", "");
+        assert_eq!(gets(&steps), ["https://www.example.org/"]);
+        let gone = got(&mut fetch, "200 OK", &foreign("")).pop();
+        assert_eq!(gone, lacks("example.org holds no article."), "a page that is gone leads on to its site's front");
+        let front = piece("https://example.org/");
+        let steps = got(&mut ordered(&front, "").0, "200 OK", &foreign(""));
+        assert_eq!(writes(&steps)[0], path, "which is kept where it is what was asked for");
     }
 
     #[test]
@@ -1067,7 +1084,7 @@ mod tests {
             [("First Piece", "https://aeon.co/essays/first"), ("Second Piece", "https://aeon.co/essays/second")];
         got(&mut fetch, "200 OK\r\nETag: \"v1\"", &feed(&items));
         fetch.stop(&Order::Edition);
-        let steps = got(&mut fetch, "200 OK", "<div class=\"has-dropcap\"><p>The text of it.</p></div>");
+        let steps = got(&mut fetch, "200 OK", &own("The text of it."));
         assert_eq!(writes(&steps), [FEEDS, LAST], "the answer that was still out is not read");
         assert_eq!(file(&steps, FEEDS), format!("feed {AEON}\nfetched {NOW}\n"), "the feed is asked for whole again");
         assert_eq!(steps.last().cloned(), over(&Order::Edition, Ok(())));
@@ -1146,8 +1163,8 @@ mod tests {
         assert!(file(&steps, LAST).ends_with("kept 0\nfailed 0\nclosed 0\n"), "and is no failure");
         let (mut fetch, _) = begun("");
         got(&mut fetch, "200 OK", &feed(&[("First Piece", "https://aeon.co/essays/first")]));
-        let page = "<meta property=\"og:image\" content=\"https://images.example.org/lead\"><div class=\"has-dropcap\"><p>Text.</p></div>";
-        got(&mut fetch, "200 OK", page);
+        let image = "<meta property=\"og:image\" content=\"https://images.example.org/lead\">";
+        got(&mut fetch, "200 OK", &[image, &own("Text.")].concat());
         let steps = got(&mut fetch, "200 OK", "no picture");
         assert_eq!(steps[0], Step::Log("fetch: https://images.example.org/lead gave no picture".into()));
         assert_eq!(writes(&steps)[0], "library/aeon/2026-12-14-first-piece.md", "the article is kept without it");

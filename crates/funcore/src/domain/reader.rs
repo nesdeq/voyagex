@@ -288,7 +288,7 @@ pub fn extract(source: Option<Source>, page: &str) -> Result<Extract, &'static s
     }
     let markdown = writer.finish();
     let words = text::words(&markdown);
-    if words == 0 || (known.is_none() && words < LEAST_WORDS) {
+    if words < LEAST_WORDS {
         return Err(NO_ARTICLE);
     }
     if known.is_none() && stated_words(page).is_some_and(|stated| words * 2 < stated) {
@@ -653,9 +653,14 @@ mod tests {
 
     const HEAD: &str = "<html><head><meta property=\"og:image\" content=\"https://example.org/lead.jpg?w=1&amp;h=2\"><meta property=\"og:image\" content=\"https://example.org/second.jpg\"></head><body><nav><p>Menu words.</p></nav>";
 
+    /// What a page of a source with this body gives; a further part of the body holds the words that make it an article, and is taken off again.
     fn article(source: Source, body: &str) -> Extract {
-        extract(Some(source), &[HEAD, body, "<footer><p>Footer words.</p></footer></body></html>"].concat())
-            .expect("an article")
+        let (class, _) = layout(source).expect("a source whose pages are known");
+        let more = format!("<div class=\"{class}\"><p>{}</p></div>", "more ".repeat(LEAST_WORDS));
+        let page = [HEAD, body, &more, "<footer><p>Footer words.</p></footer></body></html>"].concat();
+        let read = extract(Some(source), &page).expect("an article");
+        let (written, _) = read.markdown.rsplit_once("\n\n").expect("the part that was added");
+        Extract { markdown: [written, "\n"].concat(), words: read.words - LEAST_WORDS, ..read }
     }
 
     /// A page of nobody's here: a menu, an article in two parts with a call to subscribe between them, and readers' letters.
@@ -723,6 +728,8 @@ mod tests {
         assert_eq!(extract(Some(Source::Aeon), page), Err(NO_ARTICLE), "a page that asks for something holds none");
         assert_eq!(extract(None, page), Err(NO_ARTICLE), "nor do a few words on any other page");
         assert_eq!(extract(None, "<html><body></body></html>"), Err(NO_ARTICLE));
+        let pictures = "<div class=\"entry-content\"><figure><img src=\"a.jpg\"></figure><p>Six words under some pictures.</p></div>";
+        assert_eq!(extract(Some(Source::Noema), pictures), Err(NO_ARTICLE), "nor do a magazine's pictures");
     }
 
     #[test]

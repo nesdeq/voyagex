@@ -19,6 +19,8 @@ const UNREADABLE: [&str; 17] = [
     ".arc", ".lzh", ".iso",
 ];
 const PAGE: &str = ".html";
+/// How the names of the sites of the shop begin that lists send their readers to for a book, whose page there is no text.
+const SHOP: &str = "amazon.";
 /// What a line's file says of one that leads to a further shelf.
 const SHELF: &str = "shelf";
 /// What stands between a piece's title and its author in the lists that name both at once.
@@ -80,10 +82,12 @@ impl Line {
     }
 }
 
-/// Whether an address leads to a page or a text rather than to another file; the address of a whole site ends in no file's name, and the print of a paper stands for its text.
+/// Whether an address leads to a page or a text rather than to another file or to a shop; the address of a whole site ends in no file's name, and the print of a paper stands for its text.
 fn is_readable(url: &str) -> bool {
-    if Url::parse(url).is_some_and(|url| sources::is_paper(&url)) {
-        return true;
+    match Url::parse(url) {
+        Some(url) if sources::is_paper(&url) => return true,
+        Some(url) if url.site().starts_with(SHOP) => return false,
+        _ => {}
     }
     let path = url.split_once("://").map_or(url, |(_, rest)| rest.split_once('/').map_or("", |(_, path)| path));
     let is_whole = url.contains("://");
@@ -115,10 +119,11 @@ impl Shelf {
         (url == Source::HackerNews.feed()).then(|| Self { fetched: 0, lines: hackernews::lists() })
     }
 
-    /// Reads a shelf's file; a line that is not one of it is left out.
+    /// Reads a shelf's file; a line that is not one of it is left out, as is one that was kept before its address was known to lead to no text.
     pub fn parse(file: &str) -> Self {
         let fetched = file.lines().next().and_then(|line| line.parse().ok()).unwrap_or(0);
-        Self { fetched, lines: file.lines().filter_map(Line::parse).collect() }
+        let lines = file.lines().filter_map(Line::parse).filter(|line| is_readable(&line.url));
+        Self { fetched, lines: lines.collect() }
     }
 
     /// The shelf's file: the moment it came, then a line each, the fields between tabs.
@@ -175,6 +180,8 @@ mod tests {
         assert_eq!(read.lines[1], shelf.lines[1]);
         assert_eq!(Shelf::parse("not a line\n"), Shelf::default(), "another line is none");
         assert_eq!(Shelf::parse("\tA\t\thttps://example.org/a").lines.len(), 1, "what a line ends before is empty");
+        let book = "Books\tA Book\tA. Writer\thttp://www.amazon.com/dp/1501123882/?tag=x\n";
+        assert_eq!(Shelf::parse(book), Shelf::default(), "a line that was kept of a book in a shop is none");
         assert_eq!((line.place().as_str(), line.key().as_str()), ("example.org", "example.org/a"));
     }
 
@@ -206,6 +213,10 @@ mod tests {
         for url in ["https://a.org/b.PDF?x=1", "disclaimer.html", "list.zip", "a.gif"] {
             assert!(!is_readable(url), "{url}");
         }
+        for shop in ["http://www.amazon.com/dp/1501123882/?tag=x", "https://amazon.co.uk/dp/1"] {
+            assert!(!is_readable(shop), "{shop} sells a book and holds no text of it");
+        }
+        assert!(is_readable("https://amazonwatch.example/a"), "a site of another name");
     }
 
     #[test]

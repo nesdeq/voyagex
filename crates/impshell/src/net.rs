@@ -89,6 +89,18 @@ pub enum Lost {
 
 /// Asks a time server for the time and sets the system's clock and the hardware clock by it.
 pub fn set_clock() -> io::Result<()> {
+    let named = |what: &str, error: io::Error| io::Error::new(error.kind(), format!("{what}: {error}"));
+    let (seconds, micros) = server_time().map_err(|error| named(sntp::SERVER, error))?;
+    let time = libc::timespec { tv_sec: seconds as _, tv_nsec: (micros * 1000) as _ };
+    // SAFETY: the call reads the one timespec handed to it.
+    if unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &time) } != 0 {
+        return Err(named("clock_settime", io::Error::last_os_error()));
+    }
+    sys::run("hwclock", &["-u", "-w"]).map(drop)
+}
+
+/// The time a time server tells, in seconds since 1970 and microseconds.
+fn server_time() -> io::Result<(i64, u32)> {
     let socket = UdpSocket::bind(("0.0.0.0", 0))?;
     socket.set_read_timeout(Some(STALL))?;
     socket.connect((sntp::SERVER, sntp::PORT))?;
@@ -97,12 +109,5 @@ pub fn set_clock() -> io::Result<()> {
     socket.send(&request)?;
     let mut answer = [0; sntp::PACKET];
     let length = socket.recv(&mut answer)?;
-    let (seconds, micros) = sntp::parse(&answer[..length], &request)
-        .ok_or_else(|| io::Error::other("the time server's answer is not one"))?;
-    let time = libc::timespec { tv_sec: seconds as _, tv_nsec: (micros * 1000) as _ };
-    // SAFETY: the call reads the one timespec handed to it.
-    if unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &time) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    sys::run("hwclock", &["-u", "-w"]).map(drop)
+    sntp::parse(&answer[..length], &request).ok_or_else(|| io::Error::other("its answer is no time"))
 }
