@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use crate::domain::archive::{BY, Line, is_readable};
 use crate::domain::sources::Source;
 use crate::format::html::{self, Token};
-use crate::net::http::unbroken;
+use crate::net::http::Url;
 
 /// The ids of the elements of a page that its lists stand between.
 const LISTS: &str = "containerone";
@@ -18,7 +18,7 @@ pub fn lines(page: &str) -> Vec<Line> {
     let mut lines: Vec<Line> = Vec::new();
     let mut group: Option<Line> = None;
     let (mut is_listed, mut heading) = (false, None);
-    let mut link: Option<(String, String)> = None;
+    let mut link: Option<(Url, String)> = None;
     for token in html::tokens(page) {
         match token {
             Token::Open { name, attributes } => {
@@ -30,8 +30,8 @@ pub fn lines(page: &str) -> Vec<Line> {
                 if let Some(level) = [GROUP, LINE].into_iter().find(|level| name.eq_ignore_ascii_case(level)) {
                     heading = Some(level);
                 } else if name.eq_ignore_ascii_case("a") && is_listed && heading.is_some() {
-                    let href = html::attribute(attributes, "href");
-                    link = href.map(|href| (unbroken(&href).trim().into(), String::new()));
+                    let url = html::attribute(attributes, "href").and_then(|href| Url::parse(&href));
+                    link = url.filter(is_readable).map(|url| (url, String::new()));
                 } else if !html::is_inline(name) {
                     link.iter_mut().for_each(|(_, text)| text.push(' '));
                 }
@@ -40,11 +40,11 @@ pub fn lines(page: &str) -> Vec<Line> {
             Token::Close(name) if name.eq_ignore_ascii_case("a") => {
                 let Some((url, text)) = link.take() else { continue };
                 let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                if text.is_empty() || !is_readable(&url) {
+                if text.is_empty() {
                     continue;
                 }
-                let is_shelf = Source::of_address(&url) == Some(Source::Typewriter);
-                let mut line = Line { title: text, url, is_shelf, ..Line::default() };
+                let is_shelf = Source::of_page(&url) == Some(Source::Typewriter);
+                let mut line = Line { title: text, url: url.to_string(), is_shelf, ..Line::default() };
                 if heading == Some(GROUP) {
                     lines.extend(group.replace(line));
                     continue;
@@ -67,7 +67,7 @@ pub fn lines(page: &str) -> Vec<Line> {
 mod tests {
     use super::*;
 
-    const PAGE: &str = "<body><nav><h4><a href=\"https://tetw.org/About\">About</a></h4></nav><div id=\"containerone\"><h1>Great Articles</h1><h3><a href=\"https://tetw.org/Clocks\">Clocks &amp; Time</a></h3><hr><h4><a href=\"https://aeon.co/essays/a\">The Long Second<br>by A. Writer</a></h4><h4><a href=\"\nhttp://www.example.org/\n\nb\">Side by Side by B. Writer</a><h4><a href=\"https://example.org/c.pdf\">A File by C. Writer</a></h4><hr><h4><a href=\"https://tetw.org/Clocks\">20 more articles about time</a></h4><h3><a href=\"https://tetw.org/Life\">Life</a></h3><br><h3><a href=\"https://tetw.org/Death\">Death</a></h3></div><div id=\"containerauth\"><h4><a href=\"https://tetw.org/Contact\">Contact</a></h4></div></body>";
+    const PAGE: &str = "<body><nav><h4><a href=\"https://tetw.org/About\">About</a></h4></nav><div id=\"containerone\"><h1>Great Articles</h1><h3><a href=\"https://tetw.org/Clocks\">Clocks &amp; Time</a></h3><hr><h4><a href=\"https://aeon.co/essays/a\">The Long Second<br>by A. Writer</a></h4><h4><a href=\"\nhttp://www.example.org/\n\nb\">Side by Side by B. Writer</a><h4><a href=\"https://example.org/c.pdf\">A File by C. Writer</a></h4><h4><a href=\"example\">No Address by D. Writer</a></h4><hr><h4><a href=\"https://tetw.org/Clocks\">20 more articles about time</a></h4><h3><a href=\"https://tetw.org/Life\">Life</a></h3><br><h3><a href=\"https://tetw.org/Death\">Death</a></h3></div><div id=\"containerauth\"><h4><a href=\"https://tetw.org/Contact\">Contact</a></h4></div></body>";
 
     #[test]
     fn page_into_lines() {

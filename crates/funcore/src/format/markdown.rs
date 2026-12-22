@@ -52,7 +52,12 @@ pub struct Block {
 impl Block {
     /// The style of the byte at this place of the text.
     pub fn style_at(&self, at: usize) -> Style {
-        self.spans.iter().find(|(end, _)| at < *end).map_or(Style::Regular, |(_, style)| *style)
+        self.spans_from(at).first().map_or(Style::Regular, |(_, style)| *style)
+    }
+
+    /// The stretches from the one that holds the byte at this place on.
+    pub fn spans_from(&self, at: usize) -> &[(usize, Style)] {
+        &self.spans[self.spans.partition_point(|(end, _)| *end <= at)..]
     }
 }
 
@@ -94,14 +99,23 @@ pub fn write(kind: Kind, text: &str) -> String {
 }
 
 /// The width of the picture that a line is, as its kind has it, and the name of its file.
-pub fn picture(line: &str) -> Option<(u16, &str)> {
+fn picture(line: &str) -> Option<(u16, &str)> {
     let (width, name) = line.strip_prefix(PICTURE[0])?.strip_suffix(PICTURE[2])?.split_once(PICTURE[1])?;
     Some((if width.is_empty() { 0 } else { width.parse().ok()? }, name))
 }
 
-/// The names of the files of an article's pictures.
-pub fn pictures(markdown: &str) -> impl Iterator<Item = &str> {
-    markdown.lines().filter_map(picture).map(|(_, name)| name)
+/// The lines of an article's body, each with the width and the file's name of the picture that it is; one between fences is none.
+pub fn lines(markdown: &str) -> impl Iterator<Item = (&str, Option<(u16, &str)>)> {
+    let mut is_fixed = false;
+    markdown.lines().map(move |line| {
+        is_fixed ^= line.trim_end() == FENCE;
+        (line, picture(line).filter(|_| !is_fixed))
+    })
+}
+
+/// The widths of an article's pictures with the names of their files.
+pub fn pictures(markdown: &str) -> impl Iterator<Item = (u16, &str)> {
+    lines(markdown).filter_map(|(_, picture)| picture)
 }
 
 /// The blocks of an article's body: paragraphs apart by empty lines, `##` headings, `>` quotes, `-` items, lines kept as they are between fences, pictures by their files, `*emphasis*`, `**strong**`, `<sup>raised</sup>`, `<sub>lowered</sub>`.
@@ -110,7 +124,8 @@ pub fn parse(markdown: &str) -> Vec<Block> {
     let mut blocks = Vec::new();
     let mut lines: Vec<&str> = Vec::new();
     let mut fixed: Option<Vec<&str>> = None;
-    for line in markdown.lines().chain([""]) {
+    // The last fence ends the last paragraph, or the lines after one that nothing closed.
+    for line in markdown.lines().chain([FENCE]) {
         if let Some(kept) = &mut fixed {
             if line.trim_end() != FENCE {
                 kept.push(line);
@@ -227,9 +242,12 @@ mod tests {
         assert_eq!(read, expected, "what is fixed keeps its spaces, its empty lines and its marks");
         assert_eq!(parse("One.\n```\nx\n```\nTwo.").len(), 3, "a fence ends the paragraph before it");
         assert_eq!(parse("One.\n![](a.png)\nTwo.").len(), 3, "as does a picture");
+        let open = parse("One.\n\n```\nx\n\ny");
+        assert_eq!((open.len(), open[1].text.as_str()), (2, "x\n\ny"), "one that nothing closes loses no text");
+        let program = write(Kind::Fixed, "![](b.png)");
         assert_eq!(
-            pictures(&written.join("\n\n")).collect::<Vec<_>>(),
-            ["a.1.png", "a.2.svg"],
+            pictures(&[&written.join("\n\n"), "\n\n", &program].concat()).collect::<Vec<_>>(),
+            [(0, "a.1.png"), (105, "a.2.svg")],
             "and text that looks like one is none"
         );
     }

@@ -217,19 +217,18 @@ impl Article<'_> {
 
     /// The article's file: the front matter, then the body.
     pub fn file(&self) -> String {
-        let line = |text: &str| text.replace(['\n', '\r'], " ");
         let mut front = format!(
             "{FENCE}\n{TITLE}: {}\n{SOURCE}: {}\n{AUTHOR}: {}\n{PUBLISHED}: {}\n{URL}: {}\n{GUID}: {}\n{WORDS}: {}\n",
-            line(self.title),
+            field(self.title),
             self.source,
-            line(self.author),
+            field(self.author),
             self.published,
             self.url,
-            line(self.guid),
+            field(self.guid),
             text::words(self.body),
         );
         if !self.publication.is_empty() {
-            front += &format!("{PUBLICATION}: {}\n", line(self.publication));
+            front += &format!("{PUBLICATION}: {}\n", field(self.publication));
         }
         front.extend(self.image.map(|image| format!("{IMAGE}: {image}\n")));
         format!("{front}{FENCE}\n\n{}\n", self.body.trim_end())

@@ -3,22 +3,22 @@ mod textfiles;
 mod typewriter;
 
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::base::lines::{FIELD, field};
 use crate::base::text;
 use crate::domain::sources::{self, Source};
+use crate::format::TEXT_MOST;
 use crate::net::http::Url;
 
 /// The directory in the home that keeps the shelves that were looked at.
 pub const DIRECTORY: &str = "state/archive";
-/// The endings of files that are no page and no text: documents, pictures, sounds, programs, packed files, and the pages around the lists of textfiles.com.
-const UNREADABLE: [&str; 17] = [
-    ".pdf", ".html", ".gif", ".jpg", ".jpeg", ".png", ".mp3", ".mp4", ".wav", ".exe", ".com", ".zip", ".gz", ".tar",
-    ".arc", ".lzh", ".iso",
+/// The endings of files that are no page and no text: documents, pictures, sounds, programs, packed files.
+const UNREADABLE: [&str; 16] = [
+    ".pdf", ".gif", ".jpg", ".jpeg", ".png", ".mp3", ".mp4", ".wav", ".exe", ".com", ".zip", ".gz", ".tar", ".arc",
+    ".lzh", ".iso",
 ];
-const PAGE: &str = ".html";
 /// How the names of the sites of the shop begin that lists send their readers to for a book, whose page there is no text.
 const SHOP: &str = "amazon.";
 /// What a line's file says of one that leads to a further shelf.
@@ -78,21 +78,15 @@ impl Line {
         let Self { group, title, author, url, is_shelf, published, length, said } = self;
         let kind = if *is_shelf { SHELF } else { "" };
         let fields: [&str; 8] = [group, title, author, url, kind, published, length, said];
-        fields.map(field).join("\t") + "\n"
+        fields.map(field).join(&FIELD.to_string()) + "\n"
     }
 }
 
-/// Whether an address leads to a page or a text rather than to another file or to a shop; the address of a whole site ends in no file's name, and the print of a paper stands for its text.
-fn is_readable(url: &str) -> bool {
-    match Url::parse(url) {
-        Some(url) if sources::is_paper(&url) => return true,
-        Some(url) if url.site().starts_with(SHOP) => return false,
-        _ => {}
-    }
-    let path = url.split_once("://").map_or(url, |(_, rest)| rest.split_once('/').map_or("", |(_, path)| path));
-    let is_whole = url.contains("://");
-    let path = path.split(['?', '#']).next().unwrap_or_default().to_ascii_lowercase();
-    !UNREADABLE.iter().any(|ending| path.ends_with(ending) && !(is_whole && *ending == PAGE))
+/// Whether an address leads to a page or a text rather than to another file or to a shop; the print of a paper stands for its text.
+fn is_readable(url: &Url) -> bool {
+    let path = url.pathname().to_ascii_lowercase();
+    let is_file = UNREADABLE.iter().any(|ending| path.ends_with(ending));
+    sources::is_paper(url) || !is_file && !url.site().starts_with(SHOP)
 }
 
 /// A list of an archive.
@@ -104,9 +98,10 @@ pub struct Shelf {
 }
 
 impl Shelf {
-    /// The list of an archive's page, from its address and the moment it came.
+    /// The list of an archive's page, from its address and the moment it came; without a line where the page is longer than a text may be.
     pub fn of_page(url: &Url, page: &str, fetched: i64) -> Self {
         let lines = match Source::of_page(url) {
+            _ if page.len() > TEXT_MOST => Vec::new(),
             Some(Source::TextFiles) => textfiles::lines(url, page),
             Some(Source::HackerNews) => hackernews::lines(url, page),
             _ => typewriter::lines(page),
@@ -119,11 +114,11 @@ impl Shelf {
         (url == Source::HackerNews.feed()).then(|| Self { fetched: 0, lines: hackernews::lists() })
     }
 
-    /// Reads a shelf's file; a line that is not one of it is left out, as is one that was kept before its address was known to lead to no text.
+    /// Reads a shelf's file; a line that is not one of it is left out, as is one without an address, or with one that is known by now to lead to no text.
     pub fn parse(file: &str) -> Self {
         let fetched = file.lines().next().and_then(|line| line.parse().ok()).unwrap_or(0);
-        let lines = file.lines().filter_map(Line::parse).filter(|line| is_readable(&line.url));
-        Self { fetched, lines: lines.collect() }
+        let is_read = |line: &Line| Url::parse(&line.url).is_some_and(|url| is_readable(&url));
+        Self { fetched, lines: file.lines().filter_map(Line::parse).filter(is_read).collect() }
     }
 
     /// The shelf's file: the moment it came, then a line each, the fields between tabs.
@@ -180,9 +175,18 @@ mod tests {
         assert_eq!(read.lines[1], shelf.lines[1]);
         assert_eq!(Shelf::parse("not a line\n"), Shelf::default(), "another line is none");
         assert_eq!(Shelf::parse("\tA\t\thttps://example.org/a").lines.len(), 1, "what a line ends before is empty");
-        let book = "Books\tA Book\tA. Writer\thttp://www.amazon.com/dp/1501123882/?tag=x\n";
-        assert_eq!(Shelf::parse(book), Shelf::default(), "a line that was kept of a book in a shop is none");
+        for lost in ["\tA Book\t\thttp://www.amazon.com/dp/1501123882/?tag=x", "\tA\t\t/b", "b/print\t\t\t\t"] {
+            assert_eq!(Shelf::parse(lost), Shelf::default(), "nor is one of a book in a shop or without an address");
+        }
         assert_eq!((line.place().as_str(), line.key().as_str()), ("example.org", "example.org/a"));
+    }
+
+    #[test]
+    fn page_of_a_list_is_no_longer_than_a_text() {
+        let at = Url::parse(Source::TextFiles.feed()).expect("an address");
+        let lines =
+            |after: usize| Shelf::of_page(&at, &["<A HREF=\"a\">A</A>", &" ".repeat(after)].concat(), 0).lines.len();
+        assert_eq!([lines(0), lines(TEXT_MOST)], [1, 0]);
     }
 
     #[test]
@@ -206,17 +210,18 @@ mod tests {
 
     #[test]
     fn files_that_are_read() {
-        let texts = ["https://example.org", "https://example.com", "https://a.org/b.html", "story.txt", "wrt", "a.hum"];
+        let is_read = |url: &str| is_readable(&Url::parse(url).expect("an address"));
+        let texts = ["https://example.com", "https://a.org/b.html", "http://a.org/story.txt", "http://a.org/a.hum"];
         for url in texts.into_iter().chain(["https://arxiv.org/pdf/2612.23815v2.pdf"]) {
-            assert!(is_readable(url), "{url}");
+            assert!(is_read(url), "{url}");
         }
-        for url in ["https://a.org/b.PDF?x=1", "disclaimer.html", "list.zip", "a.gif"] {
-            assert!(!is_readable(url), "{url}");
+        for url in ["https://a.org/b.PDF?x=1", "http://a.org/list.zip", "http://a.org/a.gif"] {
+            assert!(!is_read(url), "{url}");
         }
         for shop in ["http://www.amazon.com/dp/1501123882/?tag=x", "https://amazon.co.uk/dp/1"] {
-            assert!(!is_readable(shop), "{shop} sells a book and holds no text of it");
+            assert!(!is_read(shop), "{shop} sells a book and holds no text of it");
         }
-        assert!(is_readable("https://amazonwatch.example/a"), "a site of another name");
+        assert!(is_read("https://amazonwatch.example/a"), "a site of another name");
     }
 
     #[test]

@@ -77,7 +77,7 @@ pub fn lines(at: &Url, page: &str) -> Vec<Line> {
                     // Who posted a link did not write what it leads to.
                     Part::User if is_own(line) => line.author = text,
                     Part::Link if text.ends_with("comments") || text.ends_with("comment") => {
-                        line.length = [line.length.as_str(), &text].join(", ");
+                        line.length += &[", ", &text].concat();
                     }
                     _ => {}
                 }
@@ -87,9 +87,9 @@ pub fn lines(at: &Url, page: &str) -> Vec<Line> {
     }
     // An advertisement for a job has no points.
     lines.retain(|line| {
-        let is_paper = Url::parse(&line.url).is_some_and(|url| sources::is_paper(&url));
-        let is_text = is_paper || !MEDIA.iter().any(|mark| line.title.ends_with(mark)) && is_readable(&line.url);
-        is_text && !line.title.is_empty() && !line.length.is_empty()
+        let is_media = MEDIA.iter().any(|mark| line.title.ends_with(mark));
+        let is_text = |url: Url| is_readable(&url) && (!is_media || sources::is_paper(&url));
+        Url::parse(&line.url).is_some_and(is_text) && !line.title.is_empty() && !line.length.is_empty()
     });
     lines
 }

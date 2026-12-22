@@ -1,5 +1,5 @@
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -7,17 +7,18 @@ use alloc::vec::Vec;
 
 use crate::base::time::{self, Zone};
 use crate::base::{lines, text};
+use crate::codec::HELD_MOST;
 use crate::domain::archive::{self, Line, Shelf};
 use crate::domain::job::Job;
 use crate::domain::library::{self, Article, Index};
 use crate::domain::reader::{self, Extract, Figure};
 use crate::domain::settings::{SIZES, Settings};
 use crate::domain::sources::{self, Kind, Lead, Source};
-use crate::domain::work::{Made, NO_NETWORK, Outcome, Step, Work};
+use crate::domain::work::{Made, NO_NETWORK, NOT_KEPT, Outcome, Step, Work};
 use crate::format::markdown;
 use crate::format::rss::{self, Item};
 use crate::gfx::face::{self, TEXT_POINTS};
-use crate::net::http::{OK, Response, Url};
+use crate::net::http::{MOST, OK, Response, Url};
 
 /// The paths in the home of what the feeds last answered with, and of what the last fetch did.
 pub const FEEDS: &str = "state/feeds";
@@ -88,16 +89,9 @@ pub struct Kept {
     /// When it last answered, in seconds of UTC; 0 where it never did.
     pub fetched: i64,
     /// The items whose articles are kept or whose pages hold none.
-    guids: Vec<String>,
-    /// The articles it picked of others: the key of each, and that of the address it gives for it.
-    picks: Vec<(String, String)>,
-}
-
-impl Kept {
-    /// Forgets what the feed last answered with, so that it is asked for its whole list again.
-    fn forget(&mut self) {
-        (self.etag, self.modified) = (String::new(), String::new());
-    }
+    guids: BTreeSet<String>,
+    /// The articles it picked of others: the key of each by that of the address it gives for it.
+    picks: BTreeMap<String, String>,
 }
 
 /// The feeds' file: for each feed a `feed` line, then what is kept of it.
@@ -113,9 +107,9 @@ impl Feeds {
                 (ETAG, Some(feed)) => feed.etag = value.into(),
                 (MODIFIED, Some(feed)) => feed.modified = value.into(),
                 (FETCHED, Some(feed)) => feed.fetched = value.parse().unwrap_or(0),
-                (GUID, Some(feed)) => feed.guids.push(value.into()),
+                (GUID, Some(feed)) => feed.guids.extend([value.into()]),
                 (PICK, Some(feed)) => {
-                    feed.picks.extend(value.split_once(' ').map(|(key, given)| (key.into(), given.into())));
+                    feed.picks.extend(value.split_once(' ').map(|(key, given)| (given.into(), key.into())));
                 }
                 _ => {}
             }
@@ -136,7 +130,7 @@ impl Feeds {
                 file += &format!("{FETCHED} {}\n", feed.fetched);
             }
             file.extend(feed.guids.iter().map(|guid| format!("{GUID} {guid}\n")));
-            file.extend(feed.picks.iter().map(|(key, given)| format!("{PICK} {key} {given}\n")));
+            file.extend(feed.picks.iter().map(|(given, key)| format!("{PICK} {key} {given}\n")));
         }
         file
     }
@@ -146,7 +140,7 @@ impl Feeds {
         let mut pickers: BTreeMap<&str, Vec<Source>> = BTreeMap::new();
         for source in Source::ALL {
             let feeds = self.0.iter().filter(|feed| feed.url == source.feed());
-            for (key, _) in feeds.flat_map(|feed| &feed.picks) {
+            for key in feeds.flat_map(|feed| feed.picks.values()) {
                 let sources = pickers.entry(key).or_default();
                 if sources.last() != Some(&source) {
                     sources.push(source);
@@ -165,8 +159,7 @@ impl Feeds {
 
     /// The key of the article an address leads to, from the address's own: the one it was seen to lead to, or itself.
     pub fn article<'a>(&'a self, given: &'a str) -> &'a str {
-        let picks = self.0.iter().flat_map(|feed| &feed.picks);
-        picks.into_iter().find(|(_, known)| known == given).map_or(given, |(key, _)| key)
+        self.0.iter().find_map(|feed| feed.picks.get(given)).map_or(given, String::as_str)
     }
 
     fn of(&mut self, url: &str) -> &mut Kept {
@@ -175,6 +168,14 @@ impl Feeds {
             self.0.len() - 1
         });
         &mut self.0[at]
+    }
+
+    /// Forgets what the feeds of what is not to come last answered with, so that they are asked for their whole lists again.
+    fn forget<'a>(&mut self, lost: impl IntoIterator<Item = &'a Want>) {
+        for source in lost.into_iter().filter_map(Want::owner) {
+            let feed = self.of(source.feed());
+            (feed.etag, feed.modified) = (String::new(), String::new());
+        }
     }
 }
 
@@ -198,13 +199,13 @@ struct Draft {
     /// The lead image: the ending of its file, the image as it came, and as it is shown.
     lead: Option<(&'static str, Vec<u8>, Vec<u8>)>,
     /// The pictures within the text by their places, each with the ending of its file, and as it is shown.
-    figures: Vec<(usize, &'static str, Vec<u8>)>,
+    figures: BTreeMap<usize, (&'static str, Vec<u8>)>,
 }
 
 impl Draft {
     /// The pixels that the picture at a place of the text is shown in across a panel of a width, at the largest size of the text.
     fn width_at(&self, place: usize, panel: usize) -> usize {
-        let mut named = self.extract.markdown.lines().filter_map(markdown::picture);
+        let mut named = markdown::pictures(&self.extract.markdown);
         let tenths = named.find(|(_, name)| name.parse() == Ok(place)).map_or(0, |(width, _)| usize::from(width));
         let em = usize::from(face::pixels(TEXT_POINTS[SIZES - 1]));
         if tenths == 0 { panel } else { panel.min((tenths * em).div_ceil(10)) }
@@ -260,6 +261,11 @@ struct Run {
 }
 
 impl Run {
+    /// What does not come where the order ends as it stands.
+    fn lost(&self) -> impl Iterator<Item = &Want> {
+        self.waiting.iter().map(|(want, _)| want)
+    }
+
     /// Notes why the one piece that is asked for does not come.
     fn lacks(&mut self, why: String) {
         if matches!(self.order, Order::Piece(..)) {
@@ -276,6 +282,15 @@ struct Getting {
     hops: usize,
 }
 
+/// An article whose files are being written: for which order, who names it, its path, its key, and what the log tells of it.
+struct Keeping {
+    order: Order,
+    piece: Box<Piece>,
+    path: String,
+    key: String,
+    told: String,
+}
+
 /// Fetches into the library: a state machine that asks for one effect at a time, and fills what was ordered last first, the edition last of all.
 pub struct Fetch {
     feeds: Feeds,
@@ -289,6 +304,7 @@ pub struct Fetch {
     /// The orders, the first in turn last.
     runs: Vec<Run>,
     getting: Option<Getting>,
+    keeping: Option<Keeping>,
     /// Whether the interface is to be told that something came.
     has_news: bool,
 }
@@ -331,13 +347,11 @@ impl Work for Fetch {
                     self.getting = Some(Getting { order, want, url: to, hops: hops + 1 });
                     return vec![step];
                 }
-                let Some(at) = self.runs.iter().position(|run| run.order == order) else {
-                    return self.go_on(Vec::new());
-                };
-                let mut run = self.runs.remove(at);
-                let steps = self.got(&mut run, want, &url, response);
-                self.runs.insert(at, run);
-                self.go_on(steps)
+                self.fill(&order, |fetch, run| fetch.got(run, want, &url, response))
+            }
+            Outcome::Kept(is_kept) => {
+                let Some(kept) = self.keeping.take() else { return self.go_on(Vec::new()) };
+                self.fill(&kept.order.clone(), |fetch, run| fetch.note(run, kept, is_kept))
             }
         }
     }
@@ -368,11 +382,9 @@ impl Work for Fetch {
     fn stop(&mut self, order: &Order) -> bool {
         let Some(run) = self.runs.iter_mut().find(|run| run.order == *order) else { return false };
         let getting = self.getting.take_if(|getting| getting.order == *order).map(|getting| getting.want);
-        let is_asked = getting.is_some();
-        for source in run.waiting.drain(..).map(|(want, _)| want).chain(getting).filter_map(|want| want.owner()) {
-            self.feeds.of(source.feed()).forget();
-        }
-        is_asked
+        self.feeds.forget(run.lost().chain(&getting));
+        run.waiting.clear();
+        getting.is_some()
     }
 }
 
@@ -387,6 +399,7 @@ impl Fetch {
             now: 0,
             runs: Vec::new(),
             getting: None,
+            keeping: None,
             has_news: false,
         }
     }
@@ -397,8 +410,22 @@ impl Fetch {
         self.feeds.open(source, shelf).filter_map(|line| of_line(source, line)).collect()
     }
 
-    /// The steps that were taken, then those that follow; what came is kept and told of before anything ends.
+    /// The steps that an outcome makes the run of an order take, then those that follow.
+    fn fill(&mut self, order: &Order, act: impl FnOnce(&mut Self, &mut Run) -> Vec<Step>) -> Vec<Step> {
+        let Some(at) = self.runs.iter().position(|run| run.order == *order) else {
+            return self.go_on(Vec::new());
+        };
+        let mut run = self.runs.remove(at);
+        let steps = act(self, &mut run);
+        self.runs.insert(at, run);
+        self.go_on(steps)
+    }
+
+    /// The steps that were taken, then those that follow, but none before an article's files are written; what came is kept and told of before anything ends.
     fn go_on(&mut self, mut steps: Vec<Step>) -> Vec<Step> {
+        if self.keeping.is_some() {
+            return steps;
+        }
         let before = self.runs.len();
         let next = self.next();
         let has_news = core::mem::take(&mut self.has_news);
@@ -426,10 +453,7 @@ impl Fetch {
     /// The step that keeps the feeds' file; a feed with articles still to come is asked for its whole list again next time.
     fn kept(&self) -> Step {
         let mut feeds = self.feeds.clone();
-        let waiting = self.runs.iter().flat_map(|run| &run.waiting).map(|(want, _)| want);
-        for source in waiting.chain(self.getting.iter().map(|getting| &getting.want)).filter_map(Want::owner) {
-            feeds.of(source.feed()).forget();
-        }
+        feeds.forget(self.runs.iter().flat_map(Run::lost).chain(self.getting.iter().map(|getting| &getting.want)));
         Step::Write { path: FEEDS.into(), bytes: feeds.write().into_bytes() }
     }
 
@@ -493,16 +517,9 @@ impl Fetch {
     fn settle(&mut self, tally: &mut Edition, piece: &Piece, key: Option<String>) {
         self.has_news = true;
         let feed = self.feeds.of(piece.source.feed());
-        if !feed.guids.contains(&piece.item.guid) {
-            feed.guids.push(piece.item.guid.clone());
-        }
+        feed.guids.insert(piece.item.guid.clone());
         match key {
-            Some(key) => {
-                let pick = (key, sources::key(&piece.item.link));
-                if piece.is_pick && !feed.picks.contains(&pick) {
-                    feed.picks.push(pick);
-                }
-            }
+            Some(key) => feed.picks.extend(piece.is_pick.then(|| (sources::key(&piece.item.link), key))),
             None => tally.closed += usize::from(piece.is_pick),
         }
     }
@@ -532,7 +549,9 @@ impl Fetch {
     /// What an answer makes of what was wanted.
     fn got(&mut self, run: &mut Run, want: Want, url: &Url, response: Option<&Response>) -> Vec<Step> {
         let status = response.map(|response| response.status);
-        let text = || response.map(|response| text::decode(&response.body)).unwrap_or_default();
+        // A byte of an old page may stand for three of its text.
+        let decoded = |response: &Response| Some(text::decode(&response.body)).filter(|text| text.len() < MOST);
+        let text = || response.and_then(decoded).unwrap_or_default();
         match (want, response.filter(|response| response.status == OK)) {
             (Want::Feed(source), _) if status == Some(NOT_MODIFIED) => {
                 self.feeds.of(source.feed()).fetched = self.now;
@@ -553,12 +572,13 @@ impl Fetch {
             (Want::Feed(source), Some(response)) => {
                 let mut items = rss::items(&text());
                 let count = items.len();
-                let header = |name: &str| response.header(name).unwrap_or_default().to_string();
+                let header = |name: &str| lines::field(response.header(name).unwrap_or_default());
                 let kept = self.feeds.of(source.feed());
                 (kept.etag, kept.modified, kept.fetched) = (header("ETag"), header("Last-Modified"), self.now);
                 // What a feed lists no more need not be known any longer; an answer without items is no list.
                 if !items.is_empty() {
-                    kept.guids.retain(|guid| items.iter().any(|item| item.guid == *guid));
+                    let listed: BTreeSet<&str> = items.iter().map(|item| item.guid.as_str()).collect();
+                    kept.guids.retain(|guid| listed.contains(guid.as_str()));
                 }
                 items.retain(|item| !kept.guids.contains(&item.guid));
                 let told = format!("fetch: {url} {count} items, {} new", items.len());
@@ -588,18 +608,18 @@ impl Fetch {
                             self.settle(&mut run.tally, &piece, Some(key));
                             return vec![Step::Log(format!("fetch: {url} is kept"))];
                         }
-                        let mut draft =
-                            Draft { piece, url, extract, wanted: VecDeque::new(), lead: None, figures: Vec::new() };
+                        let (wanted, figures) = (VecDeque::new(), BTreeMap::new());
+                        let mut draft = Draft { piece, url, extract, wanted, lead: None, figures };
                         let mut want = |place: usize, address: &str| {
                             let address = draft.url.join(address).filter(|address| address.is_secure);
                             draft.wanted.extend(address.map(|address| (place, address)));
                         };
                         draft.extract.image.iter().for_each(|image| want(0, image));
-                        for (place, figure) in (1..).zip(&draft.extract.pictures) {
+                        for (place, figure) in (1..).zip(&mut draft.extract.pictures) {
                             match figure {
                                 Figure::At(address) => want(place, address),
                                 Figure::Drawn(file) => {
-                                    draft.figures.push((place, DRAWING, file.clone().into_bytes()));
+                                    draft.figures.insert(place, (DRAWING, core::mem::take(file).into_bytes()));
                                 }
                             }
                         }
@@ -624,7 +644,7 @@ impl Fetch {
                 };
                 match (place, library::image_ending(body), shown) {
                     (0, Some(ending), Some(shown)) => draft.lead = Some((ending, body.into(), shown)),
-                    (1.., _, Some(shown)) => draft.figures.push((place, PICTURE, shown)),
+                    (1.., _, Some(shown)) => draft.figures.extend([(place, (PICTURE, shown))]),
                     _ => steps.push(Step::Log(format!("fetch: {url} gave no picture"))),
                 }
                 steps.extend(self.further(run, *draft));
@@ -639,9 +659,7 @@ impl Fetch {
             // A source that a failed request leaves an article of unkept is asked for its whole feed again next time.
             (want, None) => {
                 run.tally.failed += 1;
-                if let Some(source) = want.owner() {
-                    self.feeds.of(source.feed()).forget();
-                }
+                self.feeds.forget([&want]);
                 let why = status.map_or("did not answer".to_string(), |status| format!("failed with {status}"));
                 let told = format!("{} {why}.", url.site());
                 match want {
@@ -653,16 +671,17 @@ impl Fetch {
         }
     }
 
-    /// Asks for the next picture of an article, or writes the article once none is to come.
+    /// Asks for the next picture of an article, or writes the article once none is to come or those within its text are as much as a decoder may hold.
     fn further(&mut self, run: &mut Run, draft: Draft) -> Vec<Step> {
-        let Some((_, url)) = draft.wanted.front() else { return self.write(run, draft) };
+        let held: usize = draft.figures.values().map(|(_, shown)| shown.len()).sum();
+        let Some((_, url)) = draft.wanted.front().filter(|_| held < HELD_MOST) else { return self.write(run, draft) };
         let url = url.clone();
         run.waiting.push_front((Want::Image(Box::new(draft)), url));
         Vec::new()
     }
 
-    /// The steps that write an article's file with the pictures that came: its lead image as it came and as it is shown, those within the text as they are shown.
-    fn write(&mut self, run: &mut Run, draft: Draft) -> Vec<Step> {
+    /// The step that writes an article's file with the pictures that came: its lead image as it came and as it is shown, those within the text as they are shown.
+    fn write(&mut self, run: &Run, draft: Draft) -> Vec<Step> {
         let Draft { piece, url, extract, lead: image, figures, .. } = draft;
         let item = &piece.item;
         let given = |told: &'_ [&String]| {
@@ -681,7 +700,8 @@ impl Fetch {
             true => given(&[&extract.published, &piece.published, &day]),
             false => day.clone(),
         };
-        let link = if piece.is_pick { url.to_string() } else { item.link.clone() };
+        // A pick goes by the address it was found at, an article of a feed's own by the one the feed gives.
+        let url = if piece.is_pick { url } else { Url::parse(&item.link).unwrap_or(url) };
         let mut article = Article {
             title: &given(&[&item.title, &extract.title, &item.description]),
             source: source.name(),
@@ -689,44 +709,54 @@ impl Fetch {
             author: &given(&[&item.author, &extract.author]),
             published: &published,
             day: &day,
-            url: &link,
+            url: &url.to_string(),
             guid: &item.guid,
             image: None,
             body: &extract.markdown,
         };
-        let key = Url::parse(&link).map(|url| url.key()).unwrap_or_default();
+        let key = url.key();
         let stem = self.place(&article.stem(), &key);
         let path = library::article_path(&stem);
         let named = stem.rsplit('/').next().unwrap_or_default();
         let name = image.as_ref().map(|(ending, _, _)| [named, *ending].concat());
         article.image = name.as_deref();
         // The text names each picture by its place: one that came by its file, one that did not no more.
-        let placed = |line: &str| {
-            let Some((width, place)) = markdown::picture(line) else { return [line, "\n"].concat() };
-            let come = figures.iter().find(|(come, ..)| place.parse() == Ok(*come));
-            come.map_or(String::new(), |(place, ending, _)| {
+        let placed = |(line, picture): (&str, Option<(u16, &str)>)| {
+            let Some((width, place)) = picture else { return [line, "\n"].concat() };
+            let come = place.parse().ok().and_then(|place| figures.get_key_value(&place));
+            come.map_or(String::new(), |(place, (ending, _))| {
                 markdown::write(markdown::Kind::Picture(width), &format!("{named}.{place}{ending}")) + "\n"
             })
         };
         let body: String = match extract.pictures.is_empty() {
             true => extract.markdown.clone(),
-            false => extract.markdown.lines().map(placed).collect(),
+            false => markdown::lines(&extract.markdown).map(placed).collect(),
         };
         article.body = &body;
-        let mut steps = Vec::new();
+        let mut files = Vec::new();
         if let (Some((ending, fetched, shown)), Some(lead)) = (image, library::lead_path(&path)) {
-            steps.push(Step::Write { path: [stem.as_str(), ending].concat(), bytes: fetched });
-            steps.push(Step::Write { path: lead, bytes: shown });
+            files.extend([([stem.as_str(), ending].concat(), fetched), (lead, shown)]);
         }
-        for (place, ending, shown) in figures {
-            steps.push(Step::Write { path: format!("{stem}.{place}{ending}"), bytes: shown });
+        files.extend(figures.into_iter().map(|(place, (ending, shown))| (format!("{stem}.{place}{ending}"), shown)));
+        files.push((path.clone(), article.file().into_bytes()));
+        let told = format!("fetch: {} {}", source.name(), lines::field(article.title));
+        self.keeping = Some(Keeping { order: run.order.clone(), piece, path, key, told });
+        vec![Step::Keep(files)]
+    }
+
+    /// Notes the article whose files were written; where they were not, nothing further of its order would be, and it ends.
+    fn note(&mut self, run: &mut Run, kept: Keeping, is_kept: bool) -> Vec<Step> {
+        let Keeping { piece, path, key, told, .. } = kept;
+        if !is_kept {
+            self.feeds.forget(run.lost().chain([&Want::Page(piece)]));
+            run.waiting.clear();
+            run.made = Err(NOT_KEPT.into());
+            return vec![Step::Log([&told, " is not kept"].concat())];
         }
-        steps.push(Step::Write { path: path.clone(), bytes: article.file().into_bytes() });
-        steps.push(Step::Log(format!("fetch: {} {}", source.name(), article.title)));
         run.tally.kept += 1;
         self.held.push((path, key.clone()));
         self.settle(&mut run.tally, &piece, Some(key));
-        steps
+        vec![Step::Log(told)]
     }
 }
 
@@ -812,8 +842,14 @@ mod tests {
         Index { entries: vec![entry] }.write()
     }
 
-    fn got(fetch: &mut Fetch, head: &str, body: &str) -> Vec<Step> {
-        fetch.step(Outcome::Got(Some(&response(head, body.as_bytes()))))
+    /// What follows an answer, with the files of an article that it makes written like any other.
+    fn got(fetch: &mut Fetch, head: &str, body: &(impl AsRef<[u8]> + ?Sized)) -> Vec<Step> {
+        let mut steps = fetch.step(Outcome::Got(Some(&response(head, body.as_ref()))));
+        if let Some(Step::Keep(files)) = steps.pop_if(|step| matches!(step, Step::Keep(_))) {
+            steps.extend(files.into_iter().map(|(path, bytes)| Step::Write { path, bytes }));
+            steps.extend(fetch.step(Outcome::Kept(true)));
+        }
+        steps
     }
 
     fn gets(steps: &[Step]) -> Vec<String> {
@@ -839,7 +875,7 @@ mod tests {
     fn files_round_trip() {
         let file = "feed https://example.org/a\netag \"v1\"\nmodified Mon, 14 Dec 2026 15:18:38 GMT\nfetched 1797352861\nguid one\nguid two\nfeed https://www.aldaily.com/feed/\npick nymag.com/a theverge.com/b\n";
         let feeds = Feeds::parse(file);
-        assert_eq!((feeds.0[0].guids.as_slice(), feeds.0[0].fetched), (&["one".into(), "two".into()][..], NOW));
+        assert_eq!((&feeds.0[0].guids, feeds.0[0].fetched), (&["one", "two"].map(String::from).into(), NOW));
         assert_eq!(feeds.write(), file, "the feeds' file reads back as what wrote it");
         assert_eq!(feeds.pickers(), [("nymag.com/a", vec![Source::ArtsLetters])].into());
         assert_eq!(feeds.article("theverge.com/b"), "nymag.com/a", "an address that was seen to lead to another");
@@ -872,8 +908,7 @@ mod tests {
         let image = "<meta property=\"og:image\" content=\"https://images.example.org/lead?w=9\">";
         let steps = got(&mut fetch, "200 OK", &[image, &own("The text of it.")].concat());
         assert_eq!(gets(&steps), ["https://images.example.org/lead?w=9"], "then its lead image");
-        let image = png::encode(16, 2, &[40; 32]);
-        let steps = fetch.step(Outcome::Got(Some(&response("200 OK", &image))));
+        let steps = got(&mut fetch, "200 OK", &png::encode(16, 2, &[40; 32]));
         let stem = "library/aeon/2026-12-14-first-piece";
         assert_eq!(
             writes(&steps),
@@ -902,8 +937,8 @@ mod tests {
         assert_eq!(steps.last().cloned(), over(&Order::Edition, Ok(())), "after the last article nothing is asked for");
     }
 
-    #[test]
-    fn pictures_of_a_text_come_with_it() {
+    /// The fetch of a paper with two pictures, a drawing and a program, with the step that gets the first.
+    fn paper() -> (Fetch, Vec<Step>) {
         let paper = Order::Piece(
             Source::HackerNews,
             Line { title: "A Paper".into(), url: "https://arxiv.org/abs/2612.23815".into(), ..Line::default() },
@@ -912,18 +947,36 @@ mod tests {
         assert_eq!(gets(&steps), ["https://arxiv.org/html/2612.23815"], "the whole paper");
         let words = "word ".repeat(120);
         let page = format!(
-            "<article class=\"ltx_document\"><h1 class=\"ltx_title ltx_title_document\">A Paper</h1><div class=\"ltx_para\"><p class=\"ltx_p\">{words}</p></div><figure class=\"ltx_figure\"><img class=\"ltx_graphics\" src=\"2612.23815v1/x1.png\"></figure><figure class=\"ltx_figure\"><img class=\"ltx_graphics\" src=\"2612.23815v1/x2.png\"></figure></article>"
+            "<article class=\"ltx_document\"><h1 class=\"ltx_title ltx_title_document\">A Paper</h1><div class=\"ltx_para\"><p class=\"ltx_p\">{words}</p></div><figure class=\"ltx_figure\"><img class=\"ltx_graphics\" src=\"2612.23815v1/x1.png\"></figure><figure class=\"ltx_figure\"><img class=\"ltx_graphics\" src=\"2612.23815v1/x2.png\"></figure><figure><svg width=\"9\"></svg></figure><div class=\"ltx_listing\"><div class=\"ltx_listingline\">![](1)</div></div></article>"
         );
         let steps = got(&mut fetch, "200 OK", &page);
         assert_eq!(gets(&steps), ["https://arxiv.org/html/2612.23815v1/x1.png"]);
-        let steps = fetch.step(Outcome::Got(Some(&response("200 OK", &png::encode(16, 2, &[40; 32])))));
+        (fetch, steps)
+    }
+
+    #[test]
+    fn pictures_of_a_text_come_until_they_are_too_many() {
+        let (mut fetch, _) = paper();
+        let Some(Getting { want: Want::Image(draft), .. }) = &mut fetch.getting else { panic!("a picture is out") };
+        draft.figures.insert(3, (PICTURE, vec![0; HELD_MOST]));
+        let steps = got(&mut fetch, "200 OK", &png::encode(16, 2, &[40; 32]));
+        let written = [".1.png", ".3.png", ".md"].map(|name| format!("library/hackernews/2026-12-15-a-paper{name}"));
+        assert_eq!((gets(&steps).len(), &writes(&steps)[..3]), (0, &written.each_ref().map(String::as_str)[..]));
+    }
+
+    #[test]
+    fn pictures_of_a_text_come_with_it() {
+        let (mut fetch, _) = paper();
+        let steps = got(&mut fetch, "200 OK", &png::encode(16, 2, &[40; 32]));
         assert_eq!(gets(&steps), ["https://arxiv.org/html/2612.23815v1/x2.png"]);
         let steps = got(&mut fetch, "404 Not Found", "");
         let stem = "library/hackernews/2026-12-15-a-paper";
-        assert_eq!(writes(&steps)[..2], [format!("{stem}.1.png"), format!("{stem}.md")]);
+        assert_eq!(writes(&steps)[..3], [".1.png", ".3.svg", ".md"].map(|name| format!("{stem}{name}")));
+        assert_eq!(file(&steps, &format!("{stem}.3.svg")), "<svg width=\"9\"></svg>");
         let text = file(&steps, &format!("{stem}.md"));
-        assert_eq!(text.matches("![](").count(), 1, "one that does not come is not named: {text}");
+        assert_eq!(text.matches("![").count(), 3, "one that does not come is not named: {text}");
         assert!(text.contains("![](2026-12-15-a-paper.1.png)\n"), "{text}");
+        assert!(text.ends_with("```\n![](1)\n```\n"), "a program's line is none: {text}");
     }
 
     #[test]
@@ -1091,6 +1144,53 @@ mod tests {
     }
 
     #[test]
+    fn article_that_is_not_written_ends_its_order_and_comes_with_the_next() {
+        let (mut fetch, _) = begun("");
+        let items =
+            [("First Piece", "https://aeon.co/essays/first"), ("Second Piece", "https://aeon.co/essays/second")];
+        got(&mut fetch, "200 OK\r\nETag: \"v1\"", &feed(&items));
+        let steps = fetch.step(Outcome::Got(Some(&response("200 OK", own("The text of it.").as_bytes()))));
+        assert!(matches!(steps.as_slice(), [Step::Keep(_)]), "nothing goes on before its files are written: {steps:?}");
+        let steps = fetch.step(Outcome::Kept(false));
+        assert_eq!(steps[0], Step::Log("fetch: aeon First Piece is not kept".into()));
+        assert_eq!(file(&steps, FEEDS), format!("feed {AEON}\nfetched {NOW}\n"), "neither is dealt with");
+        assert!(file(&steps, LAST).ends_with("kept 0\nfailed 0\nclosed 0\n"));
+        assert_eq!(steps.last().cloned(), over(&Order::Edition, Err(NOT_KEPT)), "and the reader is told why");
+    }
+
+    #[test]
+    fn what_a_feed_says_stays_on_its_line() {
+        let feed = "<item><guid>a\nb</guid><link>https://aeon.co/essays/\nfirst</link></item>";
+        let (mut fetch, _) = begun("");
+        got(&mut fetch, "200 OK\r\nETag: \"v\n1\"", feed);
+        let steps = got(&mut fetch, "200 OK", &own("The text of it."));
+        assert!(written(&steps[0]).contains("\nurl: https://aeon.co/essays/first\n"), "an address without its break");
+        let kept = file(&steps, FEEDS);
+        assert_eq!(kept, format!("feed {AEON}\netag \"v 1\"\nfetched {NOW}\nguid a b\n"));
+        let steps = got(&mut begun(&kept).0, "200 OK", feed);
+        assert_eq!(steps[0], Step::Log(format!("fetch: {AEON} 1 items, 0 new")), "and is known by it");
+
+        let title = "a".repeat(lines::FIELD_MOST);
+        let (mut fetch, _) = begun("");
+        got(&mut fetch, "200 OK", &super::tests::feed(&[(&[&title, "b"].concat(), "https://aeon.co/essays/first")]));
+        let steps = got(&mut fetch, "200 OK", &own("The text of it."));
+        assert!(written(&steps[0]).contains(&format!("title: {title}\n")), "a title is as long as a field");
+        assert!(steps.contains(&Step::Log(format!("fetch: aeon {title}"))), "also in the log");
+    }
+
+    #[test]
+    fn page_is_no_longer_than_an_answer_whatever_its_bytes_stand_for() {
+        let read = |unread: usize| {
+            let (mut fetch, _) = begun("");
+            got(&mut fetch, "200 OK", &feed(&[("First Piece", "https://aeon.co/essays/first")]));
+            let page = [b"<!--".to_vec(), vec![0x80; unread], b"-->".to_vec(), own("The text of it.").into_bytes()];
+            got(&mut fetch, "200 OK", &page.concat())[0].clone()
+        };
+        assert!(matches!(read(9), Step::Write { .. }));
+        assert_eq!(read(MOST / 3), Step::Log("fetch: https://aeon.co/essays/first holds no article".into()));
+    }
+
+    #[test]
     fn old_text_comes_in_the_clear_as_what_it_is() {
         let line = Line {
             title: "Caf\u{E9} Tales".into(),
@@ -1100,7 +1200,7 @@ mod tests {
         };
         let (mut fetch, steps) = ordered(&Order::Piece(Source::TextFiles, line.clone()), "");
         assert_eq!(gets(&steps), ["http://textfiles.com/stories/cafe.txt"], "the site answers over nothing else");
-        let steps = fetch.step(Outcome::Got(Some(&response("200 OK", b"It was late in the caf\x82.\r\n\x1A"))));
+        let steps = got(&mut fetch, "200 OK", b"It was late in the caf\x82.\r\n\x1A");
         assert_eq!(writes(&steps)[0], "library/textfiles/2026-12-15-caf-tales.md");
         let file = written(&steps[0]);
         assert!(file.contains("published: 1990\n") && file.contains("publication: textfiles.com\n"), "{file}");

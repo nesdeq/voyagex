@@ -1,5 +1,4 @@
 use alloc::collections::BTreeMap;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -7,33 +6,40 @@ use alloc::vec::Vec;
 /// The fewest letters a hyphen leaves before and after it, as the patterns' own file sets them for typesetting.
 const LEAST_BEFORE: usize = 2;
 const LEAST_AFTER: usize = 3;
-const EDGE: char = '.';
+const EDGE: &str = ".";
 
-/// Frank Liang's hyphenation patterns: for each run of letters, in their order, the weights of the places between them.
+/// Frank Liang's hyphenation patterns, as a tree of their letters.
 #[derive(Default)]
 pub struct Patterns {
-    weights: Vec<(String, Vec<u8>)>,
+    root: Node,
     /// Words whose breaks are given outright.
     exceptions: BTreeMap<String, Vec<usize>>,
+}
+
+/// The letters that patterns begin with up to here: those that may follow, and where they are a whole pattern the weights of the places between them.
+#[derive(Default)]
+struct Node {
+    next: BTreeMap<char, Node>,
+    weights: Vec<u8>,
 }
 
 impl Patterns {
     /// Reads patterns like `.ach4` and exceptions like `as-so-ciate`, each one a line.
     pub fn parse(patterns: &str, exceptions: &str) -> Self {
-        let (mut read, mut sorted) = (Self::default(), BTreeMap::new());
+        let mut read = Self::default();
         for pattern in patterns.split_ascii_whitespace() {
-            let letters: String = pattern.chars().filter(|character| !character.is_ascii_digit()).collect();
-            let mut weights = vec![0u8; letters.chars().count() + 1];
-            let mut place = 0;
+            let (mut node, mut weights) = (&mut read.root, vec![0]);
             for character in pattern.chars() {
-                match character.to_digit(10) {
-                    Some(weight) => weights[place] = weight as u8,
-                    None => place += 1,
+                match (character.to_digit(10), weights.last_mut()) {
+                    (Some(weight), Some(last)) => *last = weight as u8,
+                    _ => {
+                        node = node.next.entry(character).or_default();
+                        weights.push(0);
+                    }
                 }
             }
-            sorted.insert(letters, weights);
+            node.weights = weights;
         }
-        read.weights = sorted.into_iter().collect();
         for word in exceptions.split_ascii_whitespace() {
             let breaks =
                 word.split('-').scan(0, |at, part| Some(core::mem::replace(at, *at + part.len()) + part.len()));
@@ -62,25 +68,21 @@ impl Patterns {
         if let Some(breaks) = self.exceptions.get(&lower) {
             return breaks.clone();
         }
-        let edged = format!("{EDGE}{lower}{EDGE}");
+        let edged = [EDGE, &lower, EDGE].concat();
         let mut weights = vec![0u8; count + 3];
         for (start, (from, _)) in edged.char_indices().enumerate() {
-            // The patterns that begin as the word goes on from here, fewer with each byte.
-            let mut near = self.weights.as_slice();
-            for (at, byte) in edged.bytes().skip(from).enumerate() {
-                let next = |(pattern, _): &(String, Vec<u8>)| pattern.as_bytes().get(at).copied();
-                near = &near[near.partition_point(|pattern| next(pattern) < Some(byte))..];
-                near = &near[..near.partition_point(|pattern| next(pattern) == Some(byte))];
-                let Some((pattern, own)) = near.first() else { break };
-                if pattern.len() == at + 1 {
-                    weights[start..].iter_mut().zip(own).for_each(|(weight, own)| *weight = (*weight).max(*own));
-                }
+            let mut node = &self.root;
+            for letter in edged[from..].chars() {
+                let Some(next) = node.next.get(&letter) else { break };
+                node = next;
+                weights[start..].iter_mut().zip(&node.weights).for_each(|(weight, own)| *weight = (*weight).max(*own));
             }
         }
-        let offsets: Vec<usize> = word.char_indices().map(|(offset, _)| offset).collect();
-        (LEAST_BEFORE..=count - LEAST_AFTER)
-            .filter(|after| weights[after + 1] % 2 == 1)
-            .map(|after| offsets[after])
+        let places = LEAST_BEFORE..=count - LEAST_AFTER;
+        let offsets = word.char_indices().map(|(offset, _)| offset).enumerate();
+        offsets
+            .filter(|(after, _)| places.contains(after) && weights[after + 1] % 2 == 1)
+            .map(|(_, offset)| offset)
             .collect()
     }
 }

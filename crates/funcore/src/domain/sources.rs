@@ -189,7 +189,7 @@ const PRINT: &str = ".pdf";
 
 /// The number of the paper an address leads to, without the version it may name.
 fn paper(url: &Url) -> Option<&str> {
-    let path = url.path.split('?').next()?;
+    let path = url.pathname();
     let number = FOLDERS.iter().find_map(|folder| path.strip_prefix(folder)).filter(|_| url.site() == PAPERS)?;
     let number = number.strip_suffix(PRINT).unwrap_or(number).trim_end_matches('/');
     let is_version = |version: &str| !version.is_empty() && version.bytes().all(|digit| digit.is_ascii_digit());

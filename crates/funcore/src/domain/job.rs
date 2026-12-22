@@ -173,7 +173,11 @@ impl Errands {
         }
         loop {
             self.errands.retain(|errand| !matches!(errand.stand, Stand::Over));
-            let Some(errand) = self.errands.last_mut() else {
+            // What has come is written before anything else is asked for.
+            let is_keeping =
+                |errand: &Errand| matches!(&errand.stand, Stand::Asks(step) if matches!(**step, Step::Keep(_)));
+            let at = self.errands.iter().position(is_keeping).unwrap_or(self.errands.len().saturating_sub(1));
+            let Some(errand) = self.errands.get_mut(at) else {
                 if mem::take(&mut self.is_joined) {
                     steps.push(Step::Leave);
                 }
@@ -257,6 +261,13 @@ mod tests {
         Response { status: 200, headers: Vec::new(), body: body.into() }
     }
 
+    /// What follows the answer that holds a text, once the text is written.
+    fn come(errands: &mut Errands, text: &str) -> Vec<Step> {
+        let steps = errands.step(Outcome::Got(Some(&answer(text))));
+        assert!(matches!(steps.last(), Some(Step::Keep(_))), "it is written before anything else is done: {steps:?}");
+        errands.step(Outcome::Kept(true))
+    }
+
     fn overs(steps: &[Step]) -> Vec<(&Job, &Result<Made, String>)> {
         steps
             .iter()
@@ -304,7 +315,7 @@ mod tests {
         let steps = errands.step(Outcome::Got(Some(&models)));
         assert_eq!(overs(&steps), [(&Job::Models, &Ok(Made::Models(vec!["gpt-7-luna".into()])))]);
         assert_eq!(address(&steps), "http://textfiles.com/stories/a.txt", "then the text, before the other feeds");
-        let steps = errands.step(Outcome::Got(Some(&answer("It was late."))));
+        let steps = come(&mut errands, "It was late.");
         assert_eq!(overs(&steps).len(), 1);
         assert_eq!(address(&steps), "https://nautil.us/feed/", "and the edition goes on, over the same network");
         errands.stop(&Order::Edition);
@@ -328,14 +339,13 @@ mod tests {
         assert_eq!(address(&steps), "http://textfiles.com/stories/a.txt");
         ask(&mut errands, &Job::Scan);
         ask(&mut errands, &Job::Fetch(piece("b.txt")));
-        let steps = errands.step(Outcome::Got(Some(&answer("It was late."))));
+        let steps = come(&mut errands, "It was late.");
         assert_eq!(steps[steps.len() - 2..], [Step::Leave, Step::Scan]);
         let steps = errands.step(Outcome::Scanned(None));
         assert_eq!((&steps[0], steps.last()), (&Step::Leave, Some(&Step::Join)));
-        let mut again = errands.step(Outcome::Joined(true));
+        let again = errands.step(Outcome::Joined(true));
         assert_eq!(address(&again), "http://textfiles.com/stories/b.txt", "where it was");
-        again = errands.step(Outcome::Got(Some(&answer("It was early."))));
-        assert_eq!(again.last(), Some(&Step::Leave));
+        assert_eq!(come(&mut errands, "It was early.").last(), Some(&Step::Leave));
     }
 
     #[test]
@@ -383,8 +393,7 @@ mod tests {
         settled(&mut errands, steps);
         ask(&mut errands, &Job::Scan);
         ask(&mut errands, &Job::Fetch(piece("c.txt")));
-        let steps = errands.step(Outcome::Got(Some(&answer("It was late."))));
-        assert_eq!(steps.last(), Some(&Step::Scan));
+        assert_eq!(come(&mut errands, "It was late.").last(), Some(&Step::Scan));
         assert_eq!(errands.step(Outcome::Scanned(None)).last(), Some(&Step::Join), "for the request that waits");
         errands.stop(&piece("c.txt"));
         let steps = errands.step(Outcome::Joined(true));

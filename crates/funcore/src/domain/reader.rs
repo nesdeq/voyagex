@@ -1,14 +1,16 @@
 mod paper;
 
+use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use crate::base::lines::FIELD_MOST;
 use crate::base::{text, time};
 use crate::domain::sources::Source;
 use crate::format::html::{self, Token};
 use crate::format::json::{self, Value};
 use crate::format::markdown::{self, Kind, LOWERED, RAISED, Style};
-use crate::format::plain;
+use crate::format::{TEXT_MOST, plain};
 
 /// The elements that never hold an article's own text: pictures with their captions, asides, forms, and what is no text at all.
 const DROPPED: [&str; 12] =
@@ -63,7 +65,9 @@ const LEAST_WORDS: usize = 100;
 /// The name under which a page's data tells how many words its article has.
 const WORD_COUNT: &str = "wordcount";
 const LINKED_DATA: &str = "application/ld+json";
-/// What parts an article's title from the names of its author and its publication in a page's title.
+/// The section whose name publications set before the titles of what stands in it.
+const SECTION: &str = "Opinion";
+/// What parts an article's title from the names of its author, its publication and its section in a page's title.
 const BETWEEN: [&str; 5] = [" | ", " - ", " \u{2014} ", " \u{B7} ", ", by "];
 /// How a block begins that names the author over an article's text; it is among its first blocks, and the name has no more words than this.
 const BYLINE: &str = "By ";
@@ -78,6 +82,7 @@ const USER: &str = "user?id=";
 
 pub const NO_ARTICLE: &str = "holds no article";
 pub const CUT: &str = "holds only the beginning of its article";
+const TOO_LONG: &str = "holds a text that is too long to be shown";
 
 /// For a source whose pages are known: the word that begins a class of the element that holds an article's text, and the words that begin the classes of what inside it is none: advertisements, pull quotes, authors' notes, calls to subscribe.
 fn layout(source: Source) -> Option<(&'static str, &'static [&'static str])> {
@@ -119,23 +124,23 @@ pub struct Extract {
     pub words: usize,
 }
 
-/// An open element: its name, its place among the page's elements, and whether it is one that holds an article's text or one that is dropped.
-struct Element<'a> {
-    name: &'a str,
+/// What is kept of an open element: its place among the page's elements, whether it is one that holds an article's text or one that is dropped, and whether it is a paragraph or a part of a line of one.
+#[derive(Default)]
+struct Element {
     at: usize,
     is_body: bool,
     is_dropped: bool,
+    in_paragraph: bool,
 }
 
 /// The elements that are open while a page's tags are read.
 #[derive(Default)]
 struct Open<'a> {
-    elements: Vec<Element<'a>>,
+    elements: html::Open<'a, Element>,
     count: usize,
-    /// How many of the open ones hold an article's text, are dropped, and are paragraphs: elements that are never closed may be many.
+    /// How many of the open ones hold an article's text, and are dropped: elements that are never closed may be many.
     bodies: usize,
     dropped: usize,
-    paragraphs: usize,
 }
 
 impl<'a> Open<'a> {
@@ -149,31 +154,29 @@ impl<'a> Open<'a> {
 
     /// Opens an element that has a closing tag.
     fn open(&mut self, name: &'a str, is_body: bool, is_dropped: bool) {
-        self.elements.push(Element { name, at: self.count, is_body, is_dropped });
+        let in_paragraph = match html::is_inline(name) {
+            true => self.elements.last().is_some_and(|last| last.in_paragraph),
+            false => name.eq_ignore_ascii_case(PARAGRAPH),
+        };
+        self.elements.open(name, Element { at: self.count, is_body, is_dropped, in_paragraph });
         self.count += 1;
         self.bodies += usize::from(is_body);
         self.dropped += usize::from(is_dropped);
-        self.paragraphs += usize::from(name.eq_ignore_ascii_case(PARAGRAPH));
     }
 
     /// Closes an element and those that are open in it, and returns their names, the innermost first.
     fn close(&mut self, name: &str) -> Vec<&'a str> {
-        let at = self.elements.iter().rposition(|element| element.name.eq_ignore_ascii_case(name));
-        let closed = self.elements.drain(at.unwrap_or(self.elements.len())..).rev();
-        let mut names = Vec::new();
-        for element in closed {
+        let closed = self.elements.close(name);
+        for (_, element) in &closed {
             self.bodies -= usize::from(element.is_body);
             self.dropped -= usize::from(element.is_dropped);
-            self.paragraphs -= usize::from(element.name.eq_ignore_ascii_case(PARAGRAPH));
-            names.push(element.name);
         }
-        names
+        closed.into_iter().map(|(name, _)| name).collect()
     }
 
     /// Closes the paragraph that an element of this name ends by beginning.
     fn end_paragraph(&mut self, name: &str) -> Vec<&'a str> {
-        let last = self.elements.iter().rfind(|element| !html::is_inline(element.name));
-        match last.is_some_and(|last| last.name.eq_ignore_ascii_case(PARAGRAPH)) && is_among(name, &BLOCKS) {
+        match self.elements.last().is_some_and(|last| last.in_paragraph) && is_among(name, &BLOCKS) {
             true => self.close(PARAGRAPH),
             false => Vec::new(),
         }
@@ -217,14 +220,15 @@ fn body_of(tokens: &[Token]) -> Option<usize> {
                 open.end_paragraph(name);
                 if !is_void(name) {
                     let is_part = html::is_inline(name) || name.eq_ignore_ascii_case(PARAGRAPH);
-                    let depth = (!is_part).then_some(open.elements.len());
+                    let depth = (!is_part).then_some(open.elements.depth());
                     held.push(Held { words: 0, within: open.elements.last().map(|element| element.at), depth });
                     open.open(name, false, is_among(name, &DROPPED) || is_hidden(attributes));
                 }
             }
             Token::Close(name) => drop(open.close(name)),
             Token::Text(text) | Token::Raw(text) => {
-                if let Some(innermost) = open.elements.last().filter(|_| open.paragraphs > 0 && !open.is_dropping()) {
+                let is_read = open.elements.holds(PARAGRAPH) && !open.is_dropping();
+                if let Some(innermost) = open.elements.last().filter(|_| is_read) {
                     let words = text.split_whitespace().count();
                     whole += words;
                     held[innermost.at].words += words;
@@ -308,6 +312,9 @@ pub fn extract(source: Option<Source>, page: &str) -> Result<Extract, &'static s
 
 /// The article that a file of plain text is.
 pub fn plain(file: &str) -> Result<Extract, &'static str> {
+    if file.len() > TEXT_MOST {
+        return Err(TOO_LONG);
+    }
     let markdown = plain::markdown(file);
     match text::words(&markdown) {
         // A file with this character holds no text.
@@ -358,7 +365,7 @@ fn thread(tokens: &[Token]) -> Result<Extract, &'static str> {
                     writer.quotes = usize::from(is_answer);
                     writer.open(PARAGRAPH);
                     writer.open("strong");
-                    writer.text(&name);
+                    writer.text(&core::mem::take(&mut name));
                     writer.close("strong");
                     writer.text(": ");
                 } else if let Some(indent) = html::attribute(attributes, "indent") {
@@ -404,6 +411,8 @@ fn about(tokens: &[Token]) -> (Extract, bool) {
     let (mut name_of_page, mut is_name) = (None, false);
     // The slug in the address of the author's page whose link is open, and the first name that is told by its own.
     let (mut slug, mut linked) = (None, None);
+    // How many bytes of linked data are still read.
+    let mut unread = TEXT_MOST;
     for token in tokens {
         match token {
             Token::Open { name, attributes } => {
@@ -424,7 +433,10 @@ fn about(tokens: &[Token]) -> (Extract, bool) {
                     address = attribute("href").unwrap_or_default();
                 }
             }
-            Token::Code(text) if is_data => data.extend(json::parse(text.trim())),
+            Token::Code(text) if is_data && text.len() <= unread => {
+                unread -= text.len();
+                data.extend(json::parse(text.trim()));
+            }
             Token::Text(text) if core::mem::take(&mut is_name) => name_of_page = Some(html::text(text)),
             Token::Text(text) if linked.is_none() && slug.is_some() => {
                 let name = html::text(text);
@@ -438,8 +450,10 @@ fn about(tokens: &[Token]) -> (Extract, bool) {
         names.iter().find_map(find).map(|(_, value)| value.trim().to_string())
     };
     let nodes: Vec<&Value> = data.iter().flat_map(nodes).collect();
+    // Of several with one id the first is meant, which is taken in last.
+    let known = nodes.iter().rev().filter_map(|node| Some((node.get("@id")?.as_text()?, *node))).collect();
     let members = |name: &'static str| nodes.iter().filter_map(move |node| node.get(name));
-    let first = |name: &'static str| members(name).map(|value| names(value, &nodes)).find(|names| !names.is_empty());
+    let first = |name: &'static str| members(name).map(|value| names(value, &known)).find(|names| !names.is_empty());
 
     let publication = meta(&["og:site_name"]).or_else(|| first("publisher")).unwrap_or_default();
     let named = first("author").or_else(|| meta(&["author", "article:author"])).filter(|name| !name.contains("://"));
@@ -452,7 +466,7 @@ fn about(tokens: &[Token]) -> (Extract, bool) {
     let published = published.or_else(|| meta(&["datepublished", "dc.date"])).unwrap_or_default();
     let title = meta(&["og:title"]).or(name_of_page).unwrap_or_default();
     let told = Extract {
-        title: headline(&title, &[&publication, &author]),
+        title: headline(&title, &[&publication, &author, SECTION]),
         author,
         published: text::day(&published).unwrap_or_default().into(),
         publication,
@@ -470,20 +484,23 @@ fn nodes(data: &Value) -> Vec<&Value> {
     tops.into_iter().flat_map(|top| [top].into_iter().chain(top.get("mainEntity")).chain(graph(top))).collect()
 }
 
-/// The names of the persons or of the publisher a member of linked data holds: as text, as objects, or as objects told by their id.
-fn names(value: &Value, nodes: &[&Value]) -> String {
+/// The names of the persons or of the publisher a member of linked data holds: as text, as objects, or as objects told by the id they are known by.
+fn names(value: &Value, known: &BTreeMap<&str, &Value>) -> String {
     let name = |value: &Value| {
-        let id = value.get("@id");
-        let named = value.get("name").or_else(|| {
-            nodes.iter().find(|node| id.is_some() && node.get("@id") == id).and_then(|node| node.get("name"))
-        });
+        let named = value.get("name").or_else(|| known.get(value.get("@id")?.as_text()?)?.get("name"));
         named.unwrap_or(value).as_text().map(|name| html::decode(name).trim().to_string())
     };
     let all = if value.items().is_empty() { core::slice::from_ref(value) } else { value.items() };
-    all.iter().filter_map(name).filter(|name| !name.is_empty()).collect::<Vec<_>>().join(", ")
+    let mut length = 0;
+    // A page may name one person by an id any number of times: once a field is full no more names are taken.
+    let is_held = |name: &String| {
+        length += name.len();
+        length - name.len() < FIELD_MOST
+    };
+    all.iter().filter_map(name).filter(|name| !name.is_empty()).take_while(is_held).collect::<Vec<_>>().join(", ")
 }
 
-/// An article's title out of a page's, without the names of its publication and its author beside it.
+/// An article's title out of a page's, without these names beside it.
 fn headline(title: &str, names: &[&str]) -> String {
     let mut title = title;
     for name in names.iter().filter(|name| !name.is_empty()) {
@@ -591,7 +608,16 @@ impl Writer {
         self.marked = wanted;
     }
 
+    /// How many bytes the article may take beside the blocks it has.
+    fn room(&self) -> usize {
+        TEXT_MOST.saturating_sub(self.markdown.len())
+    }
+
+    /// Takes text into the block, but no more into one that makes the article too long.
     fn text(&mut self, text: &str) {
+        if self.block.as_ref().is_some_and(|(_, written)| written.len() > self.room()) {
+            return;
+        }
         if let Some((Kind::Fixed, written)) = &mut self.block {
             written.push_str(text);
             return;
@@ -617,14 +643,14 @@ impl Writer {
         self.is_space_due = text.ends_with(char::is_whitespace);
     }
 
-    /// Ends the block that is being written and takes it into the article where it holds anything.
+    /// Ends the block that is being written and takes it into the article where it holds anything and the article is not too long already.
     fn end(&mut self) {
         self.is_space_due = false;
         self.mark((false, false, None));
         let Some((kind, text)) = self.block.take() else { return };
         self.is_space_due = false;
         let text = if kind == Kind::Fixed { text.trim_matches('\n').trim_end() } else { &text };
-        if text.is_empty() || text == NOTICE {
+        if text.is_empty() || text == NOTICE || self.markdown.len() > TEXT_MOST {
             return;
         }
         let between = match (self.last, kind) {
@@ -637,12 +663,13 @@ impl Writer {
         self.last = Some(kind);
     }
 
+    /// The article's Markdown; nothing where it is longer than a text may be.
     fn finish(mut self) -> String {
         self.end();
-        if !self.markdown.is_empty() {
-            self.markdown.push('\n');
+        match self.markdown.len() {
+            1..=TEXT_MOST => self.markdown + "\n",
+            _ => String::new(),
         }
-        self.markdown
     }
 }
 
@@ -759,6 +786,12 @@ mod tests {
             ["A Long Walk", "A. Writer", "The Lamp", "2026-12-09", "https://thelamp.example/walk"],
             "from its head, the title without the publication's name"
         );
+        let section = "<meta property=\"og:title\" content=\"The Lamp | Opinion | A Long Walk\"><meta property=\"og:site_name\" content=\"The Lamp\">";
+        assert_eq!(
+            extract(None, &foreign(section, 400)).expect("an article").title,
+            "A Long Walk",
+            "nor its section's"
+        );
         let data = "<meta name=\"author\" content=\"The Review\"><script type=\"application/ld+json\">{\"@graph\": [{\"@type\": \"Article\", \"author\": [{\"@id\": \"#b\"}, {\"name\": \"C. Other\"}], \"datePublished\": \"2023-03-13T19:45:44+00:00\", \"publisher\": {\"name\": \"The Review\"}}, {\"@id\": \"#b\", \"name\": \"B. Writer\"}]}</script>";
         let told = extract(None, &foreign(data, 400)).expect("an article");
         assert_eq!(
@@ -768,6 +801,30 @@ mod tests {
         );
         let none = extract(None, &foreign("<meta name=\"author\" content=\"https://example.org/me\">", 400));
         assert_eq!(none.expect("an article").author, "", "an address is no name");
+    }
+
+    #[test]
+    fn page_gives_no_more_than_is_held() {
+        let long = "a".repeat(TEXT_MOST);
+        assert_eq!(plain(&[&long, "\n"].concat()), Err(TOO_LONG), "a file longer than a text may be");
+        let page = |head: &str, word: &str| extract(None, &foreign(head, 400).replace("A Heading", word));
+        assert_eq!(page("", &long), Err(NO_ARTICLE), "a page with a text that long");
+        let mut writer = Writer::default();
+        for _ in 0..3 {
+            writer.begin(Kind::Paragraph);
+            (0..3).for_each(|_| writer.text(&long));
+            writer.end();
+        }
+        assert_eq!(writer.markdown.len(), 2 * TEXT_MOST, "of which no more is held than tells that it is");
+        let author = |more: &str, name: &str| {
+            let ids = ["{\"@id\": \"#b\"}"; 3].join(", ");
+            let data = format!("[{{\"author\": [{ids}]}}, {{\"@id\": \"#b\", \"name\": \"{name}\"}}, \"{more}\"]");
+            let head = format!("<script type=\"application/ld+json\">{data}</script>");
+            page(&head, "A Heading").expect("an article").author
+        };
+        assert_eq!(author("", "B. Writer"), "B. Writer, B. Writer, B. Writer");
+        assert_eq!(author(&long, "B. Writer"), "", "linked data that long is not read");
+        assert_eq!(author("", &long[..FIELD_MOST]).len(), FIELD_MOST, "nor is a name told again that fills a field");
     }
 
     #[test]
@@ -813,6 +870,9 @@ mod tests {
             "Why *so*?\n\nI wonder.\n\n## Comments\n\n**one**: Because.\n\n```\n  a *= 2\n  b\n```\n\n> **two**: No.\n\n> Not at all.\n"
         );
         assert_eq!(thread.publication, "Hacker News");
+        let nameless = [page.as_str(), "<div class=\"commtext c00\">Who?</div>"].concat();
+        let thread = extract(Some(Source::HackerNews), &nameless).expect("a thread");
+        assert!(thread.markdown.ends_with("\n\n> : Who?\n"), "no comment has the name of another");
         assert_eq!(extract(Some(Source::HackerNews), "<p>Sorry.</p>"), Err(NO_ARTICLE));
     }
 

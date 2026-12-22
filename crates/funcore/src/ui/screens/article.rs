@@ -2,7 +2,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use crate::codec::png;
+use crate::codec::{self, SIDE_MOST, png};
 use crate::domain::library::Position;
 use crate::format::markdown::{self, Block, Kind, Style};
 use crate::gfx::dither::dither;
@@ -192,27 +192,42 @@ impl Figure {
     }
 }
 
-/// Lines of Markdown in the text's face, each in the middle of a picture of their own, with the pixels of their em.
+/// Lines of Markdown in the text's face, each in the middle of a picture of their own, with the pixels of their em; none where they are too many for a picture.
 fn set_words(canvas: &Canvas, words: &str, ems: f32, most: usize) -> Option<(Picture, f32)> {
+    if words.len() > SIDE_MOST {
+        return None;
+    }
     let (look, kind, metrics) = (canvas.look, canvas.look.regular, Faces(canvas));
     let em = i32::from(kind.em);
     let blocks: Vec<Block> = words.lines().flat_map(markdown::parse).collect();
-    let mut width = (ems * em as f32) as i32;
-    let lines = loop {
-        let column = Column { width: width * PIXEL, indent: 0, patterns: None, drop: None };
+    let width = ((ems * em as f32) as i32).clamp(0, SIDE_MOST as i32);
+    let set_at = |wider: i32| -> Vec<(&Block, Vec<Run>)> {
+        let column = Column { width: (width + wider * em) * PIXEL, indent: 0, patterns: None, drop: None };
         let set = |block| set::set(block, &column, &metrics).into_iter().map(move |runs| (block, runs));
-        let lines: Vec<(&Block, Vec<Run>)> = blocks.iter().flat_map(set).collect();
-        // One em at a time wider, up to lines that are not broken at all.
-        if lines.len() <= most.max(blocks.len()) || width > words.len() as i32 * em {
-            break lines;
-        }
-        width += em;
+        blocks.iter().flat_map(set).collect()
     };
+    // The fewest ems wider at which the lines are few enough: doubled up to lines that are not broken at all, then halved.
+    let most = most.max(blocks.len());
+    let (mut narrow, mut wide, mut lines) = (-1, 0, set_at(0));
+    while lines.len() > most && wide <= words.len() as i32 {
+        (narrow, wide) = (wide, 2 * wide + 1);
+        lines = set_at(wide);
+    }
+    while wide - narrow > 1 {
+        let middle = i32::midpoint(narrow, wide);
+        let tried = set_at(middle);
+        if tried.len() > most {
+            narrow = middle;
+        } else {
+            (wide, lines) = (middle, tried);
+        }
+    }
     let end = |(block, runs): &(&Block, Vec<Run>)| {
         runs.last().map_or(0, |run| run.x + metrics.width(&block.text[run.text.clone()], run.style))
     };
     let widest = lines.iter().map(end).max()? / PIXEL + 1;
     let (leading, height) = (canvas.line(kind), (lines.len() as i32 + 1) * canvas.line(kind));
+    codec::pixels(widest as usize, height as usize)?;
     let mut picture = Picture::new(widest as usize, height as usize, WHITE);
     let mut page = Canvas { picture: &mut picture, fonts: canvas.fonts, look };
     for (place, line) in lines.iter().enumerate() {
@@ -519,6 +534,28 @@ mod tests {
             let spare = (content.height - lines * look.leading).abs();
             assert!(2 * spare <= look.leading, "{face}: {lines} lines are the nearest to its leading, {spare} apart");
         }
+    }
+
+    #[test]
+    fn a_drawings_words_are_no_wider_than_their_lines_ask() {
+        let look = themes::look(Theme::Book, 0);
+        let (mut picture, mut fonts) = (Picture::new(1, 1, WHITE), Fonts::default());
+        fonts.add(look.regular.face, look.regular.em, samples::strike());
+        let canvas = Canvas { picture: &mut picture, fonts: &fonts, look: &look };
+        let size =
+            |words: &str, most: usize| set_words(&canvas, words, 1.0, most).map(|(set, _)| (set.width(), set.height()));
+        for (count, most) in [(1usize, 1), (9, 1), (9, 4), (90, 1), (90, 2), (90, 7), (90, 90)] {
+            // A word is nine pixels wide and the space after it four.
+            let held = |width: usize| ((width + 4) / 13).max(1);
+            let em = usize::from(look.regular.em);
+            let width = (1..).map(|ems| ems * em).find(|width| count.div_ceil(held(*width)) <= most).expect("a width");
+            let (words, lines) = (held(width).min(count), count.div_ceil(held(width)));
+            let high = (lines + 1) * canvas.line(look.regular) as usize;
+            assert_eq!(size(&"aaa ".repeat(count), most), Some((words * 13 - 4 + 1, high)), "{count} in {most} lines");
+        }
+        let long = |letters: usize| size(&"a".repeat(letters), 1).is_some();
+        assert_eq!([SIDE_MOST / 3 - 1, SIDE_MOST / 3].map(long), [true, false], "a picture's side is as long as any");
+        assert_eq!(size(&"a ".repeat(SIDE_MOST), usize::MAX), None, "more words than any picture shows");
     }
 
     #[test]

@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use voyagex_funcore::domain::edition::Order;
 use voyagex_funcore::domain::job::{Errands, Job};
@@ -49,10 +49,6 @@ fn take(errands: &mut Errands, asked: Ask) {
     }
 }
 
-fn now() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64
-}
-
 /// Logs why a request brought no answer, and gives the work its outcome; none where it never reached its server.
 fn sent(answer: &Option<Result<Response, Lost>>) -> Option<Outcome<'_>> {
     match answer {
@@ -97,7 +93,7 @@ fn run(errands: &mut Errands, client: Option<&Client>, asks: &Receiver<Ask>, mes
             Step::Scan => go_on(Some(Outcome::Scanned(sys::report(wifi::scan()).as_deref()))),
             Step::Clock => {
                 let is_set = sys::report(net::set_clock()).is_some();
-                go_on(Some(Outcome::ClockSet { is_set, now: now() }))
+                go_on(Some(Outcome::ClockSet { is_set, now: sys::clock().0 }))
             }
             Step::Get { url, headers } => {
                 let answer = client.map(|client| client.send("GET", &url, &headers, None, net::STALL));
@@ -112,6 +108,7 @@ fn run(errands: &mut Errands, client: Option<&Client>, asks: &Receiver<Ask>, mes
                 sys::report(storage::write(&path, &bytes));
                 Vec::new()
             }
+            Step::Keep(files) => go_on(Some(Outcome::Kept(sys::report(storage::keep(&files)).is_some()))),
             Step::Leave => {
                 wifi::leave();
                 Vec::new()

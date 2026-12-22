@@ -6,9 +6,10 @@ use crate::domain::job::Job;
 use crate::net::http::{Response, Url};
 use crate::net::wpa::{Network, Seen};
 
-/// Why work that a reader waits for brought nothing: no network, or nobody left who does it.
+/// Why work that a reader waits for brought nothing: no network, nobody left who does it, or no place for what came.
 pub const NO_NETWORK: &str = "No known Wi-Fi network in reach.";
 pub const NO_WORKER: &str = "The Kindle\u{2019}s work on the network has ended. Restart it.";
+pub const NOT_KEPT: &str = "What came is not kept: the storage may be full.";
 
 /// What a job hands the interface beside the files it wrote.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,6 +40,8 @@ pub enum Step {
     Post { url: Url, headers: Vec<(String, String)>, kind: &'static str, body: Vec<u8>, patience: u64 },
     /// Write a file at this path from the home.
     Write { path: String, bytes: Vec<u8> },
+    /// Write files at these paths from the home, all of them or none; the outcome is `Kept`.
+    Keep(Vec<(String, Vec<u8>)>),
     /// Tell the interface that the library has changed.
     Tell,
     /// Take Wi-Fi down.
@@ -69,6 +72,8 @@ pub enum Outcome<'a> {
     },
     /// The answer, or none where the request failed.
     Got(Option<&'a Response>),
+    /// Whether the files were written.
+    Kept(bool),
 }
 
 /// Work on the network: a state machine that asks for one effect at a time, and is over once it asks for none.

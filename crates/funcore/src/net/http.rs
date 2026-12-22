@@ -4,6 +4,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
 
+use crate::base::lines::FIELD_MOST;
 use crate::codec::Flaw;
 use crate::codec::inflate::gunzip;
 
@@ -39,9 +40,16 @@ pub fn site(host: &str) -> &str {
     host.strip_prefix("www.").unwrap_or(host)
 }
 
-/// An address without the tabs and line breaks a page may write within it, which no request can carry (WHATWG URL, 4.4).
-pub fn unbroken(address: &str) -> String {
-    address.chars().filter(|character| !matches!(character, '\t' | '\n' | '\r')).collect()
+/// An address without the blanks a page may write around and within it: tabs and line breaks are none of it, a space takes its percent form (WHATWG URL, 4.4).
+fn unbroken(address: &str) -> String {
+    address.trim().replace(['\t', '\n', '\r'], "").replace(' ', "%20")
+}
+
+/// A path as a request names it: a byte that is no printable sign of ASCII in its percent form (RFC 3986, 2.1).
+fn target(path: &str) -> String {
+    let written =
+        |byte: u8| if byte.is_ascii_graphic() { char::from(byte).to_string() } else { format!("%{byte:02X}") };
+    path.bytes().map(written).collect()
 }
 
 /// Where a request goes.
@@ -55,10 +63,10 @@ pub struct Url {
 }
 
 impl Url {
-    /// The address a text is; the place within the page it may name after a `#` is not part of it.
+    /// The address a text is, without the place within the page it may name after a `#`; one longer than a field is none.
     pub fn parse(text: &str) -> Option<Self> {
         let text = unbroken(text);
-        let text = text.trim().split('#').next().unwrap_or_default();
+        let text = text.split('#').next().filter(|text| text.len() <= FIELD_MOST)?;
         let (is_secure, rest) = match text.strip_prefix(SECURE) {
             Some(rest) => (true, rest),
             None => (false, text.strip_prefix(PLAIN)?),
@@ -78,23 +86,23 @@ impl Url {
     /// The address a `Location` header names from this one: whole, from the host's root, or beside this path.
     pub fn join(&self, location: &str) -> Option<Self> {
         let location = unbroken(location);
-        let location = location.split('#').next().unwrap_or_default();
         let scheme = if self.is_secure { SECURE } else { PLAIN };
-        if location.starts_with(SECURE) || location.starts_with(PLAIN) {
-            Self::parse(location)
+        let whole = if location.starts_with(SECURE) || location.starts_with(PLAIN) {
+            location
         } else if let Some(rest) = location.strip_prefix("//") {
-            Self::parse(&format!("{scheme}{rest}"))
+            format!("{scheme}{rest}")
         } else if location.starts_with('/') {
-            Some(Self { path: location.into(), ..self.clone() })
+            format!("{scheme}{}{location}", self.authority())
         } else {
-            let folder = self
-                .path
-                .split(['?', '#'])
-                .next()
-                .and_then(|path| path.rsplit_once('/'))
-                .map_or("", |(folder, _)| folder);
-            Some(Self { path: format!("{folder}/{location}"), ..self.clone() })
-        }
+            let folder = self.pathname().rsplit_once('/').map_or("", |(folder, _)| folder);
+            format!("{scheme}{}{folder}/{location}", self.authority())
+        };
+        Self::parse(&whole)
+    }
+
+    /// The path without its query.
+    pub fn pathname(&self) -> &str {
+        self.path.split_once('?').map_or(&self.path, |(path, _)| path)
     }
 
     /// The same address over HTTPS, where it named the plain port.
@@ -131,7 +139,7 @@ impl fmt::Display for Url {
 
 /// The bytes of a request of one connection: the method's line, the headers every request carries, the given ones, and the body with its type.
 pub fn request(method: &str, url: &Url, headers: &[(&str, &str)], body: Option<(&str, &[u8])>) -> Vec<u8> {
-    let mut text = format!("{method} {} HTTP/1.1{LINE_END}Host: {}{LINE_END}", url.path, url.authority());
+    let mut text = format!("{method} {} HTTP/1.1{LINE_END}Host: {}{LINE_END}", target(&url.path), url.authority());
     let is_given = |name: &str| headers.iter().any(|(given, _)| given.eq_ignore_ascii_case(name));
     for (name, value) in OWN.iter().filter(|(name, _)| !is_given(name)).chain(headers) {
         text += &format!("{name}: {value}{LINE_END}");
@@ -226,8 +234,12 @@ mod tests {
         assert_eq!(to("next").as_deref(), Some("https://example.org/feed/next"), "beside this path");
         assert_eq!(to("/a#notes").as_deref(), Some("https://example.org/a"), "a place within the page is not sent");
         assert_eq!(to("/a-\r\n\tb").as_deref(), Some("https://example.org/a-b"), "nor a break within an address");
+        assert_eq!(to(" /a b\n").as_deref(), Some("https://example.org/a%20b"), "nor a blank around or within it");
         let broken = Url::parse("https://example.org/a-\n\nb").map(|url| url.to_string());
         assert_eq!(broken.as_deref(), Some("https://example.org/a-b"));
+        let long = |more: usize| ["https://example.org/", &"a".repeat(FIELD_MOST - 20 + more)].concat();
+        assert_eq!([0, 1].map(|more| Url::parse(&long(more)).is_some()), [true, false], "one that no field holds");
+        assert_eq!(url.join(&"a".repeat(FIELD_MOST)), None, "whole or not");
     }
 
     #[test]
@@ -261,6 +273,9 @@ mod tests {
         let odd = Url::parse("https://example.org:8443/a").expect("an address");
         let odd = String::from_utf8(request("GET", &odd, &[], None)).expect("text");
         assert!(odd.contains("\r\nHost: example.org:8443\r\n"), "a port of its own is named: {odd}");
+        let odd = Url::parse("https://example.org/caf\u{E9} b?q=\u{1}%20").expect("an address");
+        let odd = String::from_utf8(request("GET", &odd, &[], None)).expect("text");
+        assert!(odd.starts_with("GET /caf%C3%A9%20b?q=%01%20 HTTP/1.1\r\n"), "what no line can carry is told: {odd}");
         let post =
             String::from_utf8(request("POST", &url, &[("User-Agent", "other")], Some(("application/json", b"{}"))))
                 .expect("text");

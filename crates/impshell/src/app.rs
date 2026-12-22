@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use std::{fs, io};
 
 use voyagex_funcore::domain::power::GOVERNOR;
@@ -38,11 +38,8 @@ struct App {
 
 impl App {
     fn now(&self) -> Now {
-        let wall = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-        Now {
-            wall: Stamp { seconds: wall.as_secs() as i64, micros: wall.subsec_micros() },
-            up: self.started.elapsed().as_millis() as u64,
-        }
+        let (seconds, micros) = sys::clock();
+        Now { wall: Stamp { seconds, micros }, up: self.started.elapsed().as_millis() as u64 }
     }
 
     fn tell(&mut self, happening: Happening) -> Vec<Step> {

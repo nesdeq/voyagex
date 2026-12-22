@@ -37,7 +37,7 @@ pub fn parse(answer: &[u8], request: &[u8; PACKET]) -> Option<(i64, u32)> {
         && answer[ORIGINATE..ORIGINATE + 8] == request[TRANSMIT..];
     let (seconds, fraction) = (be32(answer, TRANSMIT)?, be32(answer, TRANSMIT + 4)?);
     let micros = (u64::from(fraction) * MICROS) >> 32;
-    is_answer.then(|| ((u64::from(seconds) - TO_1970.min(u64::from(seconds))) as i64, micros as u32))
+    is_answer.then(|| (u64::from(seconds).saturating_sub(TO_1970) as i64, micros as u32))
 }
 
 #[cfg(test)]

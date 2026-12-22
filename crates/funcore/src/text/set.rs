@@ -73,14 +73,10 @@ pub fn set(block: &Block, column: &Column, metrics: &impl Metrics) -> Vec<Vec<Ru
             push(Item::Glue { width: space, stretch: space / STRETCH_PART, shrink: space / SHRINK_PART }, None);
         }
         let skip = column.drop.as_ref().filter(|_| start == 0).map_or(0, |drop| drop.skip);
-        for part in parts(block, (start + skip).min(end)..end, column.patterns)
-            .into_iter()
-            .filter(|part| !part.range.is_empty())
-        {
+        for Part { range, style, hyphen } in parts(block, (start + skip).min(end)..end, column.patterns) {
             is_begun = true;
-            let style = block.style_at(part.range.start);
-            push(Item::Box { width: metrics.width(&text[part.range.clone()], style) }, Some((part.range, style)));
-            if let Some(hyphen) = part.hyphen {
+            push(Item::Box { width: metrics.width(&text[range.clone()], style) }, Some((range, style)));
+            if let Some(hyphen) = hyphen {
                 let width = if hyphen { metrics.width(HYPHEN, style) } else { 0 };
                 push(Item::Penalty { width, cost: HYPHEN_COST, is_flagged: true }, None);
             }
@@ -111,34 +107,25 @@ pub fn set(block: &Block, column: &Column, metrics: &impl Metrics) -> Vec<Vec<Ru
 /// A part of a word that a line may end after: with a hyphen added, without one, or not at all.
 struct Part {
     range: Range<usize>,
+    style: Style,
     hyphen: Option<bool>,
 }
 
 /// The parts of a word: at each change of style, after each dash, and at the places the patterns give.
 fn parts(block: &Block, word: Range<usize>, patterns: Option<&Patterns>) -> Vec<Part> {
-    let text = &block.text[word.clone()];
-    let mut cuts: Vec<(usize, Option<bool>)> = Vec::new();
-    let styles = block.spans.iter().map(|(end, _)| *end).filter(|end| word.start < *end && *end < word.end);
-    cuts.extend(styles.map(|end| (end, None)));
-    if patterns.is_some() {
-        let dashes = text.char_indices().filter(|(_, character)| DASHES.contains(character));
-        let after_dash =
-            dashes.map(|(offset, dash)| word.start + offset + dash.len_utf8()).filter(|end| *end < word.end);
-        cuts.extend(after_dash.map(|end| (end, Some(false))));
-    }
-    cuts.sort_by_key(|(end, _)| *end);
-    cuts.dedup_by_key(|(end, _)| *end);
-    cuts.push((word.end, None));
-
     let mut parts = Vec::new();
     let mut start = word.start;
-    for (end, hyphen) in cuts {
-        let stretch = start;
-        for at in patterns.map(|patterns| patterns.breaks(&block.text[stretch..end])).unwrap_or_default() {
-            parts.push(Part { range: start..stretch + at, hyphen: Some(true) });
-            start = stretch + at;
+    while start < word.end {
+        let span = block.spans_from(start).first();
+        let (styled, style) = span.map_or((word.end, Style::Regular), |(end, style)| (word.end.min(*end), *style));
+        let text = &block.text[start..styled];
+        let text = patterns.and_then(|_| text.split_inclusive(DASHES).next()).unwrap_or(text);
+        let (from, end) = (start, start + text.len());
+        for at in patterns.map(|patterns| patterns.breaks(text)).unwrap_or_default() {
+            parts.push(Part { range: start..from + at, style, hyphen: Some(true) });
+            start = from + at;
         }
-        parts.push(Part { range: start..end, hyphen });
+        parts.push(Part { range: start..end, style, hyphen: (end < styled).then_some(false) });
         start = end;
     }
     parts

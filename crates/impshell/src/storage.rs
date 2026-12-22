@@ -33,8 +33,23 @@ pub fn write(path: &str, bytes: &[u8]) -> io::Result<()> {
     if let Some(directory) = path.parent() {
         fs::create_dir_all(directory).map_err(sys::at(directory))?;
     }
-    fs::write(&staged, bytes).map_err(sys::at(&staged))?;
-    fs::rename(&staged, &path).map_err(sys::at(&path))
+    let written = fs::write(&staged, bytes).map_err(sys::at(&staged));
+    let moved = written.and_then(|()| fs::rename(&staged, &path).map_err(sys::at(&path)));
+    // A full store is given back what a file that did not fit took of it.
+    moved.inspect_err(|_| drop(fs::remove_file(&staged)))
+}
+
+/// Writes files in the home, all of them or none.
+pub fn keep(files: &[(String, Vec<u8>)]) -> io::Result<()> {
+    for (at, (path, bytes)) in files.iter().enumerate() {
+        if let Err(error) = write(path, bytes) {
+            for (path, _) in &files[..at] {
+                sys::report(delete(path));
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 pub fn delete(path: &str) -> io::Result<()> {

@@ -619,7 +619,7 @@ impl View {
                 let file = File::parse(&text).unwrap_or_default();
                 let lead = library::lead_path(path).filter(|_| !file.field(library::IMAGE).is_empty());
                 let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
-                let named = markdown::pictures(file.body).map(|name| format!("{folder}/{name}"));
+                let named = markdown::pictures(file.body).map(|(_, name)| format!("{folder}/{name}"));
                 let files: Vec<String> = lead.into_iter().chain(named).collect();
                 let text = Text { body: file.body.into(), ..Text::default() };
                 if files.is_empty() {
@@ -1424,7 +1424,7 @@ impl View {
         match &self.screen {
             Screen::Awaited(awaited) => {
                 let facts = self.facts(0);
-                let at = facts.article_of(&awaited.line, &facts.places());
+                let at = facts.article_of(&awaited.line.key(), &facts.places());
                 at.map_or_else(Vec::new, |at| self.ask_article(at))
             }
             Screen::Article(reading) => {

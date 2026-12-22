@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use crate::domain::job::Job;
 use crate::domain::library::{self, AUTHOR, File, PUBLICATION, PUBLISHED, SOURCE, TITLE};
 use crate::domain::settings::{Language, Settings};
-use crate::domain::work::{Made, NO_NETWORK, Outcome, Step, Work};
+use crate::domain::work::{Made, NO_NETWORK, NOT_KEPT, Outcome, Step, Work};
 use crate::format::json::{self, Value};
 use crate::format::markdown;
 use crate::net::http::{OK, Url};
@@ -235,6 +235,20 @@ impl Request {
             Wanted::Models => Some(Step::Get { url: Url::parse(MODELS)?, headers: authorization(&self.key) }),
         }
     }
+
+    /// The steps that end it, with what it brought or why it brought nothing.
+    fn ended(&self, made: Result<Made, String>) -> Vec<Step> {
+        let (name, job) = match &self.wanted {
+            Wanted::Brief { path, .. } => ("brief ends", Job::Brief(path.clone())),
+            Wanted::Models => ("models", Job::Models),
+        };
+        let told = match &made {
+            Ok(Made::Models(ids)) => format!("{} models", ids.len()),
+            Ok(_) => "written".into(),
+            Err(why) => why.clone(),
+        };
+        vec![Step::Log(format!("{name}: {told}")), Step::Over(job, made)]
+    }
 }
 
 impl Work for Request {
@@ -250,30 +264,25 @@ impl Work for Request {
                 None => Err(NO_NETWORK.into()),
             },
             Outcome::Got(Some(response)) => Ok((response.status, String::from_utf8_lossy(&response.body))),
+            Outcome::Kept(true) => return self.ended(Ok(Made::Nothing)),
+            Outcome::Kept(false) => Err(NOT_KEPT.into()),
             _ => Err(String::from(NO_ANSWER)),
         };
-        match &self.wanted {
+        self.ended(match &self.wanted {
             Wanted::Brief { settings, article, path } => {
-                let made = answer.and_then(|(status, answer)| brief(status, &answer, settings, article));
-                let told = made.as_ref().map_or_else(String::as_str, |_| "written");
-                let mut steps = vec![Step::Log(format!("brief ends: {told}"))];
-                let made = made.map(|markdown| {
-                    let path = library::brief_path(path).unwrap_or_default();
-                    steps.push(Step::Write { path, bytes: markdown.into_bytes() });
-                    Made::Nothing
-                });
-                steps.push(Step::Over(Job::Brief(path.clone()), made));
-                steps
+                match answer.and_then(|(status, answer)| brief(status, &answer, settings, article)) {
+                    Ok(markdown) => {
+                        let path = library::brief_path(path).unwrap_or_default();
+                        return vec![Step::Keep(vec![(path, markdown.into_bytes())])];
+                    }
+                    Err(why) => Err(why),
+                }
             }
-            Wanted::Models => {
-                let found = answer.and_then(|(status, answer)| match status {
-                    OK => Ok(models(&answer)),
-                    status => Err(refusal(status, &answer)),
-                });
-                let told = found.as_ref().map_or_else(Clone::clone, |ids| format!("{} models", ids.len()));
-                vec![Step::Log(format!("models: {told}")), Step::Over(Job::Models, found.map(Made::Models))]
-            }
-        }
+            Wanted::Models => answer.and_then(|(status, answer)| match status {
+                OK => Ok(Made::Models(models(&answer))),
+                status => Err(refusal(status, &answer)),
+            }),
+        })
     }
 }
 
@@ -408,13 +417,13 @@ mod tests {
         let parts = Value::object([("thesis", Value::text("Rivers win slowly."))]);
         let answered = Response { status: 200, headers: Vec::new(), body: answer(&parts).into_bytes() };
         let steps = request.step(Outcome::Got(Some(&answered)));
-        let [Step::Log(told), Step::Write { path, bytes }, over] = steps.as_slice() else {
-            panic!("a brief's file: {steps:?}")
-        };
-        assert_eq!(told, "brief ends: written");
+        let [Step::Keep(files)] = steps.as_slice() else { panic!("a brief's file: {steps:?}") };
+        let [(path, bytes)] = files.as_slice() else { panic!("one file: {files:?}") };
         assert_eq!(path, "library/aeon/2026-12-14-the-long-way-round.brief.md", "the brief goes beside its article");
         assert!(String::from_utf8_lossy(bytes).starts_with("## Thesis\n\nRivers win slowly.\n\n"));
-        assert_eq!(*over, Step::Over(Job::Brief(PATH.into()), Ok(Made::Nothing)), "and is told by its article");
+        let over = Step::Over(Job::Brief(PATH.into()), Ok(Made::Nothing));
+        let ended = [Step::Log("brief ends: written".into()), over];
+        assert_eq!(request.step(Outcome::Kept(true)), ended, "and is told by its article once it is written");
     }
 
     #[test]
@@ -426,6 +435,7 @@ mod tests {
         assert_eq!(ended("", Outcome::Begun), why(NO_KEY), "without a key nothing is asked");
         assert_eq!(ended("sk-test", Outcome::Joined(false)), why(NO_NETWORK), "without a network nothing is sent");
         assert_eq!(ended("sk-test", Outcome::Got(None)), why(NO_ANSWER), "an answer that never came");
+        assert_eq!(ended("sk-test", Outcome::Kept(false)), why(NOT_KEPT), "a brief whose file was not written");
     }
 
     #[test]

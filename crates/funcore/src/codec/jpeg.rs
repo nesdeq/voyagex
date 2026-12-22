@@ -28,6 +28,8 @@ const ZIGZAG: [u8; COEFFICIENTS] = [
 ];
 /// The samples a block's side can be decoded to.
 const SCALES: [usize; 4] = [1, 2, 4, BLOCK];
+/// The most pixels a file holds for each of its bytes: a block takes at least a bit.
+pub const DENSEST: usize = COEFFICIENTS * u8::BITS as usize;
 const TABLES: usize = 4;
 const LONGEST_CODE: usize = 16;
 const FAST_BITS: u32 = 9;
@@ -505,8 +507,9 @@ fn frame(body: &[u8], file_bytes: usize) -> Result<Frame, Flaw> {
     }
     let units = (width.div_ceil(BLOCK * across), height.div_ceil(BLOCK * down));
     let blocks = units.0 * across * units.1 * down;
-    // A header may claim any size: a block takes at least a bit of the file.
-    if blocks > file_bytes.saturating_mul(u8::BITS as usize) || blocks > HELD_MOST / size_of::<[i16; COEFFICIENTS]>() {
+    // A header may claim any size, whatever the file has bytes for.
+    let most = file_bytes.saturating_mul(DENSEST / COEFFICIENTS).min(HELD_MOST / size_of::<[i16; COEFFICIENTS]>());
+    if blocks > most {
         return Err(Flaw);
     }
     let (coefficients, lowest) = (vec![0; blocks * COEFFICIENTS], [None; COEFFICIENTS]);

@@ -85,18 +85,18 @@ impl Keyboard {
         let rows = LAYERS[self.layer()];
         let words = [if self.is_signs { "more" } else { "shift" }, if self.is_signs { "abc" } else { "123" }];
         // Each row's keys with how many halves of a letter's width each takes; the rows are ten letters wide or centred.
-        let wide = |key: Key, word: &'static str, halves: i32| (key, String::from(word), halves);
+        let wide = |key: Key, word: &str, halves: i32| (key, String::from(word), halves);
         let letters =
             |row: &str| -> Vec<_> { row.chars().map(|letter| (Key::Character(letter), letter.into(), 2)).collect() };
         let mut third = Vec::from([wide(Key::Shift, words[0], 3)]);
         third.extend(letters(rows[2]));
         third.push(wide(Key::Delete, "del", 3 + 2 * (7 - rows[2].chars().count() as i32)));
-        let fourth =
-            Vec::from([wide(Key::Signs, words[1], 4), wide(Key::Character(' '), "space", 10), wide(Key::Enter, "", 6)]);
-        for (number, mut row) in [letters(rows[0]), letters(rows[1]), third, fourth].into_iter().enumerate() {
-            if number == 3 {
-                row[2].1 = enter.into();
-            }
+        let fourth = Vec::from([
+            wide(Key::Signs, words[1], 4),
+            wide(Key::Character(' '), "space", 10),
+            wide(Key::Enter, enter, 6),
+        ]);
+        for (number, row) in [letters(rows[0]), letters(rows[1]), third, fourth].into_iter().enumerate() {
             let halves: i32 = row.iter().map(|(_, _, halves)| halves).sum();
             let mut left = (2 * ACROSS - halves) * unit / 4;
             for (key, word, halves) in row {

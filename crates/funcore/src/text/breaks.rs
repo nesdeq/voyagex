@@ -58,21 +58,21 @@ impl Sums {
         sums
     }
 
-    /// How far the glue of the items from `start` up to a break at `end` stretches or shrinks to fill the width; none where it cannot shrink that far.
-    fn ratio(&self, items: &[Item], start: usize, end: usize, width: i32) -> Option<i64> {
+    /// How far the glue of the items from `start` up to a break at `end` stretches or shrinks to fill the width, the worst where that is beyond the tolerance; none where it cannot shrink that far.
+    fn ratio(&self, items: &[Item], start: usize, end: usize, width: i32, tolerance: i64) -> Option<i64> {
         let hyphen = match items[end] {
             Item::Penalty { width, .. } => i64::from(width),
             _ => 0,
         };
         let natural = self.width[end] - self.width[start] + hyphen;
-        let spare = i64::from(width) - natural;
+        let spare = (i64::from(width) - natural) * i64::from(WHOLE);
         let (stretch, shrink) = (self.stretch[end] - self.stretch[start], self.shrink[end] - self.shrink[start]);
         match spare {
             0 => Some(0),
-            spare if spare > 0 => {
-                Some(if stretch > 0 { (spare * i64::from(WHOLE) / stretch).min(WORST) } else { WORST })
-            }
-            spare if shrink > 0 && -spare <= shrink => Some(spare * i64::from(WHOLE) / shrink),
+            // Most lines tried are too loose, which is told without the division that the Kindle's processor lacks.
+            spare if spare >= (tolerance + 1) * stretch => Some(WORST),
+            spare if spare > 0 => Some(spare / stretch),
+            spare if -spare <= shrink * i64::from(WHOLE) => Some(spare / shrink),
             _ => None,
         }
     }
@@ -108,12 +108,12 @@ struct Node {
 
 /// Breaks a paragraph into lines of the width so that the whole of it is spaced most evenly (Knuth and Plass, 1981); the items end with a forced break.
 pub fn total_fit(items: &[Item], width: i32) -> Vec<Line> {
-    let attempt = |tolerance| fit(items, width, tolerance);
+    let sums = Sums::of(items);
+    let attempt = |tolerance| fit(items, &sums, width, tolerance);
     attempt(TOLERANCE).or_else(|| attempt(WORST)).unwrap_or_else(|| first_fit(items, width))
 }
 
-fn fit(items: &[Item], width: i32, tolerance: i64) -> Option<Vec<Line>> {
-    let sums = Sums::of(items);
+fn fit(items: &[Item], sums: &Sums, width: i32, tolerance: i64) -> Option<Vec<Line>> {
     let mut nodes = vec![Node { at: 0, next: 0, ratio: 0, is_flagged: false, demerits: 0, previous: None }];
     let mut active = vec![0usize];
     for at in (0..items.len()).filter(|at| is_break(items, *at)) {
@@ -124,7 +124,7 @@ fn fit(items: &[Item], width: i32, tolerance: i64) -> Option<Vec<Line>> {
         let mut best: Option<Node> = None;
         active.retain(|index| {
             let node = &nodes[*index];
-            let ratio = sums.ratio(items, node.next, at, width);
+            let ratio = sums.ratio(items, node.next, at, width, tolerance);
             if let Some(ratio) = ratio.filter(|ratio| *ratio <= tolerance) {
                 // TeX counts every badness above 10000 as that; here each counts whole, so that a paragraph no way breaks well is broken the least badly.
                 let badness = 100 * ratio.abs().pow(3) / i64::from(WHOLE).pow(3);

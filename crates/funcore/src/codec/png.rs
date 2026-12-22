@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use crate::codec::bytes::be32;
 use crate::codec::checksum::{adler32, crc32};
 use crate::codec::inflate::unzlib;
-use crate::codec::{Flaw, HELD_MOST};
+use crate::codec::{self, Flaw, HELD_MOST};
 
 const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 const BITS_PER_SAMPLE: u8 = 8;
@@ -23,8 +23,6 @@ const STORED_MOST: usize = 0xFFFF;
 const STORED_HEAD: usize = 5;
 /// The bytes of a file but its stored blocks: the signature, the frames of three chunks, the header, and zlib's own.
 const AROUND: usize = SIGNATURE.len() + 3 * 12 + 13 + 6;
-/// The longest side that is read, as long as a JPEG's may be.
-const SIDE_MOST: usize = u16::MAX as usize;
 
 /// A PNG file of a gray picture, one byte a pixel, its data stored without compression.
 pub fn encode(width: usize, height: usize, pixels: &[u8]) -> Vec<u8> {
@@ -102,10 +100,12 @@ fn paeth(left: u8, above: u8, corner: u8) -> u8 {
 
 /// Undoes a row's filter in place, from the row above it; `step` is the bytes of a pixel.
 fn unfilter(filter: u8, row: &mut [u8], above: &[u8], step: usize) -> Result<(), Flaw> {
+    if filter == NO_FILTER {
+        return Ok(());
+    }
     for at in 0..row.len() {
         let (left, corner) = if at >= step { (row[at - step], above[at - step]) } else { (0, 0) };
         let foretold = match filter {
-            NO_FILTER => 0,
             1 => left,
             2 => above[at],
             3 => ((u16::from(left) + u16::from(above[at])) / 2) as u8,
@@ -142,10 +142,7 @@ pub fn decode(file: &[u8]) -> Result<(usize, usize, Vec<u8>), Flaw> {
     let header = header.ok_or(Flaw)?;
     let &[_, _, _, _, _, _, _, _, depth, kind, 0, 0, interlace] = header else { return Err(Flaw) };
     let (width, height) = (be32(header, 0).ok_or(Flaw)? as usize, be32(header, 4).ok_or(Flaw)? as usize);
-    if width.max(height) > SIDE_MOST {
-        return Err(Flaw);
-    }
-    let count = width.checked_mul(height).filter(|count| (1..=HELD_MOST).contains(count)).ok_or(Flaw)?;
+    let count = codec::pixels(width, height).ok_or(Flaw)?;
     let depth = usize::from(depth);
     let samples = match (kind, depth) {
         (GRAYSCALE, 1 | 2 | 4 | 8 | 16) | (PALETTE, 1 | 2 | 4 | 8) => 1,
@@ -164,14 +161,14 @@ pub fn decode(file: &[u8]) -> Result<(usize, usize, Vec<u8>), Flaw> {
         let (wide, high) = (width.saturating_sub(left).div_ceil(across), height.saturating_sub(top).div_ceil(down));
         (wide, high, (wide as u64 * (samples * depth) as u64).div_ceil(8))
     };
-    let rows = unzlib(&data, HELD_MOST)?;
     let needed: u64 = passes
         .iter()
         .map(|pass| extent(*pass))
         .filter(|(wide, _, _)| *wide > 0)
         .map(|(_, high, bytes)| high as u64 * (1 + bytes))
         .sum();
-    // A header may claim any size: the rows it claims are all there, or it is no picture.
+    // A header may claim any size: the rows it claims are all there, and no more than as much again after them, or it is no picture.
+    let rows = unzlib(&data, (2 * needed).min(HELD_MOST as u64) as usize)?;
     if (rows.len() as u64) < needed {
         return Err(Flaw);
     }
@@ -286,8 +283,13 @@ mod tests {
         vast[16..24].copy_from_slice(&[0, 0, 0, 9, 0, 0, 0, 8]);
         assert_eq!(decode(&vast), Err(Flaw), "a header that claims more rows than the file holds");
         let long = |height: usize| encode(1, height, &vec![0; height]);
-        assert!(decode(&long(SIDE_MOST)).is_ok(), "a side as long as any");
-        assert_eq!(decode(&long(SIDE_MOST + 1)), Err(Flaw), "a side longer than a scale is reckoned for");
+        assert!(decode(&long(codec::SIDE_MOST)).is_ok(), "a side as long as any");
+        assert_eq!(decode(&long(codec::SIDE_MOST + 1)), Err(Flaw), "a side longer than a scale is reckoned for");
+        let mut little = long(9);
+        little[23] = 5;
+        assert!(decode(&little).is_ok(), "a file may hold more rows than its header claims");
+        little[23] = 4;
+        assert_eq!(decode(&little), Err(Flaw), "but not more than twice as many");
         for (_, file, _) in PICTURES {
             let mut bent = file.to_vec();
             for at in 8..file.len() {

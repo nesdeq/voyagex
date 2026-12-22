@@ -1,6 +1,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::base::lines;
 use crate::format::html::{self, Token};
 
 const ITEM: &str = "item";
@@ -10,7 +11,7 @@ const ITEM: &str = "item";
 pub struct Item {
     pub title: String,
     pub link: String,
-    /// What tells the item from every other; the link where the feed gives none.
+    /// What tells the item from every other, on one line; the link where the feed gives none.
     pub guid: String,
     /// The date as the feed writes it, like `Mon, 14 Dec 2026 15:18:38 +0000`.
     pub published: String,
@@ -35,7 +36,7 @@ pub fn items(feed: &str) -> Vec<Item> {
             Token::Raw(text) => field.iter_mut().for_each(|(_, value)| value.push_str(text)),
             Token::Close(name) if name == ITEM => {
                 items.extend(item.take().map(|item| Item {
-                    guid: if item.guid.is_empty() { item.link.clone() } else { item.guid },
+                    guid: lines::field(if item.guid.is_empty() { &item.link } else { &item.guid }),
                     ..item
                 }));
             }
@@ -83,6 +84,8 @@ mod tests {
         assert_eq!(items.len(), 2, "the channel's own title and link are no item");
         assert_eq!(items[0], first, "each field from its element, references resolved, markup taken off");
         assert_eq!(items[1].guid, "https://example.org/second/", "an item without a guid is told by its link");
+        let broken = super::items("<item><guid>a\nb</guid></item><item><link>c\r\nd</link></item>");
+        assert_eq!([&broken[0].guid, &broken[1].guid], ["a b", "c  d"], "on one line, however the feed breaks it");
         assert_eq!(super::items("<html><body>no feed</body></html>"), [], "a page that is no feed has no items");
     }
 }

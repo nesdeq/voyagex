@@ -8,14 +8,14 @@ pub fn crc32(bytes: &[u8]) -> u32 {
     })
 }
 
-/// The Adler-32 of zlib.
+/// The Adler-32 of zlib; 64 bits hold its sums over as many bytes as a decoder holds, so that one division at the end does.
 pub fn adler32<'a>(bytes: impl IntoIterator<Item = &'a u8>) -> u32 {
-    const MODULUS: u32 = 65521;
-    let (low, high) = bytes.into_iter().fold((1u32, 0u32), |(low, high), byte| {
-        let low = (low + u32::from(*byte)) % MODULUS;
-        (low, (high + low) % MODULUS)
+    const MODULUS: u64 = 65521;
+    let (low, high) = bytes.into_iter().fold((1u64, 0u64), |(low, high), byte| {
+        let low = low + u64::from(*byte);
+        (low, high + low)
     });
-    high << 16 | low
+    ((high % MODULUS) << 16 | (low % MODULUS)) as u32
 }
 
 /// The CRC that POSIX `cksum` prints.

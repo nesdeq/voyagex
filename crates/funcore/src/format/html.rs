@@ -1,6 +1,9 @@
 use alloc::borrow::Cow;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
+
+use crate::format::TOKENS_MOST;
 
 /// How deep elements are followed into one another: as deep as browsers nest them, which keeps a hostile page from the stack's end.
 pub const DEEPEST: usize = 512;
@@ -76,12 +79,12 @@ pub enum Token<'a> {
     Code(&'a str),
 }
 
-/// The tags and texts of a page of HTML or XML, comments and declarations left out; a `<` that begins neither is text.
+/// The tags and texts of a page of HTML or XML, comments and declarations left out; a `<` that begins neither is text. A page of more than `TOKENS_MOST` has none.
 pub fn tokens(page: &str) -> Vec<Token<'_>> {
     let begins = |next: char| next.is_ascii_alphabetic() || matches!(next, '/' | '!' | '?');
     let mut tokens = Vec::new();
     let mut rest = page;
-    while !rest.is_empty() {
+    while !rest.is_empty() && tokens.len() <= TOKENS_MOST {
         let Some((at, _)) = rest.match_indices('<').find(|(at, _)| rest[at + 1..].starts_with(begins)) else {
             tokens.push(Token::Text(rest));
             break;
@@ -118,7 +121,7 @@ pub fn tokens(page: &str) -> Vec<Token<'_>> {
             }
         }
     }
-    tokens
+    if tokens.len() > TOKENS_MOST { Vec::new() } else { tokens }
 }
 
 /// Where a tag that begins the text ends: at the first `>` outside its values, which a quote after a `=` begins.
@@ -136,14 +139,66 @@ fn tag_end(text: &str) -> usize {
     text.len()
 }
 
+/// The elements that are open while tags are read, each with what is kept of it.
+#[derive(Default)]
+pub struct Open<'a, T> {
+    elements: Vec<(&'a str, T)>,
+    /// How many of each name are open, so that a closing tag that ends none asks for no look at them all.
+    names: BTreeMap<Cow<'a, str>, usize>,
+}
+
+/// A name as it counts, whatever its case.
+fn small(name: &str) -> Cow<'_, str> {
+    if name.bytes().any(|byte| byte.is_ascii_uppercase()) { name.to_ascii_lowercase().into() } else { name.into() }
+}
+
+impl<'a, T> Open<'a, T> {
+    /// How deep what follows lies.
+    pub fn depth(&self) -> usize {
+        self.elements.len()
+    }
+
+    pub fn last(&self) -> Option<&T> {
+        self.elements.last().map(|(_, kept)| kept)
+    }
+
+    /// Whether an element of this name is open.
+    pub fn holds(&self, name: &str) -> bool {
+        self.names.get(&*small(name)).is_some_and(|count| *count > 0)
+    }
+
+    pub fn open(&mut self, name: &'a str, kept: T) {
+        *self.names.entry(small(name)).or_default() += 1;
+        self.elements.push((name, kept));
+    }
+
+    /// Closes the innermost element of a name and those that are open in it, and returns them, the innermost first.
+    pub fn close(&mut self, name: &str) -> Vec<(&'a str, T)> {
+        if !self.holds(name) {
+            return Vec::new();
+        }
+        let at = self.elements.iter().rposition(|(open, _)| open.eq_ignore_ascii_case(name));
+        let closed: Vec<_> = self.elements.drain(at.unwrap_or(0)..).rev().collect();
+        for (name, _) in &closed {
+            self.names.entry(small(name)).and_modify(|count| *count -= 1);
+        }
+        closed
+    }
+}
+
+/// The value of an attribute among a tag's attributes, as written.
+pub fn written<'a>(attributes: &'a str, name: &str) -> Option<&'a str> {
+    pairs(attributes).find(|(found, _)| found.eq_ignore_ascii_case(name)).map(|(_, value)| value)
+}
+
 /// The value of an attribute among a tag's attributes, its character references resolved.
 pub fn attribute(attributes: &str, name: &str) -> Option<String> {
-    pairs(attributes).find(|(found, _)| found.eq_ignore_ascii_case(name)).map(|(_, value)| decode(value))
+    written(attributes, name).map(decode)
 }
 
 /// Whether one of the classes among a tag's attributes is such a one.
 pub fn has_class(attributes: &str, is_it: impl Fn(&str) -> bool) -> bool {
-    let class = pairs(attributes).find(|(name, _)| name.eq_ignore_ascii_case("class")).map_or("", |(_, class)| class);
+    let class = written(attributes, "class").unwrap_or_default();
     let class = if class.contains('&') { Cow::Owned(decode(class)) } else { Cow::Borrowed(class) };
     class.split_whitespace().any(is_it)
 }
@@ -267,6 +322,21 @@ mod tests {
             "Onetwo",
             "nor does a stray quote begin a value"
         );
+    }
+
+    #[test]
+    fn page_of_too_many_tokens_has_none() {
+        let page = "<b>".repeat(TOKENS_MOST + 1);
+        assert_eq!((tokens(&page[3..]).len(), tokens(&page).len()), (TOKENS_MOST, 0));
+    }
+
+    #[test]
+    fn elements_close_with_what_is_open_in_them() {
+        let mut open = Open::default();
+        ["div", "P", "b", "b"].into_iter().zip(1..).for_each(|(name, place)| open.open(name, place));
+        assert_eq!((open.close("i"), open.depth()), (Vec::new(), 4), "a closing tag that ends none");
+        assert_eq!(open.close("p"), [("b", 4), ("b", 3), ("P", 2)], "whatever the case, the innermost first");
+        assert_eq!((open.holds("b"), open.holds("DIV"), open.last()), (false, true, Some(&1)));
     }
 
     #[test]

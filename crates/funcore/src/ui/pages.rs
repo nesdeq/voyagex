@@ -252,9 +252,9 @@ impl Facts<'_> {
         self.index.entries.iter().enumerate().rev().map(|(at, entry)| (entry.key.as_str(), at)).collect()
     }
 
-    /// The place among these of the article a line of a list leads to.
-    pub fn article_of(&self, line: &Line, places: &BTreeMap<&str, usize>) -> Option<usize> {
-        places.get(self.feeds.article(&line.key())).copied()
+    /// The place among these of the article that the address of a key leads to.
+    pub fn article_of(&self, key: &str, places: &BTreeMap<&str, usize>) -> Option<usize> {
+        places.get(self.feeds.article(key)).copied()
     }
 
     /// Whether a piece of a list, whose article is at this place where it is here, opens when it is tapped and is not hidden.
@@ -271,8 +271,9 @@ impl Facts<'_> {
             }
             Page::Shelf(_) => {
                 let places = self.places();
-                let opens = |line: &&Line| !line.is_shelf && self.is_open(line, self.article_of(line, &places));
-                self.newer.unwrap_or(self.shelf).lines.iter().filter(opens).map(Line::key).collect()
+                let lines = self.newer.unwrap_or(self.shelf).lines.iter().filter(|line| !line.is_shelf);
+                let opens = |(key, line): &(String, &Line)| self.is_open(line, self.article_of(key, &places));
+                lines.map(|line| (line.key(), line)).filter(opens).map(|(key, _)| key).collect()
             }
             _ => Vec::new(),
         }
@@ -359,8 +360,8 @@ impl Facts<'_> {
         let then = added.iter().filter_map(|key| lines.iter().find(|(_, known, _)| known == key));
         let mut before = "";
         let mut rows = Vec::new();
-        for (group, _, line) in first.chain(then) {
-            let article = self.article_of(line, &places);
+        for (group, key, line) in first.chain(then) {
+            let article = self.article_of(key, &places);
             let (row, act) = if line.is_shelf {
                 let further = (archive::title(line), line.url.clone());
                 let trail = trail.iter().cloned().chain([further]).collect();

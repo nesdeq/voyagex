@@ -1,3 +1,4 @@
+use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
@@ -5,9 +6,9 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 use core::ops::Range;
 
-use crate::codec::{base64, jpeg, png};
-use crate::format::html::{self, Token};
-use crate::gfx::outline::{self, Cap, Cover, FAR, Join, Line, Map, Pen, Point, root};
+use crate::codec::{self, HELD_MOST, base64, jpeg, png};
+use crate::format::html::{self, Token, written};
+use crate::gfx::outline::{self, Cap, Cover, FAR, Join, Line, Map, Pen, Point, Purse, root};
 use crate::gfx::picture::Picture;
 use crate::gfx::scale::scale;
 use crate::gfx::{BLACK, Rect, WHITE};
@@ -21,15 +22,12 @@ const PATTERNS: [&str; 3] = ["defs", "pattern", "symbol"];
 const POINT: f32 = 4.0 / 3.0;
 /// No panel is this many times as high as it is wide, and no drawing is made higher.
 const TALLEST: usize = 2;
-/// How many times its file's bytes a drawing is followed through as its elements use one another, and the bytes it always is: the limits of the expat library.
-const GROWTH: usize = 100;
-const GROWTH_LEAST: usize = 8 << 20;
 const DATA: &str = ";base64,";
 
 /// How many ems the lines of a paper stand apart: LaTeX sets letters of ten points twelve points apart.
 const LINE: f32 = 1.2;
 
-/// Sets words in so many lines at most, and in these as wide as so many ems where that is enough: in black on white, with the pixels of their em; none where there is no type at hand.
+/// Sets words in so many lines at most, and in these as wide as so many ems where that is enough: in black on white, with the pixels of their em; none where there is no type at hand, or the words are too many for a picture.
 pub type Setter<'a> = &'a dyn Fn(&str, f32, usize) -> Option<(Picture, f32)>;
 
 /// What elements are drawn with, each from the one that holds it unless it says otherwise.
@@ -76,15 +74,17 @@ struct Drawing<'a> {
     tokens: Vec<Token<'a>>,
     /// Where what follows each token begins, past what its element holds.
     ends: Vec<usize>,
-    /// The names of elements, and the places of their tokens.
-    names: Vec<(&'a str, usize)>,
+    names: Names<'a>,
     /// The size of the picture.
     size: (usize, usize),
     setter: Setter<'a>,
-    /// How many elements are being drawn within one another, and the bytes of elements that are still followed.
+    /// How many elements are being drawn within one another.
     depth: Cell<usize>,
-    unspent: Cell<usize>,
+    purse: Purse,
 }
+
+/// The elements that have names: for each name and place where one of that name is whole, the place of the first that is.
+type Names<'a> = BTreeMap<(&'a str, usize), usize>;
 
 /// The size of the plane a drawing lies in, with its corner.
 fn plane(attributes: &str) -> Option<[f32; 4]> {
@@ -121,8 +121,7 @@ pub fn paint(file: &str, width: usize, setter: Setter) -> Option<Picture> {
     let pixels = |length: f32| (outline::floor(length * growth + 0.5).max(1)) as usize;
     let size = (pixels(wide), pixels(high));
     let (ends, names) = places(&tokens);
-    let unspent = Cell::new(file.len().saturating_mul(GROWTH).max(GROWTH_LEAST));
-    let drawing = Drawing { tokens, ends, names, size, setter, depth: Cell::new(0), unspent };
+    let drawing = Drawing { tokens, ends, names, size, setter, depth: Cell::new(0), purse: Purse::of(file.len()) };
     let map = Map::scaled(growth, growth).after(&Map::moved(-left, -top));
     let mut picture = Picture::new(size.0, size.1, WHITE);
     let clip = Clip { area: picture.area(), mask: None };
@@ -131,31 +130,40 @@ pub fn paint(file: &str, width: usize, setter: Setter) -> Option<Picture> {
 }
 
 /// Where what follows each token begins, and the elements that have names.
-fn places<'a>(tokens: &[Token<'a>]) -> (Vec<usize>, Vec<(&'a str, usize)>) {
+fn places<'a>(tokens: &[Token<'a>]) -> (Vec<usize>, Names<'a>) {
     let mut ends: Vec<usize> = (1..=tokens.len()).collect();
-    let (mut names, mut open) = (Vec::new(), Vec::new());
+    let mut open = html::Open::default();
     let mut last_text = 0;
     for (at, token) in tokens.iter().enumerate() {
         match token {
-            Token::Open { name, attributes } => {
-                names.extend(attribute(attributes, "id").map(|id| (id, at)));
+            Token::Open { name, .. } => {
                 if HOLDERS.contains(name) {
-                    open.push((*name, at));
+                    open.open(name, at);
                 }
                 last_text = if *name == TEXT { at } else { last_text };
             }
             Token::Close(name) => {
-                if let Some(place) = open.iter().rposition(|(opened, _)| opened == name) {
-                    let (_, opened) = open[place];
-                    // What is open within it was never closed, and is taken for empty; as is a pattern that holds words, around which LaTeXML closes too late.
-                    if !(PATTERNS.contains(name) && last_text > opened) {
-                        ends[opened] = at + 1;
-                    }
-                    open.truncate(place);
+                // What is open within it was never closed, and is taken for empty; as is a pattern that holds words, around which LaTeXML closes too late.
+                if let Some((_, opened)) = open.close(name).pop()
+                    && !(PATTERNS.contains(name) && last_text > opened)
+                {
+                    ends[opened] = at + 1;
                 }
             }
             _ => {}
         }
+    }
+    let ids = tokens.iter().enumerate().filter_map(|(at, token)| match token {
+        Token::Open { attributes, .. } => written(attributes, "id").map(|id| ((id, ends[at]), at)),
+        _ => None,
+    });
+    let mut names: Names = ids.collect();
+    let mut before = ("", 0);
+    for ((name, _), at) in &mut names {
+        if *name == before.0 {
+            *at = before.1.min(*at);
+        }
+        before = (name, *at);
     }
     (ends, names)
 }
@@ -269,7 +277,7 @@ impl Style {
     fn within(&self, attributes: &str) -> Self {
         let mut style = self.clone();
         html::pairs(attributes).for_each(|(key, value)| style.set(key, value));
-        let own = attribute(attributes, "style").unwrap_or_default();
+        let own = written(attributes, "style").unwrap_or_default();
         html::declarations(own).for_each(|(key, value)| style.set(key, value));
         style
     }
@@ -305,22 +313,18 @@ impl Drawing<'_> {
     /// Draws what stands in a stretch of the file.
     fn walk(&self, range: Range<usize>, style: &Style, map: &Map, clip: &Clip, picture: &mut Picture) {
         let mut at = range.start;
-        while at < range.end {
+        while at < range.end && self.purse.spend(1) {
             self.element(at, (style, map, clip), picture);
             at = self.ends[at];
         }
     }
 
-    /// Takes an element's bytes off those that are still followed; nothing once they are spent.
-    fn spend(&self, name: &str, attributes: &str) -> Option<()> {
-        self.unspent.set(self.unspent.get().checked_sub(name.len() + attributes.len())?);
-        Some(())
-    }
-
     /// Draws the element whose opening tag stands at a place, where it lies no deeper than elements are followed.
     fn element(&self, at: usize, within: (&Style, &Map, &Clip), picture: &mut Picture) {
         let (Token::Open { name, attributes }, depth) = (self.tokens[at], self.depth.get()) else { return };
-        if depth < html::DEEPEST && self.spend(name, attributes).is_some() {
+        // Its style begins as a copy of the one it stands in, with all of its dashes.
+        let copied = size_of_val(within.0.pen.dashes.as_slice());
+        if depth < html::DEEPEST && self.purse.spend(name.len() + attributes.len() + copied) {
             self.depth.set(depth + 1);
             self.draw(at, name, attributes, within, picture);
             self.depth.set(depth);
@@ -330,7 +334,14 @@ impl Drawing<'_> {
     /// The place of the element another names as `#name` or `url(#name)`; only one that is whole before it is drawn, so that none draws itself.
     fn named(&self, value: &str, before: usize) -> Option<usize> {
         let name = value.trim_start_matches("url(").trim_end_matches(')').strip_prefix('#')?;
-        self.names.iter().find(|(known, at)| *known == name && self.ends[*at] <= before).map(|(_, at)| *at)
+        self.names.range((name, 0)..=(name, before)).next_back().map(|(_, at)| *at)
+    }
+
+    /// A mask of the drawing's size that lets nothing through; none where those it lies within could be more than a decoder holds.
+    fn mask(&self) -> Option<Picture> {
+        let (width, height) = self.size;
+        let is_held = self.depth.get() * width * height < HELD_MOST;
+        (is_held && self.purse.paint(width * height)).then(|| Picture::new(width, height, BLACK))
     }
 
     fn draw(
@@ -341,7 +352,7 @@ impl Drawing<'_> {
         (style, map, clip): (&Style, &Map, &Clip),
         picture: &mut Picture,
     ) {
-        let value = |name: &str| attribute(attributes, name);
+        let value = |name: &str| written(attributes, name);
         let style = style.within(attributes);
         let map = map.after(&value("transform").map_or(Map::SAME, transform));
         let mut clip = clip.clone();
@@ -349,7 +360,7 @@ impl Drawing<'_> {
             clip = self.clipped(clipped, &map, &clip);
         }
         if let Some(masked) = value("mask").and_then(|name| self.named(name, at)) {
-            let mut mask = Picture::new(self.size.0, self.size.1, BLACK);
+            let Some(mut mask) = self.mask() else { return };
             let whole = Clip { area: mask.area(), mask: None };
             self.walk(masked + 1..self.ends[masked], &style, &map, &whole, &mut mask);
             clip = clip.under(mask.area(), mask.pixels());
@@ -360,7 +371,9 @@ impl Drawing<'_> {
         let number = |name: &str| value(name).and_then(length).unwrap_or(0.0);
         match name {
             "svg" | "g" | "a" => self.walk(at + 1..self.ends[at], &style, &map, &clip, picture),
-            "path" | "rect" => shape(&outlines(name, attributes, &map), &style, &map, &clip, picture),
+            "path" | "rect" => {
+                shape(&outlines(name, attributes, &map, &self.purse), &style, &map, &clip, picture, &self.purse);
+            }
             "use" => {
                 let target = value("xlink:href").or_else(|| value("href")).and_then(|name| self.named(name, at));
                 if let Some(target) = target {
@@ -371,8 +384,17 @@ impl Drawing<'_> {
             "image" => {
                 let file = value("xlink:href").or_else(|| value("href")).and_then(|data| data.split_once(DATA));
                 let bytes = file.and_then(|(_, data)| base64::decode(data)).unwrap_or_default();
+                // A PNG file is unpacked before it is known to be a picture, so what it claims to be is paid for first.
+                let claimed = png::size(&bytes).and_then(|(wide, high)| codec::pixels(wide, high)).unwrap_or(0);
+                if !self.purse.paint(claimed) {
+                    return;
+                }
                 let decoded = jpeg::decode(&bytes, usize::MAX).or_else(|_| png::decode(&bytes));
-                let Ok((wide, high, pixels)) = decoded else { return };
+                let Ok((wide, high, pixels)) = decoded else {
+                    // A JPEG file that breaks at its end may have cost as much as any of its length.
+                    self.purse.paint(bytes.len().saturating_mul(jpeg::DENSEST));
+                    return;
+                };
                 let image = Picture::of(wide, high, pixels);
                 let map = map
                     .after(&Map::moved(number("x"), number("y")))
@@ -392,16 +414,16 @@ impl Drawing<'_> {
     /// The part of a clip that the outlines within an element let through.
     fn clipped(&self, at: usize, map: &Map, clip: &Clip) -> Clip {
         let Token::Open { attributes, .. } = self.tokens[at] else { return clip.clone() };
-        let map = map.after(&attribute(attributes, "transform").map_or(Map::SAME, transform));
+        let map = map.after(&written(attributes, "transform").map_or(Map::SAME, transform));
         let style = Style::default().within(attributes);
         let (mut lines, mut is_even_odd) = (Vec::new(), false);
         let mut next = at + 1;
-        while next < self.ends[at] {
+        while next < self.ends[at] && self.purse.spend(1) {
             if let Token::Open { name, attributes } = self.tokens[next]
-                && self.spend(name, attributes).is_some()
+                && self.purse.spend(name.len() + attributes.len())
             {
-                let map = map.after(&attribute(attributes, "transform").map_or(Map::SAME, transform));
-                lines.extend(outlines(name, attributes, &map));
+                let map = map.after(&written(attributes, "transform").map_or(Map::SAME, transform));
+                lines.extend(outlines(name, attributes, &map, &self.purse));
                 is_even_odd |= style.within(attributes).clips_even_odd;
             }
             next = self.ends[next];
@@ -412,13 +434,13 @@ impl Drawing<'_> {
         {
             return Clip { area: clip.area.meet(&area), mask: clip.mask.clone() };
         }
-        let mut cover = Cover::new(bounds.meet(&clip.area));
+        let Some(mut mask) = self.mask() else { return Clip { area: Rect::default(), mask: None } };
+        let mut cover = Cover::new(bounds.meet(&clip.area), &self.purse);
         lines.iter().for_each(|line| cover.add(&line.points));
-        let mut mask = vec![0; self.size.0 * self.size.1];
         cover.each(is_even_odd, |x, y, part| {
-            mask[y as usize * self.size.0 + x as usize] = (part * f32::from(WHITE) + 0.5) as u8;
+            mask.pixels_mut()[y as usize * self.size.0 + x as usize] = (part * f32::from(WHITE) + 0.5) as u8;
         });
-        clip.under(bounds, &mask)
+        clip.under(bounds, mask.pixels())
     }
 
     /// Lays a picture whose pixels a map leads to those of the drawing, each as the gray and the cover it stands for.
@@ -428,7 +450,8 @@ impl Drawing<'_> {
         let pixels = |length: f32| outline::floor(length + 0.5).max(1) as usize;
         let (width, height) = (pixels(wide * across), pixels(high * down));
         // What lies outside the picture is no reason to make it larger than that.
-        if width > self.size.0 * TALLEST || height > self.size.1 * TALLEST {
+        let is_fit = width <= self.size.0 * TALLEST && height <= self.size.1 * TALLEST;
+        if !is_fit || !self.purse.paint(image.pixels().len() + width * height) {
             return;
         }
         let scaled = scale(image, width, height);
@@ -436,8 +459,12 @@ impl Drawing<'_> {
         let map = map.after(&Map::scaled(wide / width, high / height));
         let corners = [(0.0, 0.0), (width, 0.0), (width, height), (0.0, height)].map(|corner| map.at(corner));
         let Some(back) = map.back() else { return };
-        for y in outline::bounds(corners.iter()).meet(&clip.area).rows() {
-            for x in outline::bounds(corners.iter()).meet(&clip.area).columns() {
+        let area = outline::bounds(corners.iter()).meet(&clip.area);
+        if !self.purse.paint(area.rows().len() * area.columns().len()) {
+            return;
+        }
+        for y in area.rows() {
+            for x in area.columns() {
                 let (across, down) = back.at((x as f32 + 0.5, y as f32 + 0.5));
                 if across >= 0.0 && down >= 0.0 && across < width && down < height {
                     let (gray, cover) = stands(scaled.pixels()[down as usize * scaled.width() + across as usize]);
@@ -458,14 +485,15 @@ impl Drawing<'_> {
         picture: &mut Picture,
     ) {
         let texts = self.tokens[at + 1..self.ends[at]].iter();
-        let words: String = texts
-            .filter_map(|token| if let Token::Text(text) = token { Some(html::decode(text)) } else { None })
-            .collect();
-        if em <= 0.0 || words.trim().is_empty() {
+        let texts = texts.map(|token| if let Token::Text(text) = token { *text } else { "" });
+        let words: String = texts.take_while(|text| self.purse.spend(1 + text.len())).map(html::decode).collect();
+        // The setter looks for their width by halves, and goes through all of them for each.
+        if em <= 0.0 || words.trim().is_empty() || !self.purse.spend(words.len() * words.len().ilog2() as usize) {
             return;
         }
         let lines = outline::floor(height / (em * LINE)).max(0) as usize + 1;
-        let Some((set, pixels)) = (self.setter)(&words, width / em, lines) else { return };
+        let set = (self.setter)(&words, width / em, lines).filter(|(set, _)| self.purse.paint(set.pixels().len()));
+        let Some((set, pixels)) = set else { return };
         // The box is as high as the letters in it, not as their lines.
         let inked = set.changed(&Picture::new(set.width(), set.height(), WHITE));
         let rows: Vec<u8> = set.rows(&inked).flat_map(|(_, _, row)| row.iter().copied()).collect();
@@ -487,10 +515,10 @@ impl Drawing<'_> {
 }
 
 /// Fills the area within lines, and draws along them.
-fn shape(lines: &[Line], style: &Style, map: &Map, clip: &Clip, picture: &mut Picture) {
+fn shape(lines: &[Line], style: &Style, map: &Map, clip: &Clip, picture: &mut Picture, purse: &Purse) {
     let mut lay = |areas: &[&[Point]], is_even_odd: bool, gray: u8, opacity: f32| {
         let bounds = outline::bounds(areas.iter().flat_map(|area| area.iter()));
-        let mut cover = Cover::new(bounds.meet(&clip.area));
+        let mut cover = Cover::new(bounds.meet(&clip.area), purse);
         areas.iter().for_each(|area| cover.add(area));
         cover.each(is_even_odd, |x, y, part| clip.lay(picture, x, y, gray, part * opacity));
     };
@@ -506,21 +534,17 @@ fn shape(lines: &[Line], style: &Style, map: &Map, clip: &Clip, picture: &mut Pi
             dashes: style.pen.dashes.iter().map(|dash| dash * growth).collect(),
             ..style.pen.clone()
         };
-        let areas: Vec<Vec<Point>> = lines.iter().flat_map(|line| pen.stroke(line)).collect();
+        let areas: Vec<Vec<Point>> = lines.iter().flat_map(|line| pen.stroke(line, purse)).collect();
         let areas: Vec<&[Point]> = areas.iter().map(Vec::as_slice).collect();
         lay(&areas, false, gray, style.stroke_opacity * style.opacity);
     }
 }
 
-fn attribute<'a>(attributes: &'a str, name: &str) -> Option<&'a str> {
-    html::pairs(attributes).find(|(key, _)| *key == name).map(|(_, value)| value)
-}
-
 /// The lines of a path or a rectangle, under a map; none of any other element.
-fn outlines(name: &str, attributes: &str, map: &Map) -> Vec<Line> {
-    let number = |name: &str| attribute(attributes, name).and_then(length).unwrap_or(0.0);
+fn outlines(name: &str, attributes: &str, map: &Map, purse: &Purse) -> Vec<Line> {
+    let number = |name: &str| written(attributes, name).and_then(length).unwrap_or(0.0);
     match name {
-        "path" => outline::lines(attribute(attributes, "d").unwrap_or_default(), map),
+        "path" => outline::lines(written(attributes, "d").unwrap_or_default(), map, purse),
         "rect" => {
             let (left, top) = (number("x"), number("y"));
             let (right, bottom) = (left + number("width"), top + number("height"));
@@ -543,10 +567,7 @@ fn upright(line: &Line) -> Option<Rect> {
         corners.pop();
     }
     let is_one = corners.len() == 4 && points.iter().zip(next).all(is_straight);
-    let [left, top, right, bottom] = corners.iter().fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |sides, (x, y)| {
-        [sides[0].min(*x), sides[1].min(*y), sides[2].max(*x), sides[3].max(*y)]
-    });
-    let [left, top, right, bottom] = [left, top, right, bottom].map(|side| outline::floor(side + 0.5));
+    let [left, top, right, bottom] = outline::reach(corners.iter()).map(|side| outline::floor(side + 0.5));
     is_one.then_some(Rect { left, top, width: right - left, height: bottom - top })
 }
 
@@ -606,8 +627,14 @@ mod tests {
         assert_eq!(rows[0], [255, 255, 255, 255, 255, 255, 0, 255]);
         let own = drawn("<g id=\"a\"><use href=\"#a\"/><path d=\"M0 0H8V4H0Z\"/></g>", &none);
         assert_eq!(own[0], [0; 8], "one that uses itself is drawn once");
+        let wide = "<path id=\"a\" d=\"M0 0H8V4H0Z\"/>";
+        let first = drawn(&format!("{glyph}<defs>{wide}</defs><use href=\"#a\"/>"), &none);
+        assert_eq!(first[0], [0, 255, 255, 255, 255, 255, 255, 255], "the first of two that share a name");
+        let whole = drawn(&format!("<g id=\"a\">{glyph}<use href=\"#a\" x=\"6\"/></g>"), &none);
+        assert_eq!(whole[0], [255, 255, 255, 255, 255, 255, 0, 255], "that is whole by then");
         let open = drawn("<g><defs><symbol id=\"b\"><g></g><path d=\"M0 0H8V4H0Z\"/></g>", &none);
         assert_eq!(open[0], [0; 8], "what is never closed holds nothing");
+        assert_eq!(drawn(&format!("<defs>{wide}</DEFS>"), &none)[0], [255; 8], "whatever the case it is closed in");
         let late = "<defs><symbol id=\"b\"><path d=\"M0 0H8V4H0Z\"/>TEXT</symbol></defs>";
         let filled = |text: &str| drawn(&late.replace("TEXT", text), &none)[0][0];
         assert_eq!((filled(""), filled("<foreignObject></foreignObject>")), (255, 0), "nor does a pattern with words");
@@ -646,11 +673,24 @@ mod tests {
         assert_eq!(rect(&format!("{round}=\"1e30\"")), 0, "a pen wider than all there is");
         let doubled = |at: usize| format!("<g id=\"a{}\"><use href=\"#a{at}\"/><use href=\"#a{at}\"/></g>", at + 1);
         let levels: String = (0..60).map(doubled).collect();
-        let long = "0".repeat(GROWTH_LEAST / 1000);
+        let long = "0".repeat(outline::GROWTH_LEAST / 1000);
         let used = format!("<defs><path id=\"a0\" class=\"{long}\"/>{levels}</defs><use href=\"#a60\"/>");
         drawn(&used, &none);
         let deep = 2 * html::DEEPEST;
         drawn(&["<g>".repeat(deep), "</g>".repeat(deep)].concat(), &none);
+        let mut vast = png::encode(1, 1, &[0]);
+        // Two headers of this size claim as many pixels as the least of files may paint.
+        [18, 22].into_iter().for_each(|at| vast[at..at + 2].copy_from_slice(&8192u16.to_be_bytes()));
+        let vast =
+            format!("<image width=\"8\" height=\"4\" href=\"data:image/png;base64,{}\"/>", base64::encode(&vast));
+        let after = |images: usize| drawn(&[&vast.repeat(images), "<path d=\"M0 0H8V4H0Z\"/>"].concat(), &none)[0][0];
+        assert_eq!([0, 1, 2].map(after), [0, 0, 255], "what a picture claims to be is paid for, whatever it is");
+        let masked = |depth: usize| {
+            let (size, purse) = ((1024, 1024), Purse::of(0));
+            let (tokens, ends, names, depth) = (Vec::new(), Vec::new(), Names::new(), Cell::new(depth));
+            Drawing { tokens, ends, names, size, setter: &none, depth, purse }.mask().is_some()
+        };
+        assert_eq!([1, 127, 128].map(masked), [true, true, false], "masks within masks are no more than are held");
     }
 
     #[test]

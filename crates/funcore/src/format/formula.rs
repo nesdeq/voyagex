@@ -2,6 +2,7 @@ use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use crate::format::TEXT_MOST;
 use crate::format::html::{self, Token};
 use crate::format::markdown::Style;
 
@@ -56,10 +57,13 @@ enum Node {
     Table(Vec<Node>),
 }
 
-/// The text of a formula on one line, each stretch with its style, from the tokens within its `math` element.
+/// The text of a formula on one line, each stretch with its style, from the tokens within its `math` element; nothing where they hold more than a text may.
 pub fn runs(tokens: &[Token]) -> Vec<(String, Style)> {
+    let length = |token: &Token| if let Token::Text(text) | Token::Raw(text) = token { text.len() } else { 0 };
     let mut line = Line::default();
-    line.node(&Node::Row(children(tokens, &mut 0, 0)), None);
+    if tokens.iter().map(length).sum::<usize>() <= TEXT_MOST {
+        line.node(&Node::Row(children(tokens, &mut 0, 0)), None);
+    }
     line.runs
 }
 
@@ -181,9 +185,16 @@ fn is_large(node: &Node) -> bool {
 #[derive(Default)]
 struct Line {
     runs: Vec<(String, Style)>,
+    /// Whether it stands under a bar, and so has none of its own.
+    is_barred: bool,
 }
 
 impl Line {
+    /// A line for a part of this one.
+    fn within(&self) -> Self {
+        Self { is_barred: self.is_barred, ..Self::default() }
+    }
+
     fn push(&mut self, text: &str, style: Style) {
         match self.runs.last_mut().filter(|(_, last)| *last == style) {
             Some((run, _)) => run.push_str(text),
@@ -231,20 +242,23 @@ impl Line {
                 self.push("√", style);
                 self.grouped(of, script);
             }
-            Node::Accented(base, accent) => {
-                let mut line = Self::default();
-                line.node(base, script);
-                let is_bar = BARS.contains(accent);
-                let last = line.runs.len().saturating_sub(1);
-                for (place, (text, style)) in line.runs.iter().enumerate() {
-                    let mut marked = String::new();
-                    for letter in text.chars() {
-                        marked.push(letter);
-                        marked.extend(is_bar.then_some(*accent));
-                    }
-                    marked.extend((!is_bar && place == last).then_some(*accent));
-                    self.push(&marked, *style);
+            Node::Accented(base, accent) if BARS.contains(accent) => {
+                if self.is_barred {
+                    return self.node(base, script);
                 }
+                let mut line = Self { is_barred: true, ..Self::default() };
+                line.node(base, script);
+                for (text, style) in &line.runs {
+                    self.push(&text.chars().flat_map(|letter| [letter, *accent]).collect::<String>(), *style);
+                }
+            }
+            Node::Accented(base, accent) => {
+                let mut line = self.within();
+                line.node(base, script);
+                if let Some((text, _)) = line.runs.last_mut() {
+                    text.push(*accent);
+                }
+                line.runs.iter().for_each(|(text, style)| self.push(text, *style));
             }
             Node::Table(rows) => {
                 for (place, row) in rows.iter().enumerate() {
@@ -294,7 +308,7 @@ impl Line {
 
     /// Sets a part between brackets where it is more than one thing.
     fn grouped(&mut self, node: &Node, script: Option<Style>) {
-        let mut line = Self::default();
+        let mut line = self.within();
         line.node(node, script);
         let text: String = line.runs.iter().map(|(text, _)| text.as_str()).collect();
         let is_one = !matches!(node, Node::Fraction(..)) && is_single(node, text.trim());
@@ -379,6 +393,17 @@ mod tests {
         assert_eq!(line("<mn>2</mn><mo>\u{2062}</mo><mi>N</mi>"), "2*N*");
         assert_eq!(line("<mover accent=\"true\"><mi>N</mi><mo>^</mo></mover>"), "*N\u{302}*");
         assert_eq!(line("<mover><mrow><mi>A</mi><mi>B</mi></mrow><mo>¯</mo></mover>"), "*A\u{304}B\u{304}*");
+        let over = |math: &str, signs: &[&str]| {
+            let accents: String = signs.iter().map(|sign| format!("<mo>{sign}</mo></mover>")).collect();
+            line(&["<mover>".repeat(signs.len()), math.into(), accents].concat())
+        };
+        assert_eq!(
+            over("<mi>x</mi>", &["¯", "^", "‾"]),
+            "*x\u{305}\u{302}\u{305}*",
+            "of two bars the outer one is set"
+        );
+        let root = "<msqrt><mover><mi>x</mi><mo>¯</mo></mover></msqrt>";
+        assert_eq!(over(root, &["¯"]), "√\u{304}*x\u{304}*", "also over what stands under a root");
         assert_eq!(line("<munder><mi>x</mi><mo>⏟</mo></munder>"), "*x*", "a brace is left out");
         let cases = "<mo>{</mo><mtable><mtr><mtd><mn>1</mn></mtd><mtd><mtext>if so</mtext></mtd></mtr><mtr><mtd><mn>0</mn></mtd></mtr></mtable>";
         assert_eq!(line(cases), "{1 if so; 0");
@@ -392,11 +417,13 @@ mod tests {
     }
 
     #[test]
-    fn what_lies_too_deep_is_left_out() {
+    fn what_lies_too_deep_or_is_too_long_is_left_out() {
         let nested = |depth: usize| {
             let (open, close) = ("<mrow>".repeat(depth), "</mrow>".repeat(depth));
             line(&[&open, "<mi>x</mi>", &close, "<mn>1</mn>"].concat())
         };
         assert_eq!((nested(html::DEEPEST), nested(2 * html::DEEPEST)), ("*x*1".into(), "1".into()));
+        let name = |length: usize| line(&["<mi>", &"x".repeat(length), "</mi><mn>1</mn>"].concat()).len();
+        assert_eq!((name(TEXT_MOST - 1), name(TEXT_MOST)), (TEXT_MOST, 0), "nor is what is longer than a text may be");
     }
 }

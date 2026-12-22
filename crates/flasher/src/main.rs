@@ -85,11 +85,7 @@ fn run(arguments: &[String]) -> io::Result<ExitCode> {
         [command, words @ ..] if command == "sh" && !words.is_empty() => {
             let answer = Port::open()?.ask(&Request::Shell(&words.join(" ")))?;
             answer.printed.iter().for_each(|line| println!("{line}"));
-            Ok(match answer.verdict {
-                Verdict::Taken => ExitCode::SUCCESS,
-                Verdict::Failed(Some(status)) => ExitCode::from(u8::try_from(status).unwrap_or(u8::MAX)),
-                Verdict::Failed(None) | Verdict::Refused => ExitCode::FAILURE,
-            })
+            Ok(code(answer.verdict))
         }
         [command, local, remote] if command == "push" => {
             push::push(&mut Port::open()?, Path::new(local), remote).map(|()| ExitCode::SUCCESS)
@@ -125,10 +121,7 @@ fn run(arguments: &[String]) -> io::Result<ExitCode> {
             let line = words.join(" ");
             match Request::parse(&line) {
                 Some(Request::End(ending)) => end(&mut Port::open()?, ending),
-                Some(request @ (Request::Input(_) | Request::Fetch)) => {
-                    let answer = Port::open()?.ask(&request)?;
-                    Ok(if answer.verdict == Verdict::Taken { ExitCode::SUCCESS } else { ExitCode::FAILURE })
-                }
+                Some(request @ (Request::Input(_) | Request::Fetch)) => Ok(code(Port::open()?.ask(&request)?.verdict)),
                 _ => usage(),
             }
         }
@@ -140,13 +133,22 @@ fn usage() -> io::Result<ExitCode> {
     Ok(ExitCode::FAILURE)
 }
 
+/// What `vx` exits with on the console's verdict: with a shell command's own status where that failed.
+fn code(verdict: Verdict) -> ExitCode {
+    match verdict {
+        Verdict::Taken => ExitCode::SUCCESS,
+        Verdict::Failed(Some(status)) => ExitCode::from(u8::try_from(status).unwrap_or(u8::MAX)),
+        Verdict::Failed(None) | Verdict::Refused => ExitCode::FAILURE,
+    }
+}
+
 /// Asks the console to end the session, and after a restart waits for the new one.
 fn end(port: &mut Port, ending: Ending) -> io::Result<ExitCode> {
     let answer = port.ask(&Request::End(ending))?;
     if answer.verdict == Verdict::Taken && ending == Ending::Restart {
         port.wait_ready()?;
     }
-    Ok(if answer.verdict == Verdict::Taken { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+    Ok(code(answer.verdict))
 }
 
 /// Reads the Kindle's framebuffer and writes what it shows as a PNG file.

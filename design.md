@@ -53,7 +53,7 @@ One fetch, in order, one request at a time:
 4. For each article the library does not hold: fetch its page, extract it, fetch its pictures, write them as the panel shows them ([Network](#network)) and the lead image also as it came, write the article ([Library](#library)), tell the interface.
 5. Wi-Fi down, once nothing else is asked of the network: unload the module.
 
-A request that never reached its server, the connection having failed before the request was sent whole, is sent once more: the first request after joining a network fails that way now and then. Any other request that fails is logged with its cause and leaves its article or feed for the next edition. A page that answers without an article in it (a video's, a piece behind a paywall) is remembered and not asked for again. A first fetch takes everything the feeds list.
+A request that never reached its server, the connection having failed before the request was sent whole, is sent once more: the first request after joining a network fails that way now and then. Any other request that fails is logged with its cause and leaves its article or feed for the next edition. So does an article whose files cannot be written, as on a full userstore; it ends the fetch, and the menu says why. A page that answers without an article in it (a video's, a piece behind a paywall) is remembered and not asked for again. A first fetch takes everything the feeds list.
 
 *Measured on the Kindle:* the first fetch took the feeds' 245 items (200 of them n+1's), kept 213 articles with their images in 11 minutes and 362 MB, and peaked at 134 MB of memory; 32 pages held no article. A fetch that finds nothing new is one request a feed, and the three feeds that send an `ETag` answer it with 304. The alarm wakes the Kindle in the second before its time; it fetches under the sleep screen and suspends again.
 
@@ -138,7 +138,7 @@ The schema, one object:
 | `matters` | why it matters, in two sentences |
 | `quotes` | two or three passages, word for word |
 
-The prompt asks for an analyst's brief for a reader who may not read the piece: plain declarative sentences, no praise, nothing that is not in the text. funcore drops a quote that does not occur in the article's text letter for letter, and writes the brief as Markdown with the model, the effort and the token counts of `usage` in its last line. OpenAI has 600 s to begin its answer, the time after which its own clients give a request up. A request that fails shows its cause on the brief's page with `Try again`: no key, no network, no answer, the HTTP status with the API's message, an answer cut by the limit, a refusal. A request that ends under the sleep screen lets the Kindle suspend; the wake shows the article, or why its brief is not there.
+The prompt asks for an analyst's brief for a reader who may not read the piece: plain declarative sentences, no praise, nothing that is not in the text. funcore drops a quote that does not occur in the article's text letter for letter, and writes the brief as Markdown with the model, the effort and the token counts of `usage` in its last line. OpenAI has 600 s to begin its answer, the time after which its own clients give a request up. A request that fails shows its cause on the brief's page with `Try again`: no key, no network, no answer, the HTTP status with the API's message, an answer cut by the limit, a refusal, a file that could not be written. A request that ends under the sleep screen lets the Kindle suspend; the wake shows the article, or why its brief is not there.
 
 *Measured on the Kindle:* the brief of a piece of 400 words is on the panel about 26 s after the tap, Wi-Fi up and down included; the brief of one of 915 words took 1425 tokens in and 689 out, 158 of them thinking, and fills five pages.
 
@@ -276,7 +276,7 @@ The faces are open-licensed fonts fetched by `scripts/fetchfonts.sh` from their 
 - **Raised and lowered text** is set at 70 % of the text's size, 0.36 em over and 0.21 em under the line: the values of STIX Two Math's own `MATH` table. Classic Mac sets it at the size of its labels.
 - **Spacing.** A line of chrome is as high as five quarters of its em, for every face alike: the faces' own measures range from 0.74 to 1.18 em for the same letters. The lines of an article in a list stand closer, those of its title 2 px further apart than its letters are high.
 - **Lines.** Justified themes break paragraphs by total fit (Knuth and Plass, with plain TeX's penalties and tolerance, but no greatest badness, so that of very loose lines the least loose is taken) with Liang's hyphenation from the TeX patterns for American English in `hyphen/`, fetched by `scripts/fetchhyphen.sh`; ragged themes break first-fit without hyphens. A drop capital stands two lines high.
-- **Pages.** An article is laid out for the look and size when it opens, into pages of whole lines, with no heading as a page's last line. The lines fill a page from its top to its foot: it holds as many as the look's leading gives room for, to the nearest line, and they share what that leaves or lacks, at most half a line among all of them. Every line of text stands on one of these lines, which are the same on every page. The first page's text begins on one under its head. Between two paragraphs a look either leaves no line free and sets the first line in (Book, Newspaper, Art Deco) or leaves one free (Terminal, Classic Mac, Swiss, Comic). Over and under a quote and a list one line is free, and what follows fixed lines or a picture begins on the next line. Where the picture and the headline leave the first page no room for a line, or for the two beside a drop capital, the text begins on the second. *Measured:* opening an article of 10000 words takes 0.45 s of processor time on the Kindle; one with its lead picture is on the panel 1.0 s after the tap, a paper of 10573 words with its figures 1.2 s, a turned page 0.8 to 0.9 s after.
+- **Pages.** An article is laid out for the look and size when it opens, into pages of whole lines, with no heading as a page's last line. The lines fill a page from its top to its foot: it holds as many as the look's leading gives room for, to the nearest line, and they share what that leaves or lacks, at most half a line among all of them. Every line of text stands on one of these lines, which are the same on every page. The first page's text begins on one under its head. Between two paragraphs a look either leaves no line free and sets the first line in (Book, Newspaper, Art Deco) or leaves one free (Terminal, Classic Mac, Swiss, Comic). Over and under a quote and a list one line is free, and what follows fixed lines or a picture begins on the next line. Where the picture and the headline leave the first page no room for a line, or for the two beside a drop capital, the text begins on the second. *Measured on the Kindle:* an article of 10000 words with its lead picture takes 0.26 s of processor time to open and is on the panel within 1.0 s of the tap, a paper of 10573 words with its figures within 1.2 s, a turned page after 0.8 to 0.9 s.
 - **Characters.** Latin with its accents, Vietnamese's too, Greek, the typographic punctuation, raised and lowered figures, arrows, the signs of formulas, box lines and blocks, each where the face has it; Latin and the punctuation are kerned. A sign the face lacks is taken from STIX Two Math at the same size; a character that has none either shows as a box. A page that is not UTF-8 is read as Windows-1252, as old pages are written.
 
 ## The panel
@@ -306,10 +306,10 @@ Wi-Fi comes up with the first thing that is asked of the network (a fetch, a bri
 
 - **Order:** one request at a time, and what was asked for last goes first (`job::Errands`): a tap waits for the request that is out and no more, then what ran before goes on. A fetch gives way to everything else, the edition also to an archive's list and text. A scan and the joining of a network have Wi-Fi to themselves; what they interrupt joins again after them. Without a network in reach everything that waits for one is told so.
 - **TLS:** rustls with the pure-Rust `rustls-rustcrypto` provider and the `webpki-roots` trust anchors, so that the build still needs no C toolchain. *Measured on the Kindle:* Wi-Fi up, the clock, ten requests over TLS and Wi-Fi down take about 9 s; an article's page and image, fetched, decoded and written, 2.7 s.
-- **HTTP:** funcore builds requests and reads responses (status, headers, chunked bodies, redirects); impshell owns the socket and the TLS session. HTTP/1.1, one connection per request. An address is followed through at most 5 redirects, and a server that neither takes nor sends anything for 30 s, or sends 32 MiB or what unpacks to more, is given up. An address a digest or an archive gives as `http` is asked for over HTTPS, but for those of textfiles.com, which answers on port 80 alone (*checked* 2026-12-16).
+- **HTTP:** funcore builds requests and reads responses (status, headers, chunked bodies, redirects); impshell owns the socket and the TLS session. HTTP/1.1, one connection per request. An address is followed through at most 5 redirects, and a server that neither takes nor sends anything for 30 s, whose answer is not whole 600 s after its time to begin, or that sends 32 MiB or what unpacks to more, is given up. An address a digest or an archive gives as `http` is asked for over HTTPS, but for those of textfiles.com, which answers on port 80 alone (*checked* 2026-12-16).
 - **Names:** the C library's resolver, by the address DHCP wrote.
-- **Bodies:** funcore's own inflate for gzip bodies and PNG, its own JPEG decoder (baseline and progressive, the gray alone), PNG decoder (every colour type and depth, interlaced or not) and WebP decoder (the lossy kind, RFC 6386, the gray alone), its own readers of RSS, HTML with MathML, JSON and plain text, and its own drawing of SVG as papers have it: paths, rectangles, clips, masks, pictures, named parts, words.
-- **Pictures:** a lead image is decoded once, when it is fetched: a JPEG at the smallest of an eighth, a quarter, a half or the whole of its size that is as wide as the panel, then scaled to the panel's width by the mean of the samples each pixel covers, and kept as a gray PNG beside the file it came from. An image of another kind is not kept, nor one of which a decoder would hold more than 128 MiB; *seen:* of the first 239 articles two had one, both lossy WebP, one of them under a `.jpg` address. An article's first page scales the kept picture to its column, or to what the page leaves above the headline, and takes it to the panel's 16 grays by Bayer's ordered dither of 8 by 8. The pictures within a text are treated alike.
+- **Bodies:** funcore's own inflate for gzip bodies and PNG, its own JPEG decoder (baseline and progressive, the gray alone), PNG decoder (every colour type and depth, interlaced or not) and WebP decoder (the lossy kind, RFC 6386, the gray alone), its own readers of RSS, HTML with MathML, JSON and plain text, and its own drawing of SVG as papers have it: paths, rectangles, clips, masks, pictures, named parts, words. A drawing may ask for a hundred times the bytes of its file and at least 8 MiB, the limits of expat, 16 painted pixels counted as a byte; what goes beyond is left out. A page that comes to 32 MiB once it is decoded, or to more than 2 Mi tags and texts, is read as holding nothing, as is an article, a file of plain text or a list of more than 4 MiB; a table, a program, a formula or a drawing's label that takes more is left out of its paper. A field of the front matter, the index or a list is cut at 8000 bytes, and a longer address is none.
+- **Pictures:** a lead image is decoded once, when it is fetched: a JPEG at the smallest of an eighth, a quarter, a half or the whole of its size that is as wide as the panel, then scaled to the panel's width by the mean of the samples each pixel covers, and kept as a gray PNG beside the file it came from. An image of another kind is not kept, nor one of which a decoder would hold more than 128 MiB; *seen:* of the first 239 articles two had one, both lossy WebP, one of them under a `.jpg` address. An article's first page scales the kept picture to its column, or to what the page leaves above the headline, and takes it to the panel's 16 grays by Bayer's ordered dither of 8 by 8. The pictures within a text are treated alike, and no further one is asked for once they come to 128 MiB.
 
 ## Power and time
 
@@ -317,28 +317,6 @@ Wi-Fi comes up with the first thing that is asked of the network (a fetch, a bri
 - The Kindle suspends when it sleeps; nothing runs between a sleep and a wake but the alarm for the next edition.
 - Below 4 % or 3460 mV, the limits of Amazon's boot, and off the cable, voyagex shows a low-battery picture and powers off. It looks at the battery at start, at each wake and after each input.
 - The clocks hold UTC. Local time follows a POSIX TZ rule in `state/settings` (`CET-1CEST,M3.5.0,M10.5.0/3` for Central Europe), which `vx clock` reads from the computer's zone file and stores while it sets the Kindle's clocks.
-
-## Console and vx
-
-The console gains the requests the app answers itself; each is a `Request` variant with its line in funcore.
-
-| Request | Does |
-|---|---|
-| `fetch` | starts an edition's fetch |
-| `tap X Y`, `swipe X1 Y1 X2 Y2`, `key next\|previous\|power` | feeds the interface an input, as the panel or a key would |
-
-| Command | Does |
-|---|---|
-| `vx shot FILE.png` | reads the framebuffer and writes it as a PNG |
-| `vx tap`, `vx swipe`, `vx key`, `vx fetch` | send the requests above |
-| `vx wifi add SSID`, `vx wifi list`, `vx wifi forget SSID` | edit `secrets/networks` |
-| `vx key openai` | asks for the API key and stores it |
-| `vx clock` | sets the Kindle's clocks and time zone rule to the computer's |
-| `vx fonts` | bakes the strikes from the fetched fonts |
-| `vx export DIR` | copies the library to the computer |
-| `vx flash` | as now, and makes the Kindle's `fonts/` and `hyphen/` hold the computer's files and no others |
-
-`vx shot` with the input requests lets a change to the interface be driven and looked at from the computer.
 
 ## Code
 
@@ -358,23 +336,11 @@ funcore's modules stand in layers, each importing only lower ones:
 | `ui` | `look` and `themes/`, `elements`, `screens/`, `keyboard`, `pages` (the pages of rows: the front page, the archives' lists, the articles to be managed, the settings, what their rows ask for, and their state), `notice` (a few lines alone on the screen), `rest` (when the Kindle sleeps and what ends that), `jobs` (what was asked of the network and how it ended), `view` (composition) |
 | `console` | the lines of the serial console |
 
-The interface and each piece of work on the network are state machines in funcore that return their next step as an enum (`work::Step`: join, scan, sync the clock, get this URL, post this body, write this file, leave); impshell does the step and hands back its outcome. The interface asks for a `job::Job` (a fetch, a brief, a scan, a join, the models), which names the files its work begins with and makes that `work::Work`. `job::Errands` holds all that was asked for, chooses whose step is next and sends an unsent request once more. The interface is told `Told` when something came into the library, `Worked` when a job is over, and `Quiet` when nothing is left to do and Wi-Fi is down; only then may the Kindle suspend.
+The interface and each piece of work on the network are state machines in funcore that return their next step as an enum (`work::Step`: join, scan, sync the clock, get this URL, post this body, write this file, keep these files, leave); impshell does the step and hands back its outcome. The interface asks for a `job::Job` (a fetch, a brief, a scan, a join, the models), which names the files its work begins with and makes that `work::Work`. `job::Errands` holds all that was asked for, chooses whose step is next and sends an unsent request once more. The interface is told `Told` when something came into the library, `Worked` when a job is over, and `Quiet` when nothing is left to do and Wi-Fi is down; only then may the Kindle suspend.
 
 impshell: `sys`; `display`, `input`, `power` (suspend, alarm, battery, frontlight, governor), `storage`; `wifi`, `net` (sockets, TLS); `console`; `app` (the main loop and its threads); `main`. Threads: the main loop with the interface; one per input device; the console; one worker that does all work on the network, so that the interface never waits for it.
 
 Tests: every funcore module below `ui` has host tests of its formats, decisions and state machines; each extractor has a fixture page reduced to the source's structure, with no article's text in it; the picture decoders read files written by `scripts/testpictures.py`, each beside the gray another decoder or the script's own arithmetic gives it; impshell's console is tested over a pair of sockets. The interface is checked by rendering screens to PNG on the host (`cargo run -p voyagex-funcore --example shot`) and on the device with `vx shot`.
-
-## Build order
-
-Each step ends in something the device shows or does.
-
-1. `gfx`, strikes and `vx fonts`, `vx shot`: text in every face on the panel, seen from the computer.
-2. `touch`, the input requests, `power`: taps and swipes logged, sleep and wake by the power key and by an alarm.
-3. `breaks`, `hyphen`, `pages`, the looks, front page and article over fixture articles in `library/`: the reader, offline, in every theme.
-4. Wi-Fi, TLS, HTTP, SNTP, `vx wifi`, `vx clock`: a feed fetched on the device.
-5. `rss`, `html`, the extractors, `jpeg`, `png`, `edition`: a real edition, at 06:30 and on request.
-6. `json`, `brief`, `vx key`: briefs.
-7. The menu, the settings, the keyboard and `Join another`, `vx export`.
 
 ## To verify first
 

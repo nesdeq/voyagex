@@ -6,9 +6,9 @@ use core::ops::Range;
 
 use super::{Extract, Figure, Writer, is_among, is_void};
 use crate::base::{text, time};
-use crate::format::formula;
 use crate::format::html::{self, Token};
 use crate::format::markdown::{self, Kind, Style};
+use crate::format::{TEXT_MOST, formula};
 
 /// The class of the element that holds a paper in a page that LaTeXML wrote, as arXiv's are.
 const DOCUMENT: &str = "ltx_document";
@@ -334,6 +334,7 @@ impl<'a> Paper<'a> {
         let next = core::mem::replace(&mut self.at, range.start);
         let (outer, mut mark) = (core::mem::take(&mut self.writer), String::new());
         self.writer.begin(Kind::Paragraph);
+        self.depth += 1;
         while self.at < range.end {
             let token = self.tokens[self.at];
             self.at += 1;
@@ -349,6 +350,7 @@ impl<'a> Paper<'a> {
                 _ => {}
             }
         }
+        self.depth -= 1;
         let note = core::mem::replace(&mut self.writer, outer).finish();
         self.at = next;
         self.formula(&[(mark.clone(), Style::Raised)]);
@@ -442,7 +444,8 @@ impl<'a> Paper<'a> {
                         _ => None,
                     });
                     let em = em * smaller.unwrap_or(100.0) / 100.0;
-                    let words = part.lines(text).join("\n").replace('&', "&amp;").replace('<', "&lt;");
+                    let words = Some(part.lines(text).join("\n")).filter(|words| words.len() <= TEXT_MOST);
+                    let words = words.unwrap_or_default().replace('&', "&amp;").replace('<', "&lt;");
                     file += &format!("<{name} {sides} font-size=\"{em}\" {attributes}>{words}</{name}>");
                 }
                 Token::Open { name, attributes } => file += &format!("<{name} {attributes}>"),
@@ -466,8 +469,8 @@ impl<'a> Paper<'a> {
             }
         }
         let text = part.writer.finish();
-        let lines = text.lines().filter(|line| !line.is_empty() && markdown::picture(line).is_none());
-        lines.collect::<Vec<_>>().join(" ")
+        let lines = markdown::lines(&text).filter(|(line, picture)| !line.is_empty() && picture.is_none());
+        lines.map(|(line, _)| line).collect::<Vec<_>>().join(" ")
     }
 
     /// The text of a stretch of tokens in the lines it is set in.
@@ -482,12 +485,13 @@ impl<'a> Paper<'a> {
         lines.filter(|line| !line.is_empty()).collect()
     }
 
-    /// Sets a table in columns, under the pictures that stand in it.
+    /// Sets a table in columns, under the pictures that stand in it; one that takes more than a text may still hold is left out.
     fn table(&mut self, name: &str) {
         let range = self.pass(name);
         let next = core::mem::replace(&mut self.at, range.start);
-        let mut grid: Vec<Vec<String>> = Vec::new();
-        while self.at < range.end {
+        let room = self.writer.room();
+        let (mut grid, mut held): (Vec<Vec<String>>, usize) = (Vec::new(), 0);
+        while self.at < range.end && held <= room {
             let token = self.tokens[self.at];
             self.at += 1;
             let Token::Open { name, attributes } = token else { continue };
@@ -499,24 +503,28 @@ impl<'a> Paper<'a> {
                 let text = self.words(cell);
                 let across = html::attribute(attributes, "colspan").and_then(|count| count.parse().ok()).unwrap_or(1);
                 if let Some(row) = grid.last_mut() {
-                    row.push(text);
+                    let cells = [text].into_iter().chain((1..across).map(|_| String::new()));
                     // No more columns than the panel has are shown, whatever a page asks for.
-                    row.extend((1..across.min(COLUMNS)).map(|_| String::new()));
+                    for cell in cells.take(COLUMNS - row.len()) {
+                        held += cell.len() + 1;
+                        row.push(cell);
+                    }
                 }
             }
         }
         self.at = next;
-        if grid.iter().flatten().any(|cell| !cell.is_empty()) {
-            self.whole(Kind::Fixed, columns(&grid));
+        let table = if held > room { String::new() } else { columns(&grid, room) };
+        if !table.is_empty() {
+            self.whole(Kind::Fixed, table);
         }
     }
 
-    /// Keeps a program in its lines.
+    /// Keeps a program in its lines; one that takes more than a text may still hold is left out.
     fn listing(&mut self, name: &str) {
         let range = self.pass(name);
         let next = core::mem::replace(&mut self.at, range.start);
-        let mut lines = Vec::new();
-        while self.at < range.end {
+        let (room, mut lines) = (self.writer.room(), String::new());
+        while self.at < range.end && lines.len() <= room {
             let token = self.tokens[self.at];
             self.at += 1;
             let Token::Open { name, attributes } = token else { continue };
@@ -536,11 +544,11 @@ impl<'a> Paper<'a> {
                         _ => {}
                     }
                 }
-                lines.push(text);
+                lines += &[&text, "\n"].concat();
             }
         }
         self.at = next;
-        self.whole(Kind::Fixed, lines.join("\n"));
+        self.whole(Kind::Fixed, if lines.len() > room { String::new() } else { lines });
     }
 }
 
@@ -585,19 +593,19 @@ fn is_second(attributes: &str) -> bool {
     html::has_class(attributes, |class| SECOND.contains(&class))
 }
 
-/// A table's rows as lines of columns, the widest columns broken into lines where all of them are wider than the panel.
-fn columns(grid: &[Vec<String>]) -> String {
+/// A table's rows as lines of columns, the widest columns broken into lines where all of them are wider than the panel; nothing where that takes more than so many bytes.
+fn columns(grid: &[Vec<String>], most: usize) -> String {
     let count = grid.iter().map(Vec::len).max().unwrap_or(0);
     let wide = |text: &str| text.chars().count();
     let mut widths = vec![0; count];
     for (place, cell) in grid.iter().flat_map(|row| row.iter().enumerate()) {
-        widths[place] = widths[place].max(wide(cell));
+        widths[place] = widths[place].max(wide(cell)).min(COLUMNS);
     }
     while widths.iter().sum::<usize>() + BETWEEN.len() * count.saturating_sub(1) > COLUMNS {
         let Some(widest) = widths.iter_mut().max().filter(|width| **width > 1) else { break };
         *widest -= 1;
     }
-    let mut lines: Vec<String> = Vec::new();
+    let mut table = String::new();
     for row in grid {
         let cells: Vec<Vec<String>> = row.iter().zip(&widths).map(|(cell, width)| broken(cell, *width)).collect();
         for at in 0..cells.iter().map(Vec::len).max().unwrap_or(0) {
@@ -607,10 +615,13 @@ fn columns(grid: &[Vec<String>]) -> String {
                 line += part;
                 line.extend((wide(part)..width + BETWEEN.len()).map(|_| ' '));
             }
-            lines.push(line.trim_end().into());
+            table += &[line.trim_end(), "\n"].concat();
+            if table.len() > most {
+                return String::new();
+            }
         }
     }
-    lines.join("\n")
+    table
 }
 
 /// A cell's text in lines no wider than its column, broken between words, and within one that is wider.
@@ -730,7 +741,7 @@ mod tests {
     #[test]
     fn wide_tables_are_broken_into_the_panels_columns() {
         let long = "word ".repeat(30);
-        let table = columns(&[vec!["Name".into(), long.clone(), "End".into()]]);
+        let table = columns(&[vec!["Name".into(), long.clone(), "End".into()]], TEXT_MOST);
         assert!(table.lines().count() > 1 && table.lines().all(|line| line.chars().count() <= COLUMNS), "{table}");
         assert!(table.starts_with("Name  word") && table.lines().next().is_some_and(|line| line.ends_with("End")));
         assert_eq!(broken("abcdef gh", 4), ["abcd", "ef", "gh"], "a word wider than its column is cut");
@@ -740,12 +751,51 @@ mod tests {
     fn hostile_pages_end() {
         let text = "<p class=\"ltx_p\">One.</p>";
         let boxes = "<svg><foreignObject>";
-        for open in ["<span>", "<section>", boxes, &["<p>", boxes].concat(), "<td class=\"ltx_tabular ltx_td\">"] {
+        let note = "<span class=\"ltx_note\">";
+        for open in ["<span>", "<section>", boxes, &["<p>", boxes].concat(), "<td class=\"ltx_tabular ltx_td\">", note]
+        {
             let deep = open.repeat(2 * html::DEEPEST);
             assert!(read(&[text, &deep, text].concat()).markdown.starts_with("One.\n"), "{open}");
         }
-        let cell = "<table class=\"ltx_tabular\"><tr class=\"ltx_tr\"><td class=\"ltx_td\" colspan=\"4000000000\">1</td></tr></table>";
-        assert_eq!(read(cell).markdown, "```\n1\n```\n", "a cell across more columns than there are");
+        let row = |cells: &str| {
+            read(&format!("<table class=\"ltx_tabular\"><tr class=\"ltx_tr\">{cells}</tr></table>")).markdown
+        };
+        let across = row("<td class=\"ltx_td\" colspan=\"4000000000\">1</td>");
+        assert_eq!(across, "```\n1\n```\n", "a cell across more columns than there are");
+        let many = row(&"<td class=\"ltx_td\">1</td>".repeat(100_000));
+        assert_eq!(many.matches('1').count(), COLUMNS, "more cells than there are columns");
+        let long = row(&["<td class=\"ltx_td\">", &"1".repeat(100_000), "</td>"].concat());
+        assert_eq!(long.lines().count(), 2 + 100_000 / COLUMNS, "a word of more letters");
+    }
+
+    #[test]
+    fn what_takes_more_than_a_text_may_hold_is_left_out() {
+        let table = |rows: &str| format!("<p class=\"ltx_p\">One.</p><table class=\"ltx_tabular\">{rows}</table>");
+        let narrow = "<td class=\"ltx_td\">1</td>".repeat(26);
+        let padded = |letters: usize| {
+            table(&format!("<tr class=\"ltx_tr\">{narrow}<td class=\"ltx_td\">{}</td></tr>", "1".repeat(letters)))
+        };
+        // Two letters of the long cell are left to a line of 80 columns.
+        let lines = |letters: usize| letters / 2 * (COLUMNS + 1);
+        let fitting = 2 * TEXT_MOST / (COLUMNS + 1) - 2;
+        let paper = read(&[padded(fitting), padded(2), padded(fitting)].concat()).markdown;
+        assert_eq!(paper.matches("```").count(), 2, "neither one beside others nor one by itself goes over it");
+        assert!((lines(fitting)..TEXT_MOST).contains(&paper.len()), "{}", paper.len());
+        let across = "<tr class=\"ltx_tr\"><td class=\"ltx_td\" colspan=\"80\">1</td></tr>";
+        assert_eq!(read(&table(&across.repeat(1 + TEXT_MOST / COLUMNS))).markdown, "One.\n", "nor do empty cells");
+        let program = |letters: usize| {
+            let line = ["<p class=\"ltx_listingline\">", &"1".repeat(letters), "</p>"].concat();
+            read(&["<p class=\"ltx_p\">One.</p><div class=\"ltx_listing\">", &line, &line, "</div>"].concat()).markdown
+        };
+        assert_eq!((program(2).as_str(), program(TEXT_MOST / 2).as_str()), ("One.\n\n```\n11\n11\n```\n", "One.\n"));
+        let label = |letters: usize| {
+            let lines = ["1".repeat(letters), "1".repeat(letters)].join("<br>");
+            let drawing = format!("<svg><foreignObject>{lines}</foreignObject></svg>");
+            read(&["<p class=\"ltx_p\">One.</p>", &drawing].concat()).pictures.remove(0)
+        };
+        let Figure::Drawn(short) = label(2) else { panic!("a drawing") };
+        let Figure::Drawn(long) = label(TEXT_MOST / 2) else { panic!("a drawing") };
+        assert!(short.contains(">11\n11</") && long.contains("></foreignObject>"), "nor do a drawing's words");
     }
 
     #[test]

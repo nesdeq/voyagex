@@ -7,6 +7,8 @@ use crate::domain::archive::{BY, Line, is_readable};
 use crate::format::html::{self, Token};
 use crate::net::http::Url;
 
+/// What the pages around the lists end with.
+const PAGE: &str = ".html";
 /// The elements that begin a row of a list, or end it.
 const ROWS: [&str; 2] = ["tr", "table"];
 /// The names of those who wrote a text have no more words than this.
@@ -23,9 +25,9 @@ struct Told {
     slanted: String,
 }
 
-/// A row of a list on its way into a line: the link's address as written, its text, and what is said beside it.
+/// A row of a list on its way into a line: where its link leads, the link's text, and what is said beside it.
 struct Entry {
-    href: String,
+    url: Url,
     label: String,
     told: Told,
 }
@@ -45,9 +47,10 @@ pub fn lines(at: &Url, page: &str) -> Vec<Line> {
                 } else if is("i") {
                     slanted += 1;
                 } else if is("a") {
-                    let href = html::attribute(attributes, "href").filter(|href| is_listed(href));
-                    (is_open, in_link) = (href.is_some(), href.is_some());
-                    entries.extend(href.map(|href| Entry { href, label: String::new(), told: Told::default() }));
+                    let href = html::attribute(attributes, "href").filter(|href| is_beside(href));
+                    let url = href.and_then(|href| at.join(&href)).filter(is_listed);
+                    (is_open, in_link) = (url.is_some(), url.is_some());
+                    entries.extend(url.map(|url| Entry { url, label: String::new(), told: Told::default() }));
                 }
             }
             Token::Close(name) => {
@@ -91,17 +94,21 @@ pub fn lines(at: &Url, page: &str) -> Vec<Line> {
             _ => {}
         }
     }
-    entries.into_iter().filter_map(|entry| line(at, entry)).collect()
+    entries.into_iter().map(line).collect()
 }
 
-/// Whether a link of a list leads further into the archive: not to the list itself, another site, the top of another section, a picture or a packed file.
-fn is_listed(href: &str) -> bool {
-    !href.trim().is_empty() && !href.contains(':') && !href.starts_with(['/', '#', '.']) && is_readable(href)
+/// Whether a link of a list leads further into the archive: not to the list itself, another site or the top of another section.
+fn is_beside(href: &str) -> bool {
+    !href.trim().is_empty() && !href.contains(':') && !href.starts_with(['/', '#', '.'])
 }
 
-fn line(at: &Url, entry: Entry) -> Option<Line> {
-    let Entry { href, label, told } = entry;
-    let url = at.join(&href)?;
+/// Whether an address is a further list's or a text's: not that of a page around the lists, a picture or a packed file.
+fn is_listed(url: &Url) -> bool {
+    !url.pathname().to_ascii_lowercase().ends_with(PAGE) && is_readable(url)
+}
+
+fn line(entry: Entry) -> Line {
+    let Entry { url, label, told } = entry;
     let Some(size) = told.size else {
         // A section's own name is its link's, a directory's within it what is said of it.
         let (title, said) = match told.bold.is_empty() {
@@ -109,7 +116,7 @@ fn line(at: &Url, entry: Entry) -> Option<Line> {
             false => (told.bold, told.slanted),
         };
         let url = if url.path.ends_with('/') { url.to_string() } else { format!("{url}/") };
-        return Some(Line { title, said, url, is_shelf: true, ..Line::default() });
+        return Line { title, said, url, is_shelf: true, ..Line::default() };
     };
     let mut title = if told.bold.is_empty() { told.plain } else { told.bold };
     let (mut published, mut said) = (String::new(), told.slanted);
@@ -133,7 +140,7 @@ fn line(at: &Url, entry: Entry) -> Option<Line> {
     });
     let (mut title, author) = author.unwrap_or((title, String::new()));
     part(&mut title);
-    Some(Line {
+    Line {
         title: if title.is_empty() { label } else { title },
         author,
         url: url.to_string(),
@@ -141,7 +148,7 @@ fn line(at: &Url, entry: Entry) -> Option<Line> {
         length: length(size / WORD_BYTES),
         said,
         ..Line::default()
-    })
+    }
 }
 
 /// About how many words a text has, to the tens below a thousand and to the hundreds above.
