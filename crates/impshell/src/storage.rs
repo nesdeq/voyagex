@@ -1,4 +1,5 @@
 use std::ffi::CString;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::{fs, io, mem};
 
@@ -27,7 +28,7 @@ pub fn text(path: &str) -> io::Result<String> {
     read(path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Writes a file in the home beside its place and moves it into it.
+/// Writes a file in the home beside its place, moves it into it, and returns once it is on the flash.
 pub fn write(path: &str, bytes: &[u8]) -> io::Result<()> {
     let (path, staged) = (home(path), home(&[path, STAGED].concat()));
     if let Some(directory) = path.parent() {
@@ -36,7 +37,11 @@ pub fn write(path: &str, bytes: &[u8]) -> io::Result<()> {
     let written = fs::write(&staged, bytes).map_err(sys::at(&staged));
     let moved = written.and_then(|()| fs::rename(&staged, &path).map_err(sys::at(&path)));
     // A full store is given back what a file that did not fit took of it.
-    moved.inspect_err(|_| drop(fs::remove_file(&staged)))
+    moved.inspect_err(|_| drop(fs::remove_file(&staged)))?;
+    for synced in [path.as_path(), Path::new(session::STORE)] {
+        File::open(synced).and_then(|file| file.sync_all()).map_err(sys::at(synced))?;
+    }
+    Ok(())
 }
 
 /// Writes files in the home, all of them or none.

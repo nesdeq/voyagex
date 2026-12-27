@@ -40,10 +40,10 @@ pub fn probed() {
     *PROBED.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
 }
 
-/// Waits until the slot has settled since it was last probed.
+/// Waits until the slot has settled since it was last probed, which may be just now where the session does not know.
 fn settle() {
     let probed = *PROBED.lock().unwrap_or_else(PoisonError::into_inner);
-    thread::sleep(probed.map_or(Duration::ZERO, |at| SETTLE.saturating_sub(at.elapsed())));
+    thread::sleep(probed.map_or(SETTLE, |at| SETTLE.saturating_sub(at.elapsed())));
 }
 
 /// Waits until a check holds, looking every `POLL`, and fails with what was waited for once the wait is over.
@@ -67,6 +67,10 @@ struct Control {
 impl Control {
     /// Loads the driver, starts the supplicant with these networks and has it tell of its events.
     fn open(networks: &[Network]) -> io::Result<Self> {
+        // A session that ended beside its work has left the supplicant running, which would refuse another.
+        if Path::new(ADDRESS).exists() {
+            leave();
+        }
         settle();
         sys::run("modprobe", &[&[MODULE], &MODULE_ARGUMENTS[..]].concat())?;
         let is_ready = || fs::read_to_string(ADDRESS).is_ok_and(|address| wpa::is_ready(&address));

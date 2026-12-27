@@ -5,6 +5,8 @@ D=/mnt/base-us/voyagex
 RUN=/var/tmp/voyagex
 SELF=/var/tmp/voyagex-start.sh
 PORT=/dev/ttyGS0
+# The loop device under the userstore, whose own sync alone ends on the flash (session::STORE in crates/funcore).
+STORE=/dev/loop/0
 
 # The shell reads from a copy in memory, so that a push of this script changes nothing under it.
 [ "$0" = "$SELF" ] || { cp "$0" "$SELF" && exec sh "$SELF"; }
@@ -58,7 +60,7 @@ tries=$(cat "$D/tries" 2>/dev/null)
 case "$tries" in "" | *[!0-9]*) tries=0 ;; esac
 tries=$((tries + 1))
 echo "$tries" >"$D/tries"
-sync
+fsync "$D/tries" "$STORE"
 
 status=$RESTART
 if [ "$tries" -gt "$TRIES" ]; then
@@ -86,6 +88,7 @@ done
 rm -f "$RUN" "$D/tries"
 [ "$status" -eq "$STOCK" ] && rm -f "$D/boot"
 sync
+fsync "$STORE"
 # The log is let go of before Amazon's shutdown unmounts the userstore.
 exec >/dev/null 2>&1
 case "$status" in

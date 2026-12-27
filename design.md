@@ -61,7 +61,7 @@ Every request, whatever asks for it, is built by `http::request` and sends `User
 
 ## Library
 
-Everything voyagex keeps lies under `voyagex/` on the userstore, as files a person can read. Each is written beside its place and renamed into it. One that the Kindle cannot read is not taken for an empty one: the settings, the index, the networks and `state/feeds` are not written over where they were not read, and a fetch, a brief or the list of models that needs such a file ends with `The storage was not read.`
+Everything voyagex keeps lies under `voyagex/` on the userstore, as files a person can read. Each is written beside its place, renamed into it and synced to the flash before anything else is done, so that a forced restart after that costs no file; the index takes about 40 ms. One that the Kindle cannot read is not taken for an empty one: the settings, the index, the networks and `state/feeds` are not written over where they were not read, and a fetch, a brief or the list of models that needs such a file ends with `The storage was not read.`
 
 | Path | Holds |
 |---|---|
@@ -298,7 +298,7 @@ A page turn is a partial update, which leaves a trace of the page before; the si
 
 voyagex drives Amazon's own tools, which are on the root filesystem: the driver module with the arguments Amazon's job gives it, `wpa_supplicant` (driver `nl80211`, as Amazon's job starts it) with a configuration written from `secrets/networks`, and `udhcpc` with `device/dhcp.sh`, which sets the address, the route and `/var/run/resolv.conf` (where `/etc/resolv.conf` points). The driver is loaded no sooner than 1 s after a suspend ended, as after an unload ([architecture.md](architecture.md), Device). It is ready once `wlan0` shows a hardware address of its own, the test of Amazon's scripts; voyagex waits 20 s for that, as they do. impshell talks to `wpa_supplicant` over its control socket: it attaches and waits up to 30 s for the event that says the link stands. For a scan it starts the supplicant without a network, asks for `SCAN` and then every 100 ms for `SCAN_RESULTS` until they list one, up to 30 s, for this supplicant has no event for a scan's end (its binary holds none); a scan takes about 6 s. funcore owns the configuration's text and the control messages. *Checked:* the Kindle joins a WPA2 network and takes a lease this way.
 
-Leaving kills `wpa_supplicant`, takes `wlan0` down, unloads the module and then waits 1 s before anything else may use the network: the unload returns while the kernel still probes the emptied slot, and the driver must not be loaded into that ([architecture.md](architecture.md), Device).
+Leaving kills `wpa_supplicant`, takes `wlan0` down, unloads the module and then waits 1 s before anything else may use the network: the unload returns while the kernel still probes the emptied slot, and the driver must not be loaded into that ([architecture.md](architecture.md), Device). A session that `restart` or a crash ends beside its work does not leave: the next one leaves in its place before it first joins or scans, where `wlan0` is there, and waits 1 s before its first load, for it does not know when the last unload was.
 
 Wi-Fi comes up with the first thing that is asked of the network (a fetch, a brief, a list or a piece of an archive, a scan, the joining of a network, the list of models) and goes down when nothing is left to do. Networks are added from the computer with `vx wifi add SSID` (the passphrase is asked for there) or on the Kindle through `Join another`: a scan, a choice, the keyboard.
 

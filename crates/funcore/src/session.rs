@@ -2,6 +2,8 @@
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The directory on the Kindle's userstore that holds the binary, its start script, its flags and its log.
 pub const HOME: &str = "/mnt/base-us/voyagex";
+/// The loop device under the userstore: a sync of a file ends in its memory, and only its own sync on the flash.
+pub const STORE: &str = "/dev/loop/0";
 /// The binary's name in `HOME`.
 pub const BINARY: &str = "voyagex";
 /// The start script's name in `HOME`.

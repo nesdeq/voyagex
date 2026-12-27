@@ -57,6 +57,8 @@ Storage, eMMC `mmcblk0`:
 
 `/var` and `/tmp` are one 64 MB tmpfs; binaries run from it.
 
+A sync of a file on the userstore, or one `sync`, ends in the page cache of `mmcblk0p4` behind the loop device: the kernel's FAT driver sends no flush, and the loop device writes through that cache. A sync of `/dev/loop/0` itself sends one. *Measured* by the sectors written to `mmcblk0p4`: none after `fsync FILE`, a rename and `sync`, all after `fsync /dev/loop/0`. So whatever is to outlast a forced restart is synced as a file and then as `session::STORE`.
+
 Waveform modes the driver takes in `waveform_mode` (it maps each to the panel's waveform file): `INIT` 0, `DU` 1, `GC16` 2, `GC16_FAST` 3, `A2` 4, `GL16` 5, `GL16_FAST` 6, `DU4` 7, `REAGL` 8, `REAGLD` 9, `GL4` 10, `GL16_INV` 11, `AUTO` 257. `update_mode` is 0 for partial, 1 for full. A partial `GC16` update is driven as `GL16` on this SoC.
 
 ## Boot
@@ -166,7 +168,7 @@ The strikes are built once and after a change to a look's faces or sizes: `scrip
 | `vx restart`, `reboot`, `poweroff`, `stock` | ends the session that way; a reboot answers on the console again after about 25 s |
 | `vx install DRIVE` | copies the binary, `start.sh`, the job, the flag and the hook's installer to the Kindle's USB drive |
 
-A push sends the file as base64 in `sh` requests to a `.new` file beside its place, compares `cksum` and size, and moves it into place. A pushed `start.sh` takes effect at the next boot, since the running one reads from a copy in memory.
+A push sends the file as base64 in `sh` requests to a `.new` file beside its place, compares `cksum` and size, moves it into place and syncs it to the flash. A pushed `start.sh` takes effect at the next boot, since the running one reads from a copy in memory.
 
 **First install**, once per Kindle. It needs the WatchThis jailbreak with its hotfix, which adds the search-bar command `;log runme` that runs `RUNME.sh` from the drive as root.
 

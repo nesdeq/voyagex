@@ -3,6 +3,7 @@ use std::{fs, io};
 
 use voyagex_funcore::codec::base64;
 use voyagex_funcore::codec::checksum::cksum;
+use voyagex_funcore::session;
 
 use crate::port::Port;
 
@@ -14,7 +15,7 @@ pub fn push(port: &mut Port, local: &Path, remote: &str) -> io::Result<()> {
     write(port, &fs::read(local)?, remote)
 }
 
-/// Writes bytes to a path on the Kindle: beside the place, checked there, then moved into it; the path's directory is made.
+/// Writes bytes to a path on the Kindle: beside the place, checked there, then moved into it and synced; the path's directory is made.
 pub fn write(port: &mut Port, bytes: &[u8], remote: &str) -> io::Result<()> {
     let (place, staged) = (word(remote), word(&format!("{remote}.new")));
     port.shell(&format!("mkdir -p \"$(dirname {place})\" && : > {staged}"))?;
@@ -25,7 +26,7 @@ pub fn write(port: &mut Port, bytes: &[u8], remote: &str) -> io::Result<()> {
     if sum != [sum_line(bytes)] {
         return Err(io::Error::other(format!("{remote}: arrived as {sum:?}")));
     }
-    port.shell(&format!("mv -f {staged} {place} && sync")).map(drop)
+    port.shell(&format!("mv -f {staged} {place} && fsync {place} {}", session::STORE)).map(drop)
 }
 
 /// The bytes of a file on the Kindle; a file that is not there has none.

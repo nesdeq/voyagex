@@ -167,6 +167,9 @@ pub mod tests {
     use std::os::unix::net::UnixStream;
     use std::process::Command;
 
+    /// Stands in for the Kindle's own tool, which this computer has not.
+    const FSYNC: &str = "fsync() { :; }; ";
+
     /// A port whose console runs what it is asked to in this computer's shell.
     pub fn local() -> Port {
         let (host, mut console) = UnixStream::pair().expect("a pair of sockets");
@@ -174,7 +177,7 @@ pub mod tests {
         thread::spawn(move || {
             for line in requests.lines().map_while(Result::ok) {
                 let Some(Request::Shell(command)) = Request::parse(&line) else { panic!("a command: {line}") };
-                let ended = Command::new("/bin/sh").args(["-c", command]).output().expect("a shell");
+                let ended = Command::new("/bin/sh").args(["-c", &[FSYNC, command].concat()]).output().expect("a shell");
                 let printed = String::from_utf8(ended.stdout).expect("text");
                 let verdict = Reply::Verdict(Verdict::of_status(ended.status.code()));
                 for reply in printed.lines().map(Reply::Output).chain([verdict]) {
