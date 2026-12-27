@@ -16,6 +16,8 @@ const ORIGINATE: usize = 24;
 const TRANSMIT: usize = 40;
 /// The seconds from 1900, where the protocol's clock begins, to 1970.
 const TO_1970: u64 = 2_208_988_800;
+/// The seconds its 32 bits count: from 2036 on they begin anew, which is told by their first bit (RFC 4330, 3).
+const ERA: u64 = 1 << 32;
 const MICROS: u64 = 1_000_000;
 
 /// The request sent at a moment of the clock as it is, in seconds since 1970 and microseconds.
@@ -36,8 +38,9 @@ pub fn parse(answer: &[u8], request: &[u8; PACKET]) -> Option<(i64, u32)> {
         && answer[STRATUM] != NO_STRATUM
         && answer[ORIGINATE..ORIGINATE + 8] == request[TRANSMIT..];
     let (seconds, fraction) = (be32(answer, TRANSMIT)?, be32(answer, TRANSMIT + 4)?);
+    let since_1900 = u64::from(seconds) + if seconds.leading_zeros() > 0 { ERA } else { 0 };
     let micros = (u64::from(fraction) * MICROS) >> 32;
-    is_answer.then(|| (u64::from(seconds).saturating_sub(TO_1970) as i64, micros as u32))
+    is_answer.then(|| (since_1900.saturating_sub(TO_1970) as i64, micros as u32))
 }
 
 #[cfg(test)]
@@ -80,5 +83,17 @@ mod tests {
         let mut other = answer(&packet, 2);
         other[0] = 0x23;
         assert_eq!(parse(&other, &packet), None, "a packet that is no server's answer");
+    }
+
+    #[test]
+    fn clock_goes_on_in_2036() {
+        // 2036-02-07 06:28:16 UTC, when the seconds since 1900 no longer fit their 32 bits.
+        const TURN: i64 = 2_085_978_496;
+        for moment in [TURN - 1, TURN, TURN + 1] {
+            let packet = request(moment, 0);
+            let mut answer = answer(&packet, 2);
+            answer.copy_within(ORIGINATE..ORIGINATE + 8, TRANSMIT);
+            assert_eq!(parse(&answer, &packet), Some((moment, 0)));
+        }
     }
 }

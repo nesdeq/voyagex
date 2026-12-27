@@ -3,6 +3,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::base::text;
 use crate::format::TOKENS_MOST;
 
 /// How deep elements are followed into one another: as deep as browsers nest them, which keeps a hostile page from the stack's end.
@@ -11,6 +12,8 @@ const COMMENT: (&str, &str) = ("<!--", "-->");
 const CDATA: (&str, &str) = ("<![CDATA[", "]]>");
 /// The elements whose content is no markup.
 const RAW: [&str; 2] = ["script", "style"];
+/// The elements that, with all that stand in them, may end in their own tag (HTML, 13.2.6.5); one of HTML does not.
+const FOREIGN: [&str; 2] = ["svg", "math"];
 /// The elements that stand within a line of text.
 const INLINE: [&str; 14] =
     ["a", "abbr", "b", "cite", "code", "em", "i", "mark", "small", "span", "strong", "sub", "sup", "u"];
@@ -79,10 +82,12 @@ pub enum Token<'a> {
     Code(&'a str),
 }
 
-/// The tags and texts of a page of HTML or XML, comments and declarations left out; a `<` that begins neither is text. A page of more than `TOKENS_MOST` has none.
+/// The tags and texts of a page of HTML or XML, comments and declarations left out; a `<` that begins neither is text, and an element of a drawing or a formula that ends in its own tag has a closing one. A page of more than `TOKENS_MOST` has none.
 pub fn tokens(page: &str) -> Vec<Token<'_>> {
     let begins = |next: char| next.is_ascii_alphabetic() || matches!(next, '/' | '!' | '?');
     let mut tokens = Vec::new();
+    // How many drawings and formulas are open.
+    let mut foreign = 0;
     let mut rest = page;
     while !rest.is_empty() && tokens.len() <= TOKENS_MOST {
         let Some((at, _)) = rest.match_indices('<').find(|(at, _)| rest[at + 1..].starts_with(begins)) else {
@@ -103,14 +108,22 @@ pub fn tokens(page: &str) -> Vec<Token<'_>> {
             let end = tag_end(rest);
             let tag = &rest[1..end];
             rest = rest.get(end + 1..).unwrap_or("");
-            if let Some(name) = tag.strip_prefix('/') {
-                tokens.push(Token::Close(name.trim()));
+            if let Some(name) = tag.strip_prefix('/').map(str::trim) {
+                foreign -= usize::from(foreign > 0 && is_among(name, &FOREIGN));
+                tokens.push(Token::Close(name));
             } else if !tag.starts_with(['!', '?']) {
-                let tag = tag.strip_suffix('/').unwrap_or(tag);
+                let whole = tag.strip_suffix('/');
+                let tag = whole.unwrap_or(tag);
                 let (name, attributes) =
                     tag.split_once(|character: char| character.is_whitespace()).unwrap_or((tag, ""));
                 tokens.push(Token::Open { name, attributes });
-                if RAW.iter().any(|raw| name.eq_ignore_ascii_case(raw)) {
+                let is_foreign = is_among(name, &FOREIGN);
+                if whole.is_some() && (is_foreign || foreign > 0) {
+                    tokens.push(Token::Close(name));
+                    continue;
+                }
+                foreign += usize::from(is_foreign);
+                if is_among(name, &RAW) {
                     let is_end = |at: &usize| {
                         rest[at + 2..].get(..name.len()).is_some_and(|word| word.eq_ignore_ascii_case(name))
                     };
@@ -125,7 +138,7 @@ pub fn tokens(page: &str) -> Vec<Token<'_>> {
 }
 
 /// Where a tag that begins the text ends: at the first `>` outside its values, which a quote after a `=` begins.
-fn tag_end(text: &str) -> usize {
+pub fn tag_end(text: &str) -> usize {
     let (mut quote, mut before) = (None, '<');
     for (at, character) in text.char_indices() {
         match (quote, character) {
@@ -252,7 +265,8 @@ pub fn decode(text: &str) -> String {
                         Some(hex) => u32::from_str_radix(hex, 16).ok(),
                         None => number.parse().ok(),
                     };
-                    code.and_then(char::from_u32)
+                    // The number of a byte means what that is in Windows-1252 (HTML, 13.2.5.84).
+                    code.and_then(|code| u8::try_from(code).map(text::windows).ok().or_else(|| char::from_u32(code)))
                 }
                 None => named(name),
             }
@@ -272,9 +286,14 @@ pub fn decode(text: &str) -> String {
     decoded
 }
 
+/// Whether an element's name is one of these, whatever its case.
+pub fn is_among(name: &str, names: &[&str]) -> bool {
+    names.iter().any(|known| name.eq_ignore_ascii_case(known))
+}
+
 /// Whether an element stands within a line of text rather than as a block of its own.
 pub fn is_inline(name: &str) -> bool {
-    INLINE.iter().any(|inline| name.eq_ignore_ascii_case(inline))
+    is_among(name, &INLINE)
 }
 
 /// The words of a fragment of markup: its text without its tags, each run of white space one space.
@@ -289,7 +308,7 @@ pub fn text(fragment: &str) -> String {
             Token::Open { .. } | Token::Close(_) => joined.push(' '),
         }
     }
-    joined.split_whitespace().collect::<Vec<_>>().join(" ")
+    text::line(&joined)
 }
 
 #[cfg(test)]
@@ -322,6 +341,14 @@ mod tests {
             "Onetwo",
             "nor does a stray quote begin a value"
         );
+    }
+
+    #[test]
+    fn elements_of_drawings_and_formulas_may_end_in_their_own_tag() {
+        let short = "<svg/><SVG><g/><path d=\"M0 0\"/></svg><math><mspace width=\"1em\"/><mi>x</mi></math><p/><b>";
+        let long = "<svg></svg><SVG><g></g><path d=\"M0 0\"></path></svg><math><mspace width=\"1em\"></mspace><mi>x</mi></math><p><b>";
+        assert_eq!(tokens(short), tokens(long), "one of the page itself does not");
+        assert_eq!(tokens("<svg><style/>1").last(), Some(&Token::Text("1")), "and a style that does holds nothing");
     }
 
     #[test]
@@ -364,6 +391,7 @@ mod tests {
             "Tom & Zo\u{EB}\u{2019}s caf\u{E9} \u{2014} <here> &unheard;"
         );
         assert_eq!(decode("&iexcl;&yuml;&nbsp;&bdquo;"), "\u{A1}\u{FF} \u{201E}", "the first names and the last");
+        assert_eq!(decode("It&#146;s &#x93;so&#148; &#160;&#255;"), "It\u{2019}s \u{201C}so\u{201D} \u{A0}\u{FF}");
         assert_eq!(decode("AT&T & co"), "AT&T & co", "an ampersand that begins no reference stays");
         assert_eq!(text("<p>One  <em>two</em>\n three&nbsp;four</p>"), "One two three four", "the words of a fragment");
     }

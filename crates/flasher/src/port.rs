@@ -113,7 +113,12 @@ impl Port {
     }
 
     fn send(&mut self, request: &Request) -> io::Result<()> {
-        self.file.write_all(format!("{request}\n").as_bytes())
+        let line = request.to_string();
+        // The console would take what follows a line break for a request of its own.
+        if line.contains('\n') {
+            return Err(io::Error::other("a command of more than one line is not sent"));
+        }
+        self.file.write_all([&line, "\n"].concat().as_bytes())
     }
 
     /// Reads lines up to a verdict, or gives up once `wait` has passed with none.
@@ -151,5 +156,42 @@ impl Port {
                 Ok(count > 0)
             }
         }
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::process::Command;
+
+    /// A port whose console runs what it is asked to in this computer's shell.
+    pub fn local() -> Port {
+        let (host, mut console) = UnixStream::pair().expect("a pair of sockets");
+        let requests = BufReader::new(console.try_clone().expect("the console's end"));
+        thread::spawn(move || {
+            for line in requests.lines().map_while(Result::ok) {
+                let Some(Request::Shell(command)) = Request::parse(&line) else { panic!("a command: {line}") };
+                let ended = Command::new("/bin/sh").args(["-c", command]).output().expect("a shell");
+                let printed = String::from_utf8(ended.stdout).expect("text");
+                let verdict = Reply::Verdict(Verdict::of_status(ended.status.code()));
+                for reply in printed.lines().map(Reply::Output).chain([verdict]) {
+                    writeln!(console, "{reply}").expect("an answer is sent");
+                }
+            }
+        });
+        Port { file: File::from(OwnedFd::from(host)), received: Vec::new() }
+    }
+
+    #[test]
+    fn command_is_one_line() {
+        let mut port = local();
+        assert_eq!(port.shell("echo one; echo two").expect("its answer"), ["one", "two"]);
+        let failed = port.shell("echo three; exit 3").expect_err("a status");
+        assert_eq!(failed.to_string(), "Failed(Some(3)): three");
+        assert!(port.shell("echo four\necho five").is_err());
+        assert_eq!(port.shell("echo six").expect("its answer"), ["six"], "nothing of the one before was sent");
     }
 }

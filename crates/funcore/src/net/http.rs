@@ -30,6 +30,8 @@ const OWN: [(&str, &str); 5] = [
 ];
 /// The status of an answer that holds what was asked for.
 pub const OK: u16 = 200;
+/// The statuses of answers that end with their head, whatever length it tells (RFC 9112, 6.3).
+const BARE: [u16; 2] = [204, 304];
 /// The statuses that send the client to another address.
 const REDIRECTS: [u16; 5] = [301, 302, 303, 307, 308];
 /// An answer of this many bytes or more, as it is sent or unpacked, is no page and no picture: a fourteenth of the Kindle's free memory, for a link may lead to anything.
@@ -43,6 +45,22 @@ pub fn site(host: &str) -> &str {
 /// An address without the blanks a page may write around and within it: tabs and line breaks are none of it, a space takes its percent form (WHATWG URL, 4.4).
 fn unbroken(address: &str) -> String {
     address.trim().replace(['\t', '\n', '\r'], "").replace(' ', "%20")
+}
+
+/// A path from the root without the segments `.` and `..`, which only lead through its folders (RFC 3986, 5.2.4).
+fn straight(path: &str) -> String {
+    let mut way: Vec<&str> = Vec::new();
+    for segment in path.split('/').skip(1) {
+        match segment {
+            "." => {}
+            ".." => drop(way.pop()),
+            segment => way.push(segment),
+        }
+    }
+    if path.ends_with("/.") || path.ends_with("/..") {
+        way.push("");
+    }
+    ["/", &way.join("/")].concat()
 }
 
 /// A path as a request names it: a byte that is no printable sign of ASCII in its percent form (RFC 3986, 2.1).
@@ -71,33 +89,35 @@ impl Url {
             Some(rest) => (true, rest),
             None => (false, text.strip_prefix(PLAIN)?),
         };
-        let (authority, path) = match rest.find(['/', '?']) {
-            Some(at) => rest.split_at(at),
-            None => (rest, ""),
-        };
+        let (authority, path) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
         let (host, port) = match authority.split_once(':') {
             Some((host, port)) => (host, port.parse().ok()?),
             None => (authority, if is_secure { SECURE_PORT } else { PLAIN_PORT }),
         };
-        let path = if path.starts_with('/') { path.to_string() } else { format!("/{path}") };
+        let (path, query) = path.split_at(path.find('?').unwrap_or(path.len()));
+        let path = [&straight(path), query].concat();
         (!host.is_empty()).then(|| Self { is_secure, host: host.to_ascii_lowercase(), port, path })
     }
 
-    /// The address a `Location` header names from this one: whole, from the host's root, or beside this path.
-    pub fn join(&self, location: &str) -> Option<Self> {
-        let location = unbroken(location);
+    /// The address a reference names from this one: whole, from the host's root, beside this path, or this page with a query of its own or none (RFC 3986, 5.2.2).
+    pub fn join(&self, reference: &str) -> Option<Self> {
+        let reference = unbroken(reference);
+        let reference = reference.split('#').next().unwrap_or_default();
         let scheme = if self.is_secure { SECURE } else { PLAIN };
-        let whole = if location.starts_with(SECURE) || location.starts_with(PLAIN) {
-            location
-        } else if let Some(rest) = location.strip_prefix("//") {
-            format!("{scheme}{rest}")
-        } else if location.starts_with('/') {
-            format!("{scheme}{}{location}", self.authority())
-        } else {
-            let folder = self.pathname().rsplit_once('/').map_or("", |(folder, _)| folder);
-            format!("{scheme}{}{folder}/{location}", self.authority())
+        // A colon in the first segment ends a scheme (RFC 3986, 4.2).
+        if reference.split(['/', '?']).next().is_some_and(|first| first.contains(':')) {
+            return Self::parse(reference);
+        }
+        if let Some(rest) = reference.strip_prefix("//") {
+            return Self::parse(&[scheme, rest].concat());
+        }
+        let before = match reference.chars().next() {
+            None => &self.path,
+            Some('/') => "",
+            Some('?') => self.pathname(),
+            Some(_) => &self.path[..self.pathname().rfind('/').map_or(0, |at| at + 1)],
         };
-        Self::parse(&whole)
+        Self::parse(&format!("{scheme}{}{before}{reference}", self.authority()))
     }
 
     /// The path without its query.
@@ -127,7 +147,7 @@ impl Url {
         let (path, query) = self.path.split_once('?').unwrap_or((&self.path, ""));
         let named: Vec<&str> = query.split('&').filter(|part| !part.is_empty() && !part.starts_with(TRACKER)).collect();
         let mark = if named.is_empty() { "" } else { "?" };
-        format!("{}{}{mark}{}", self.site(), path.trim_end_matches('/'), named.join("&"))
+        format!("{}{}{mark}{}", site(&self.authority()), path.trim_end_matches('/'), named.join("&"))
     }
 }
 
@@ -162,21 +182,20 @@ pub struct Response {
 }
 
 impl Response {
-    /// Reads everything a connection that the server closed has carried.
-    pub fn parse(bytes: &[u8]) -> Result<Self, Flaw> {
-        let end = bytes.windows(4).position(|window| window == b"\r\n\r\n").ok_or(Flaw)?;
-        let head = core::str::from_utf8(&bytes[..end]).map_err(|_| Flaw)?;
-        let mut lines = head.split(LINE_END);
-        let status =
-            lines.next().and_then(|line| line.split(' ').nth(1)).and_then(|status| status.parse().ok()).ok_or(Flaw)?;
-        let headers: Vec<(String, String)> = lines
-            .filter_map(|line| line.split_once(':'))
-            .map(|(name, value)| (name.trim().into(), value.trim().into()))
-            .collect();
-        let mut response = Self { status, headers, body: Vec::new() };
-        let sent = &bytes[end + 4..];
+    /// Reads everything a connection that the server closed has carried; what it says before its answer is passed over (RFC 9110, 15.2).
+    pub fn parse(mut sent: &[u8]) -> Result<Self, Flaw> {
+        let mut response = loop {
+            let end = sent.windows(4).position(|window| window == b"\r\n\r\n").ok_or(Flaw)?;
+            let response = Self::of_head(&sent[..end])?;
+            sent = &sent[end + 4..];
+            if response.status >= OK {
+                break response;
+            }
+        };
         let is = |name: &str, value: &str| response.header(name).is_some_and(|given| given.eq_ignore_ascii_case(value));
-        let body = if is("Transfer-Encoding", "chunked") {
+        let body = if BARE.contains(&response.status) {
+            Cow::Borrowed(&[][..])
+        } else if is("Transfer-Encoding", "chunked") {
             Cow::Owned(unchunk(sent)?)
         } else {
             Cow::Borrowed(match response.header("Content-Length").map(|length| length.parse::<usize>()) {
@@ -187,6 +206,19 @@ impl Response {
         let is_packed = is("Content-Encoding", "gzip") && !body.is_empty();
         response.body = if is_packed { gunzip(&body, MOST)? } else { body.into_owned() };
         Ok(response)
+    }
+
+    /// An answer without its body, from its status line and its headers.
+    fn of_head(head: &[u8]) -> Result<Self, Flaw> {
+        let head = core::str::from_utf8(head).map_err(|_| Flaw)?;
+        let mut lines = head.split(LINE_END);
+        let status =
+            lines.next().and_then(|line| line.split(' ').nth(1)).and_then(|status| status.parse().ok()).ok_or(Flaw)?;
+        let headers: Vec<(String, String)> = lines
+            .filter_map(|line| line.split_once(':'))
+            .map(|(name, value)| (name.trim().into(), value.trim().into()))
+            .collect();
+        Ok(Self { status, headers, body: Vec::new() })
     }
 
     /// The first header of a name, whatever its letters' case.
@@ -210,9 +242,9 @@ fn unchunk(mut sent: &[u8]) -> Result<Vec<u8>, Flaw> {
         if size == 0 {
             return Ok(body);
         }
-        let chunk = sent.get(end + 2..end + 2 + size).ok_or(Flaw)?;
+        let (chunk, rest) = sent[end + 2..].split_at_checked(size).ok_or(Flaw)?;
         body.extend_from_slice(chunk);
-        sent = sent.get(end + 2 + size + 2..).ok_or(Flaw)?;
+        sent = rest.get(2..).ok_or(Flaw)?;
     }
 }
 
@@ -242,6 +274,49 @@ mod tests {
         assert_eq!(url.join(&"a".repeat(FIELD_MOST)), None, "whole or not");
     }
 
+    /// The examples of RFC 3986, 5.4, without what stands after a `#`.
+    #[test]
+    fn references_lead_where_their_rule_has_them() {
+        let from = Url::parse("http://a/b/c/d;p?q").expect("an address");
+        for (reference, path) in [
+            ("g", "/b/c/g"),
+            ("./g", "/b/c/g"),
+            ("g/", "/b/c/g/"),
+            ("/g", "/g"),
+            ("?y", "/b/c/d;p?y"),
+            ("g?y", "/b/c/g?y"),
+            ("#s", "/b/c/d;p?q"),
+            ("g?y#s", "/b/c/g?y"),
+            (";x", "/b/c/;x"),
+            ("g;x?y#s", "/b/c/g;x?y"),
+            ("", "/b/c/d;p?q"),
+            (".", "/b/c/"),
+            ("./", "/b/c/"),
+            ("..", "/b/"),
+            ("../", "/b/"),
+            ("../g", "/b/g"),
+            ("../..", "/"),
+            ("../../g", "/g"),
+            ("../../../g", "/g"),
+            ("/./g", "/g"),
+            ("/../g", "/g"),
+            ("g.", "/b/c/g."),
+            ("..g", "/b/c/..g"),
+            ("./../g", "/b/g"),
+            ("./g/.", "/b/c/g/"),
+            ("g/../h", "/b/c/h"),
+            ("g;x=1/../y", "/b/c/y"),
+            ("g?y/../x", "/b/c/g?y/../x"),
+        ] {
+            let to = from.join(reference).map(|url| url.to_string());
+            assert_eq!(to, Some(format!("http://a{path}")), "{reference}");
+        }
+        assert_eq!(from.join("//g").map(|url| url.to_string()).as_deref(), Some("http://g/"));
+        assert_eq!(["g:h", "http:g", "data:image/png;base64,/9j/"].map(|other| from.join(other)), [None, None, None]);
+        let whole = Url::parse("https://example.org/a/../b/./c?d=/../e").map(|url| url.to_string());
+        assert_eq!(whole.as_deref(), Some("https://example.org/b/c?d=/../e"), "a whole address holds them too");
+    }
+
     #[test]
     fn addresses_of_one_page_have_one_key() {
         let key = |text: &str| Url::parse(text).map(|url| url.key());
@@ -259,6 +334,8 @@ mod tests {
             Some("example.org?p=12"),
             "a page told by its query"
         );
+        let ports = ["http://www.example.org:8080/a", "https://example.org:443/a"].map(key);
+        assert_eq!(ports.each_ref().map(Option::as_deref), [Some("example.org:8080/a"), Some("example.org/a")]);
         let plain = Url::parse("http://example.org/a").expect("an address");
         assert_eq!(plain.secured().to_string(), "https://example.org/a");
     }
@@ -299,6 +376,8 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6;x=y\r\n world\r\n0\r\n\r\n",
         );
         assert_eq!(chunked.map(|response| response.body).as_deref(), Ok(&b"hello world"[..]), "the chunks joined");
+        let endless = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\nhello\r\n", usize::MAX);
+        assert_eq!(Response::parse(endless.as_bytes()), Err(Flaw), "a chunk longer than what was sent");
         let closed = Response::parse(b"HTTP/1.0 200 OK\r\n\r\nto the end");
         assert_eq!(
             closed.map(|response| response.body).as_deref(),
@@ -320,6 +399,20 @@ mod tests {
             "a body cut short"
         );
         assert_eq!(Response::parse(b"HTTP/1.1 200 OK\r\n"), Err(Flaw), "a head that never ends");
+    }
+
+    #[test]
+    fn answers_that_end_with_their_head() {
+        let read = |answer: &[u8]| Response::parse(answer).map(|response| (response.status, response.body));
+        for told in ["Content-Length: 51234", "Transfer-Encoding: chunked", "Content-Encoding: gzip"] {
+            let answer = |status: &str| read(format!("HTTP/1.1 {status}\r\n{told}\r\n\r\n").as_bytes());
+            assert_eq!(answer("304 Not Modified"), Ok((304, Vec::new())), "{told} is what the page has");
+            assert_eq!(answer("204 No Content"), Ok((204, Vec::new())), "{told}");
+        }
+        let early = "HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n".repeat(2);
+        let answer = [&early, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"].concat();
+        assert_eq!(read(answer.as_bytes()), Ok((200, b"ok".to_vec())), "what is said before the answer is none");
+        assert_eq!(read(early.as_bytes()), Err(Flaw), "nor is it one by itself");
     }
 
     #[test]

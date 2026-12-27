@@ -202,11 +202,15 @@ pub fn is_paper(url: &Url) -> bool {
     paper(url).is_some()
 }
 
-/// An address in the form it is asked for: over HTTPS, but for textfiles.com, which answers in the clear alone; a paper's as that of its text, whichever of its pages is named.
+/// An address over HTTPS, but for one that names a port of its own and for textfiles.com, which answers in the clear alone.
+pub fn secured(url: Url) -> Url {
+    if Source::of_page(&url) == Some(Source::TextFiles) { url } else { url.secured() }
+}
+
+/// An address in the form it is asked for: secured, and a paper's as that of its text, whichever of its pages is named.
 pub fn reached(url: Url) -> Url {
     let path = paper(&url).map(|number| [TEXT_FOLDER, number].concat());
-    let url = if Source::of_page(&url) == Some(Source::TextFiles) { url } else { url.secured() };
-    Url { path: path.unwrap_or_else(|| url.path.clone()), ..url }
+    Url { path: path.unwrap_or_else(|| url.path.clone()), ..secured(url) }
 }
 
 /// The key of the page an address is asked for at; nothing where it is no address.
@@ -253,6 +257,8 @@ mod tests {
         }
         let plain = Url::parse("http://example.org/a").expect("an address");
         assert!(reached(plain).is_secure, "any other page is asked over HTTPS");
+        let odd = Url::parse("http://example.org:8080/a").expect("an address");
+        assert_eq!(reached(odd.clone()), odd, "but where its address names a port that has none");
     }
 
     #[test]

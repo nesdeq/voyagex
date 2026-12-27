@@ -2,6 +2,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use crate::base::text;
 use crate::base::time::month;
 use crate::domain::archive::{BY, Line, is_readable};
 use crate::format::html::{self, Token};
@@ -67,8 +68,7 @@ pub fn lines(at: &Url, page: &str) -> Vec<Line> {
             }
             Token::Text(text) if is_open => {
                 let Some(Entry { label, told, .. }) = entries.last_mut() else { continue };
-                let text = html::decode(text);
-                let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                let words = text::line(&html::decode(text));
                 if words.is_empty() {
                     continue;
                 }
@@ -134,8 +134,10 @@ fn line(entry: Entry) -> Line {
     let author = BY.iter().find_map(|by| title.rsplit_once(by)).and_then(|(before, name)| {
         let is_name = name.starts_with(char::is_uppercase) && name.split_whitespace().count() <= NAME_WORDS;
         // What was typed or compiled by somebody was written by somebody else.
-        let is_written = !before.ends_with("ed") || before.ends_with("ritten");
-        let title = before.trim_end_matches("ritten").trim_end_matches(['W', 'w', ',', ' ']);
+        let is_written = !before.ends_with("ed");
+        let (rest, last) = before.rsplit_once(' ').unwrap_or(("", before));
+        let title = if last.eq_ignore_ascii_case("written") { rest } else { before };
+        let title = title.trim_end_matches([',', ' ']);
         (is_name && is_written && !title.is_empty()).then(|| (title.to_string(), name.to_string()))
     });
     let (mut title, author) = author.unwrap_or((title, String::new()));
@@ -235,6 +237,15 @@ mod tests {
         assert_eq!(lines[1].author, "", "who transcribed it did not write it");
         let days = (lines[2].title.as_str(), lines[2].author.as_str(), lines[2].published.as_str());
         assert_eq!(days, ("Days", "A. One and The Other Two", "1991-11-18"), "a date before the author");
+
+        let titled = |told: &str| {
+            let line = super::lines(&at("/100/"), &format!("<A HREF=\"a\">a</A><TD> 99<BR><TD> {told}")).remove(0);
+            (line.title, line.author)
+        };
+        for (told, title) in [("Snow", "Snow"), ("Days, Written", "Days"), ("The Unwritten", "The Unwritten")] {
+            assert_eq!(titled(&[told, " by A. One"].concat()), (title.into(), "A. One".into()), "{told}");
+        }
+        assert_eq!(titled("Written by A. One"), ("Written by A. One".into(), String::new()), "a title is never empty");
     }
 
     #[test]

@@ -65,17 +65,17 @@ pub fn export(port: &mut Port, remote: &str, local: &Path) -> io::Result<(usize,
     Ok((copied, kept))
 }
 
-/// Makes the Kindle's directory hold the local directory's files and no others, and returns how many it pushed and removed.
+/// Makes the Kindle's directory hold the local directory's files, but for hidden ones, and no others, and returns how many it pushed and removed.
 pub fn sync(port: &mut Port, local: &Path, remote: &str) -> io::Result<(usize, usize)> {
     let listed = port.shell(&format!(
-        "mkdir -p {0} && cd {0} && for f in *; do [ -f \"$f\" ] && cksum \"$f\"; done; true",
+        "mkdir -p {0} && cd {0} && for f in * .[!.]*; do [ -f \"$f\" ] && cksum \"$f\"; done; true",
         word(remote)
     ))?;
     let (mut pushed, mut removed) = (0, 0);
+    let name_of = |file: &Path| file.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let mut files: Vec<_> = fs::read_dir(local)?.filter_map(|entry| entry.ok().map(|entry| entry.path())).collect();
     files.sort();
-    files.retain(|file| file.is_file());
-    let name_of = |file: &Path| file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    files.retain(|file| file.is_file() && !name_of(file).starts_with('.'));
     for file in &files {
         let (name, sum) = (name_of(file), sum_line(&fs::read(file)?));
         if !listed.iter().any(|line| summed(line) == Some((&sum, &name))) {
@@ -111,7 +111,24 @@ fn sum_line(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
+    use crate::port::tests::local;
+    use std::process::{self, Command};
+    use std::{array, env};
+
+    #[test]
+    fn directory_is_made_to_hold_the_same_files() {
+        let root = env::temp_dir().join(format!("vx sync {}", process::id()));
+        let [from, to] = ["from", "to"].map(|name| root.join(name));
+        for file in [from.join("a b"), from.join(".hidden"), to.join(".hidden"), to.join("c")] {
+            fs::create_dir_all(file.parent().expect("its directory")).expect("a directory");
+            fs::write(file, "text").expect("a file");
+        }
+        let (mut port, remote) = (local(), to.to_string_lossy());
+        let done: [_; 2] = array::from_fn(|_| sync(&mut port, &from, &remote).expect("what was done"));
+        let held: Vec<_> = fs::read_dir(&to).expect("a directory").flatten().map(|entry| entry.file_name()).collect();
+        fs::remove_dir_all(&root).expect("the directory of the test");
+        assert_eq!((done, held), ([(1, 2), (0, 0)], vec!["a b".into()]), "a second time there is nothing to do");
+    }
 
     #[test]
     fn listed_files_have_their_sum_and_name() {

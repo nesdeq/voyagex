@@ -297,10 +297,11 @@ pub struct Fetch {
     zone: Zone,
     /// The width of the panel the pictures are made ready for.
     width: usize,
-    /// The articles the library holds, each by its path and its key.
-    held: Vec<(String, String)>,
-    /// What the clocks showed when they were last set; 0 where they are to be set first.
+    /// The key of each article the library holds, by its path.
+    held: BTreeMap<String, String>,
+    /// What the clocks showed when they were last set, and whether they are to be set before anything else is asked for.
     now: i64,
+    is_clock_due: bool,
     /// The orders, the first in turn last.
     runs: Vec<Run>,
     getting: Option<Getting>,
@@ -333,7 +334,7 @@ impl Work for Fetch {
                 told.into_iter().chain(self.runs.drain(..).map(over)).collect()
             }
             Outcome::ClockSet { is_set, now } => {
-                self.now = now;
+                (self.now, self.is_clock_due) = (now, false);
                 self.go_on(vec![Step::Log(format!("fetch: clock {}", if is_set { "set" } else { "not set" }))])
             }
             Outcome::Got(response) => {
@@ -342,7 +343,8 @@ impl Work for Fetch {
                     return self.go_on(Vec::new());
                 };
                 let onward = response.and_then(|response| response.redirect(&url));
-                if let Some(to) = onward.filter(|to| (to.is_secure || !url.is_secure) && hops < MOST_REDIRECTS) {
+                let is_followed = |to: &Url| (to.is_secure || !url.is_secure) && hops < MOST_REDIRECTS;
+                if let Some(to) = onward.filter(is_followed).map(sources::secured) {
                     let step = self.get(&want, &to);
                     self.getting = Some(Getting { order, want, url: to, hops: hops + 1 });
                     return vec![step];
@@ -356,18 +358,24 @@ impl Work for Fetch {
         }
     }
 
-    fn take(&mut self, order: &Order, list: &str) -> bool {
-        if self.runs.iter().any(|run| run.order == *order) {
-            return true;
+    fn take(&mut self, order: &Order, index: &str, list: &str) -> bool {
+        // An order that is asked for again was given up, which is told before it is filled anew.
+        let given_up: Vec<Run> = self.runs.extract_if(.., |run| run.order == *order).collect();
+        if let Order::Piece(_, line) = order {
+            // A piece that is asked for and that the index does not name was deleted.
+            let key = line.key();
+            let key = self.feeds.article(&key);
+            self.held.retain(|_, held| held != key);
         }
+        self.held.extend(Index::parse(index).entries.into_iter().map(|entry| (entry.path, entry.key)));
         let waiting = match order {
             Order::Edition => {
                 // An edition is dated by the moment it is asked for.
-                self.now = 0;
+                self.is_clock_due = true;
                 let sources = Source::ALL.into_iter().filter(|source| source.kind() != Kind::Archive);
                 sources.filter_map(|source| Some((Want::Feed(source), Url::parse(source.feed())?))).collect()
             }
-            Order::List { url, is_new } => match Url::parse(url) {
+            Order::List { url, is_new } => match Url::parse(url).map(sources::reached) {
                 Some(url) if *is_new => [(Want::List, url)].into(),
                 url => self.stories(url.as_ref(), &Shelf::parse(list)),
             },
@@ -376,6 +384,7 @@ impl Work for Fetch {
         let place = if *order == Order::Edition { 0 } else { self.runs.len() };
         let (made, tally) = (Ok(Made::Nothing), Edition::default());
         self.runs.insert(place, Run { order: order.clone(), waiting, made, tally });
+        self.runs.extend(given_up);
         true
     }
 
@@ -389,14 +398,15 @@ impl Work for Fetch {
 }
 
 impl Fetch {
-    /// A fetch that nothing is ordered of yet, from the feeds' file, the settings' file and the index, for a panel of a width.
-    pub fn new(feeds: &str, settings: &str, index: &str, width: usize) -> Self {
+    /// A fetch that nothing is ordered of yet, from the feeds' file and the settings' file, for a panel of a width.
+    pub fn new(feeds: &str, settings: &str, width: usize) -> Self {
         Self {
             feeds: Feeds::parse(feeds),
             zone: Settings::parse(settings).zone(),
             width,
-            held: Index::parse(index).entries.into_iter().map(|entry| (entry.path, entry.key)).collect(),
+            held: BTreeMap::new(),
             now: 0,
+            is_clock_due: true,
             runs: Vec::new(),
             getting: None,
             keeping: None,
@@ -473,7 +483,7 @@ impl Fetch {
 
     /// The steps that end the orders nothing waits for, and the one that gets what waits next, past the pieces the library holds.
     fn next(&mut self) -> Vec<Step> {
-        if self.now == 0 && !self.runs.is_empty() {
+        if self.is_clock_due && !self.runs.is_empty() {
             return vec![Step::Clock];
         }
         let mut steps = Vec::new();
@@ -500,15 +510,12 @@ impl Fetch {
 
     /// The key itself where the library holds its article.
     fn holds(&self, key: &str) -> Option<String> {
-        self.held.iter().map(|(_, held)| held).find(|held| *held == key).cloned()
+        self.held.values().find(|held| *held == key).cloned()
     }
 
     /// The path without its ending that an article of a key is written at: numbered where another article has its source, its day and its title.
     fn place(&self, stem: &str, key: &str) -> String {
-        let is_free = |stem: &String| {
-            let path = library::article_path(stem);
-            !self.held.iter().any(|(held, other)| *held == path && other != key)
-        };
+        let is_free = |stem: &String| self.held.get(&library::article_path(stem)).is_none_or(|held| held == key);
         let numbered = (2..).map(|number| format!("{stem}-{number}"));
         [stem.to_string()].into_iter().chain(numbered).find(is_free).unwrap_or_default()
     }
@@ -754,7 +761,7 @@ impl Fetch {
             return vec![Step::Log([&told, " is not kept"].concat())];
         }
         run.tally.kept += 1;
-        self.held.push((path, key.clone()));
+        self.held.insert(path, key.clone());
         self.settle(&mut run.tally, &piece, Some(key));
         vec![Step::Log(told)]
     }
@@ -792,8 +799,8 @@ mod tests {
 
     /// A fetch that has an order, for a library with this index, with the first step that gets something.
     fn ordered(order: &Order, index: &str) -> (Fetch, Vec<Step>) {
-        let mut fetch = Fetch::new("", "", index, 8);
-        fetch.take(order, "");
+        let mut fetch = Fetch::new("", "", 8);
+        fetch.take(order, index, "");
         joined(fetch)
     }
 
@@ -815,8 +822,8 @@ mod tests {
 
     /// The same of the feeds of these sources, for a library with this index.
     fn of_sources(sources: &[Source], feeds: &str, index: &str) -> (Fetch, Vec<Step>) {
-        let mut fetch = Fetch::new(feeds, "", index, 8);
-        fetch.take(&Order::Edition, "");
+        let mut fetch = Fetch::new(feeds, "", 8);
+        fetch.take(&Order::Edition, index, "");
         fetch.runs[0].waiting.retain(|(want, _)| matches!(want, Want::Feed(source) if sources.contains(source)));
         joined(fetch)
     }
@@ -1128,6 +1135,9 @@ mod tests {
         let why = |head: &str, body: &str| got(&mut ordered(&list, "").0, head, body).pop();
         assert_eq!(why("200 OK", "<p>Nothing.</p>"), over(&list, Err(NO_LIST)), "a page of another form");
         assert_eq!(why("503 Busy", ""), over(&list, Err("news.ycombinator.com failed with 503.")));
+
+        let further = Order::List { url: "http://tetw.org/Life".into(), is_new: true };
+        assert_eq!(gets(&ordered(&further, "").1), ["https://tetw.org/Life"], "a list too is asked for over HTTPS");
     }
 
     #[test]
@@ -1141,6 +1151,61 @@ mod tests {
         assert_eq!(writes(&steps), [FEEDS, LAST], "the answer that was still out is not read");
         assert_eq!(file(&steps, FEEDS), format!("feed {AEON}\nfetched {NOW}\n"), "the feed is asked for whole again");
         assert_eq!(steps.last().cloned(), over(&Order::Edition, Ok(())));
+    }
+
+    #[test]
+    fn order_that_was_stopped_is_filled_when_it_is_asked_for_again() {
+        let list = |name: &str| Order::List { url: format!("https://news.ycombinator.com/{name}"), is_new: true };
+        let (mut fetch, _) = ordered(&list("news"), "");
+        fetch.stop(&list("news"));
+        for name in ["best", "news"] {
+            fetch.take(&list(name), "", "");
+        }
+        let is_over = |steps: &[Step], order: &Order| steps.contains(&over(order, Ok(())).expect("its end"));
+        let steps = got(&mut fetch, "200 OK", "");
+        assert!(is_over(&steps, &list("news")), "what was given up is told to be over: {steps:?}");
+        assert_eq!(gets(&steps), ["https://news.ycombinator.com/news"], "before what was asked for earlier");
+        let steps = got(&mut fetch, "503 Busy", "");
+        assert!(steps.contains(&over(&list("news"), Err("news.ycombinator.com failed with 503.")).expect("its end")));
+        assert_eq!(gets(&steps), ["https://news.ycombinator.com/best"]);
+
+        let (mut fetch, _) = begun("");
+        fetch.stop(&Order::Edition);
+        fetch.take(&Order::Edition, "", "");
+        assert_eq!(got(&mut fetch, "200 OK", ""), [Step::Clock], "an edition is dated anew");
+        let steps = fetch.step(Outcome::ClockSet { is_set: true, now: NOW });
+        assert!(is_over(&steps, &Order::Edition) && gets(&steps) == [Source::Quanta.feed()], "and asks every feed");
+    }
+
+    #[test]
+    fn what_is_out_keeps_its_day_when_an_edition_is_asked_for() {
+        let url = String::from("http://textfiles.com/a.txt");
+        let text = Order::Piece(Source::TextFiles, Line { title: "A".into(), url, ..Line::default() });
+        let (mut fetch, _) = ordered(&text, "");
+        fetch.take(&Order::Edition, "", "");
+        let steps = got(&mut fetch, "200 OK", "It was late.");
+        assert_eq!(writes(&steps)[0], "library/textfiles/2026-12-15-a.md");
+        assert_eq!(steps.last(), Some(&Step::Clock), "which is set before the first feed is asked for");
+    }
+
+    #[test]
+    fn piece_that_was_deleted_meanwhile_comes_again() {
+        let url = String::from("https://aeon.co/essays/first");
+        let piece = Order::Piece(Source::Typewriter, Line { title: "First".into(), url, ..Line::default() });
+        for (before, now, is_asked) in [(index(), "", true), (String::new(), &*index(), false)] {
+            let (mut fetch, _) = of_sources(&[Source::Aeon], "", &before);
+            fetch.take(&piece, now, "");
+            let steps = got(&mut fetch, "304 Not Modified", "");
+            assert_eq!(gets(&steps).len(), usize::from(is_asked), "what the index says last holds: {steps:?}");
+        }
+        let (mut fetch, _) = begun("");
+        let second = feed(&[("Second", "https://aeon.co/essays/second")]);
+        for (head, body) in [("200 OK", second.as_str()), ("503 Busy", "")] {
+            fetch.take(&piece, "", "");
+            let steps = got(&mut fetch, head, body);
+            assert_eq!(gets(&steps), ["https://aeon.co/essays/first"], "also one that the same fetch brought");
+            assert_eq!(writes(&got(&mut fetch, "200 OK", &own("The text.")))[0], "library/aeon/2026-12-15-first.md");
+        }
     }
 
     #[test]
@@ -1282,12 +1347,21 @@ mod tests {
         let (mut fetch, _) = begun("");
         let steps = got(&mut fetch, "301 Moved\r\nLocation: http://aeon.co/feed.rss", "");
         assert_eq!(gets(&steps).len(), 0, "nothing is followed out of HTTPS");
+        let text = Line { title: "A".into(), url: "http://textfiles.com/a.txt".into(), ..Line::default() };
+        let (mut fetch, _) = ordered(&Order::Piece(Source::TextFiles, text), "");
+        for (to, asked) in [
+            ("http://www.textfiles.com/b.txt", "http://www.textfiles.com/b.txt"),
+            ("http://example.org/c", "https://example.org/c"),
+        ] {
+            let steps = got(&mut fetch, &format!("301 Moved\r\nLocation: {to}"), "");
+            assert_eq!(gets(&steps), [asked], "and from the clear into it, where the site has it");
+        }
     }
 
     #[test]
     fn no_network_is_no_edition() {
-        let mut fetch = Fetch::new("", "", "", 8);
-        fetch.take(&Order::Edition, "");
+        let mut fetch = Fetch::new("", "", 8);
+        fetch.take(&Order::Edition, "", "");
         fetch.step(Outcome::Begun);
         let steps = fetch.step(Outcome::Joined(false));
         assert!(writes(&steps).is_empty(), "the edition's file stays as it was, so that the fetch is still due");

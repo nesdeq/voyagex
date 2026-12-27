@@ -360,12 +360,10 @@ impl Canvas<'_> {
         let mut back = heights;
         back.reverse();
         let path = [side(stem - swell, heights, [top, bottom]), side(stem + swell, back, [bottom, top])].concat();
-        // No drawing is made more than twice as high as it is wide.
-        let width = BRACKET.max((area.height + 1) / 2);
         let file = format!(
-            "<svg viewBox=\"0 0 {width} {height}\"><path d=\"M{right} {top}{path}Z\" stroke=\"black\" stroke-width=\"{HAIRLINE}\"/></svg>",
+            "<svg viewBox=\"0 0 {BRACKET} {height}\"><path d=\"M{right} {top}{path}Z\" stroke=\"black\" stroke-width=\"{HAIRLINE}\"/></svg>",
         );
-        if let Some(drawn) = drawing::paint(&file, width as usize, &|_, _, _| None) {
+        if let Some(drawn) = drawing::paint(&file, (BRACKET as usize, area.height as usize), &|_, _, _| None) {
             self.picture.draw(area.left, area.top, &drawn);
         }
     }

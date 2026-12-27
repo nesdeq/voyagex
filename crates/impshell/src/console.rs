@@ -88,11 +88,13 @@ fn serve(port: File, messages: &Sender<Message>) -> bool {
 /// Runs the command line in the shell and writes what it printed, then how it ended.
 fn run(command: &str, replies: &mut impl Write) -> io::Result<()> {
     let script = [SHELL_PRELUDE, command].concat();
-    let output = Command::new(SHELL).arg("-c").arg(script).stdin(Stdio::null()).stderr(Stdio::inherit()).output()?;
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
+    let output = Command::new(SHELL).arg("-c").arg(script).stdin(Stdio::null()).stderr(Stdio::inherit()).output();
+    let ended = sys::report(output.map_err(sys::named(SHELL))).map(|output| (output.stdout, output.status.code()));
+    let (printed, status) = ended.unwrap_or_default();
+    for line in String::from_utf8_lossy(&printed).lines() {
         writeln!(replies, "{}", Reply::Output(line))?;
     }
-    writeln!(replies, "{}", Reply::Verdict(Verdict::of_status(output.status.code())))
+    writeln!(replies, "{}", Reply::Verdict(Verdict::of_status(status)))
 }
 
 #[cfg(test)]
@@ -127,6 +129,13 @@ mod tests {
         assert!(matches!(ask("fetch", 1), (told, Message::Fetch) if told == ["ok"]));
         assert!(
             matches!(ask("sh echo one; echo two >&2; exit 3", 3), (told, Message::Request) if told == ["|one", "|two", "failed 3"])
+        );
+        let strange = ask("sh printf 'a\\377b\\n'", 2);
+        assert!(matches!(strange, (told, Message::Request) if told == ["|a\u{FFFD}b", "ok"]), "a byte that is no text");
+        let unrun = ask("sh a\0b", 1);
+        assert!(
+            matches!(unrun, (told, Message::Request) if told == ["failed"]),
+            "a command that no shell can be given"
         );
         assert!(matches!(ask("halt", 1), (told, Message::Request) if told == ["unknown command"]));
         drop(host);

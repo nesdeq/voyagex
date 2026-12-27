@@ -6,9 +6,10 @@ use crate::domain::job::Job;
 use crate::net::http::{Response, Url};
 use crate::net::wpa::{Network, Seen};
 
-/// Why work that a reader waits for brought nothing: no network, nobody left who does it, or no place for what came.
+/// Why work that a reader waits for brought nothing: no network, nobody left who does it, a file that it begins with not read, or no place for what came.
 pub const NO_NETWORK: &str = "No known Wi-Fi network in reach.";
 pub const NO_WORKER: &str = "The Kindle\u{2019}s work on the network has ended. Restart it.";
+pub const NOT_READ: &str = "The storage was not read.";
 pub const NOT_KEPT: &str = "What came is not kept: the storage may be full.";
 
 /// What a job hands the interface beside the files it wrote.
@@ -81,8 +82,8 @@ pub trait Work {
     /// Takes how the last step went and gives the steps that follow, of which the last alone may have an outcome.
     fn step(&mut self, outcome: Outcome) -> Vec<Step>;
 
-    /// Takes an order into the work, with the file of the list it names; false where it is none that fetches.
-    fn take(&mut self, _order: &Order, _list: &str) -> bool {
+    /// Takes an order into the work, with the index as it is now and the file of the list it names; false where it is none that fetches.
+    fn take(&mut self, _order: &Order, _index: &str, _list: &str) -> bool {
         false
     }
 

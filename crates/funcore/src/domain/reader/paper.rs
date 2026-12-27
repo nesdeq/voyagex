@@ -4,9 +4,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use super::{Extract, Figure, Writer, is_among, is_void};
+use super::{Extract, Figure, Writer, is_void};
 use crate::base::{text, time};
-use crate::format::html::{self, Token};
+use crate::format::html::{self, Token, is_among};
 use crate::format::markdown::{self, Kind, Style};
 use crate::format::{TEXT_MOST, formula};
 
@@ -101,11 +101,17 @@ impl<'a> Paper<'a> {
         }
     }
 
+    /// The next token, which is passed.
+    fn next(&mut self) -> Option<Token<'a>> {
+        let token = self.tokens.get(self.at).copied();
+        self.at += usize::from(token.is_some());
+        token
+    }
+
     /// Reads what the open element of this name holds, up to its closing tag.
     fn within(&mut self, name: &str) {
         self.depth += 1;
-        while let Some(token) = self.tokens.get(self.at).copied() {
-            self.at += 1;
+        while let Some(token) = self.next() {
             match token {
                 Token::Open { name, attributes } => self.element(name, attributes),
                 Token::Close(closed) if closed.eq_ignore_ascii_case(name) => break,
@@ -120,8 +126,7 @@ impl<'a> Paper<'a> {
     /// The tokens within the open element of this name, which are passed.
     fn pass(&mut self, name: &str) -> Range<usize> {
         let (start, mut depth) = (self.at, 1);
-        while let Some(token) = self.tokens.get(self.at) {
-            self.at += 1;
+        while let Some(token) = self.next() {
             match token {
                 Token::Open { name: opened, .. } if opened.eq_ignore_ascii_case(name) => depth += 1,
                 Token::Close(closed) if closed.eq_ignore_ascii_case(name) => depth -= 1,
@@ -138,8 +143,7 @@ impl<'a> Paper<'a> {
     fn words(&self, range: Range<usize>) -> String {
         let mut part = self.over(range);
         let mut words = String::new();
-        while let Some(token) = part.tokens.get(part.at).copied() {
-            part.at += 1;
+        while let Some(token) = part.next() {
             match token {
                 Token::Open { name, .. } if name.eq_ignore_ascii_case("math") => {
                     let formula = part.pass(name);
@@ -165,7 +169,7 @@ impl<'a> Paper<'a> {
                 _ => {}
             }
         }
-        words.split_whitespace().collect::<Vec<_>>().join(" ")
+        text::line(&words)
     }
 
     /// A stretch of the same tokens, read from within this one, with nothing read.
@@ -193,10 +197,16 @@ impl<'a> Paper<'a> {
         self.writer.end();
     }
 
-    /// Reads an element whose opening tag has been read.
+    /// Reads an element whose opening tag has been read; a block that it ends by standing in it goes on after it.
     fn element(&mut self, name: &str, attributes: &str) {
         let is = |known: &str| name.eq_ignore_ascii_case(known);
         let of = |class: &str| has(attributes, class);
+        let is_paragraph = || is("p") || of("ltx_p");
+        let outer = self.writer.block.as_ref().map(|(kind, text)| match kind {
+            // An item has one mark, before its first words.
+            Kind::Item if !text.is_empty() || is_paragraph() => Kind::Paragraph,
+            kind => *kind,
+        });
         if is("img") {
             self.picture(attributes);
         } else if is_void(name) {
@@ -246,16 +256,17 @@ impl<'a> Paper<'a> {
             self.within(name);
             self.writer.strong -= 1;
             self.writer.is_space_due = true;
-        } else if is("p") || is("li") || is("blockquote") || is("pre") || of("ltx_p") {
-            let written = if of("ltx_p") { "p" } else { name };
+        } else if is_paragraph() || is("li") || is("blockquote") || is("pre") {
+            let written = if is_paragraph() { "p" } else { name };
             self.writer.open(written);
             self.within(name);
             self.writer.close(written);
-            if self.writer.block.is_none() {
-                self.end_block();
-            }
+            self.end_block();
         } else {
             self.styled(name, attributes);
+        }
+        if let Some(kind) = outer.filter(|_| self.writer.block.is_none()) {
+            self.writer.begin(kind);
         }
     }
 
@@ -301,8 +312,7 @@ impl<'a> Paper<'a> {
             .rposition(|token| matches!(token, Token::Open { attributes, .. } if has(attributes, "ltx_authors")));
         let mut part = self.over(start.unwrap_or(end)..end);
         let mut authors = Vec::new();
-        while let Some(token) = part.tokens.get(part.at).copied() {
-            part.at += 1;
+        while let Some(token) = part.next() {
             let Token::Open { name, attributes } = token else { continue };
             if !has(attributes, "ltx_personname") {
                 continue;
@@ -331,30 +341,25 @@ impl<'a> Paper<'a> {
     /// Sets a note's mark in the line, and keeps the note for the end of the block.
     fn note(&mut self, name: &str) {
         let range = self.pass(name);
-        let next = core::mem::replace(&mut self.at, range.start);
-        let (outer, mut mark) = (core::mem::take(&mut self.writer), String::new());
-        self.writer.begin(Kind::Paragraph);
-        self.depth += 1;
-        while self.at < range.end {
-            let token = self.tokens[self.at];
-            self.at += 1;
+        let (mut part, mut mark) = (self.over(range), String::new());
+        part.writer.begin(Kind::Paragraph);
+        while let Some(token) = part.next() {
             match token {
                 Token::Open { name, attributes } if has(attributes, "ltx_note_mark") => {
-                    let told = self.pass(name);
-                    mark = self.words(told);
+                    let told = part.pass(name);
+                    mark = part.words(told);
                 }
                 Token::Open { attributes, .. }
                     if has(attributes, "ltx_note_outer") || has(attributes, "ltx_note_content") => {}
-                Token::Open { name, attributes } => self.element(name, attributes),
-                Token::Text(text) => self.writer.text(&html::decode(text)),
+                Token::Open { name, attributes } => part.element(name, attributes),
+                Token::Text(text) => part.writer.text(&html::decode(text)),
                 _ => {}
             }
         }
-        self.depth -= 1;
-        let note = core::mem::replace(&mut self.writer, outer).finish();
-        self.at = next;
         self.formula(&[(mark.clone(), Style::Raised)]);
-        self.notes.push(format!("<sup>{mark}</sup> {}", note.split_whitespace().collect::<Vec<_>>().join(" ")));
+        self.notes.append(&mut part.notes);
+        let text = markdown::one_line(&part.writer.finish());
+        self.notes.push(format!("<sup>{}</sup> {text}", markdown::escape(&mark)));
     }
 
     /// Takes a picture's address, and its place in the text where it is a figure or stands by itself.
@@ -387,28 +392,29 @@ impl<'a> Paper<'a> {
         boxes
     }
 
-    /// Takes a drawing: a mark within a line as its sign, what is but a frame around whole pieces of text as these, any other as a picture, after those that stand in it.
+    /// Takes a drawing: a mark within a line as its sign, what is but a frame around whole pieces of text as these, any other that stands by itself as a picture, after those that stand in it.
     fn drawing(&mut self, name: &str, attributes: &str) {
         let range = self.pass(name);
-        if self.writer.block.as_ref().is_some_and(|(_, text)| !text.is_empty()) {
-            let sign = mark(attributes, &self.tokens[range]);
-            return sign.into_iter().for_each(|sign| self.writer.text(sign.encode_utf8(&mut [0; 4])));
+        let line = self.writer.block.as_ref().map(|(_, text)| text.as_str());
+        if let Some(sign) = line.and_then(|_| mark(attributes, &self.tokens[range.clone()])) {
+            return self.writer.text(sign.encode_utf8(&mut [0; 4]));
         }
         let boxes = self.boxes(range.clone());
         // The element of a box may be the piece itself.
         let is_piece =
             |text: &Range<usize>| self.tokens[text.start - 1..text.end].iter().any(|token| opens(token, PIECE));
-        if boxes.is_empty() || !boxes.iter().all(is_piece) {
+        if !boxes.is_empty() && boxes.iter().all(is_piece) {
+            let (tokens, next) = (self.tokens, self.at);
+            for text in boxes {
+                (self.tokens, self.at) = (&tokens[..text.end], text.start);
+                self.within(BOX);
+            }
+            (self.tokens, self.at) = (tokens, next);
+        } else if line.is_none_or(str::is_empty) {
             self.pictures_in(range.clone());
             let file = self.drawn(attributes, range);
-            return self.figure(Figure::Drawn(file), attributes);
+            self.figure(Figure::Drawn(file), attributes);
         }
-        let next = self.at;
-        for text in boxes {
-            self.at = text.start;
-            self.within(BOX);
-        }
-        self.at = next;
     }
 
     /// Takes the pictures that stand in a stretch of tokens.
@@ -426,8 +432,7 @@ impl<'a> Paper<'a> {
     fn drawn(&self, attributes: &str, range: Range<usize>) -> String {
         let mut file = format!("<svg {attributes}>");
         let mut part = self.over(range);
-        while let Some(token) = part.tokens.get(part.at).copied() {
-            part.at += 1;
+        while let Some(token) = part.next() {
             match token {
                 Token::Open { name: name @ BOX, attributes } => {
                     let text = part.pass(name);
@@ -460,17 +465,14 @@ impl<'a> Paper<'a> {
     fn marked(&self, range: Range<usize>) -> String {
         let mut part = self.over(range);
         part.writer.begin(Kind::Paragraph);
-        while let Some(token) = part.tokens.get(part.at).copied() {
-            part.at += 1;
+        while let Some(token) = part.next() {
             match token {
                 Token::Open { name, attributes } => part.element(name, attributes),
                 Token::Text(text) => part.writer.text(&html::decode(text)),
                 _ => {}
             }
         }
-        let text = part.writer.finish();
-        let lines = markdown::lines(&text).filter(|(line, picture)| !line.is_empty() && picture.is_none());
-        lines.map(|(line, _)| line).collect::<Vec<_>>().join(" ")
+        markdown::one_line(&part.writer.finish())
     }
 
     /// The text of a stretch of tokens in the lines it is set in.
@@ -488,17 +490,16 @@ impl<'a> Paper<'a> {
     /// Sets a table in columns, under the pictures that stand in it; one that takes more than a text may still hold is left out.
     fn table(&mut self, name: &str) {
         let range = self.pass(name);
-        let next = core::mem::replace(&mut self.at, range.start);
-        let room = self.writer.room();
+        let (mut part, room) = (self.over(range), self.writer.room());
         let (mut grid, mut held): (Vec<Vec<String>>, usize) = (Vec::new(), 0);
-        while self.at < range.end && held <= room {
-            let token = self.tokens[self.at];
-            self.at += 1;
+        while held <= room
+            && let Some(token) = part.next()
+        {
             let Token::Open { name, attributes } = token else { continue };
             if has(attributes, "ltx_tr") {
                 grid.push(Vec::new());
             } else if has(attributes, "ltx_td") {
-                let cell = self.pass(name);
+                let cell = part.pass(name);
                 self.pictures_in(cell.clone());
                 let text = self.words(cell);
                 let across = html::attribute(attributes, "colspan").and_then(|count| count.parse().ok()).unwrap_or(1);
@@ -512,7 +513,6 @@ impl<'a> Paper<'a> {
                 }
             }
         }
-        self.at = next;
         let table = if held > room { String::new() } else { columns(&grid, room) };
         if !table.is_empty() {
             self.whole(Kind::Fixed, table);
@@ -522,23 +522,20 @@ impl<'a> Paper<'a> {
     /// Keeps a program in its lines; one that takes more than a text may still hold is left out.
     fn listing(&mut self, name: &str) {
         let range = self.pass(name);
-        let next = core::mem::replace(&mut self.at, range.start);
-        let (room, mut lines) = (self.writer.room(), String::new());
-        while self.at < range.end && lines.len() <= room {
-            let token = self.tokens[self.at];
-            self.at += 1;
+        let (mut part, room, mut lines) = (self.over(range), self.writer.room(), String::new());
+        while lines.len() <= room
+            && let Some(token) = part.next()
+        {
             let Token::Open { name, attributes } = token else { continue };
             if has(attributes, "ltx_listingline") {
-                let line = self.pass(name);
-                let mut text = String::new();
-                let mut part = self.over(line);
-                while let Some(token) = part.tokens.get(part.at).copied() {
-                    part.at += 1;
+                let line = part.pass(name);
+                let (mut line, mut text) = (self.over(line), String::new());
+                while let Some(token) = line.next() {
                     match token {
-                        Token::Open { name, attributes } if is_second(attributes) => drop(part.pass(name)),
+                        Token::Open { name, attributes } if is_second(attributes) => drop(line.pass(name)),
                         Token::Open { name, .. } if name.eq_ignore_ascii_case("math") => {
-                            let formula = part.pass(name);
-                            text += &formula::plain(&formula::runs(&part.tokens[formula]));
+                            let formula = line.pass(name);
+                            text += &formula::plain(&formula::runs(&line.tokens[formula]));
                         }
                         Token::Text(written) => text += &html::decode(written).replace('\n', ""),
                         _ => {}
@@ -547,7 +544,6 @@ impl<'a> Paper<'a> {
                 lines += &[&text, "\n"].concat();
             }
         }
-        self.at = next;
         self.whole(Kind::Fixed, if lines.len() > room { String::new() } else { lines });
     }
 }
@@ -685,6 +681,53 @@ mod tests {
     fn notes_stand_after_their_paragraph() {
         let body = "<p class=\"ltx_p\">Said<span class=\"ltx_note ltx_role_footnote\"><sup class=\"ltx_note_mark\">1</sup><span class=\"ltx_note_outer\"><span class=\"ltx_note_content\"><sup class=\"ltx_note_mark\">1</sup><span class=\"ltx_tag ltx_tag_note\">1</span>Not quite.</span></span></span> so.</p><p class=\"ltx_p\">Next.</p>";
         assert_eq!(read(body).markdown, "Said<sup>1</sup> so.\n\n> <sup>1</sup> Not quite.\n\nNext.\n");
+
+        let note = |mark: &str, text: &str| {
+            let mark = format!("<sup class=\"ltx_note_mark\">{mark}</sup>");
+            format!("<span class=\"ltx_note\">{mark}<span class=\"ltx_note_content\">{mark}{text}</span></span>")
+        };
+        let parts = "<span class=\"ltx_p\">Two</span><span class=\"ltx_p\">parts.</span>";
+        let body =
+            format!("<p class=\"ltx_p\">A{} and B{}.</p>", note("*", "<img src=\"a.png\"> One."), note("2", parts));
+        let paper = read(&body);
+        assert_eq!(
+            paper.markdown,
+            "A<sup>\\*</sup> and B<sup>2</sup>.\n\n> <sup>\\*</sup> One.\n\n> <sup>2</sup> Two parts.\n",
+            "each on a line of its own, its mark as it is written"
+        );
+        assert_eq!(paper.pictures, [], "without a picture");
+
+        let formula = "<span class=\"ltx_eqn_row\">x = 2</span>";
+        let program = "<span class=\"ltx_listing\"><span class=\"ltx_listingline\">a  *= 2</span></span>";
+        let body = format!("<p class=\"ltx_p\">C{}</p>", note("3", &["Let ", formula, " in ", program].concat()));
+        let expected = "C<sup>3</sup>\n\n> <sup>3</sup> Let x = 2 in a \\*= 2\n";
+        assert_eq!(read(&body).markdown, expected, "and without the marks of what stands by itself in it");
+
+        let body = format!("<p class=\"ltx_p\">D{}</p>", note("4", &["Out", &note("5", "In."), "er."].concat()));
+        let expected = "D<sup>4</sup>\n\n> <sup>5</sup> In.\n\n> <sup>4</sup> Out<sup>5</sup>er.\n";
+        assert_eq!(read(&body).markdown, expected, "one within another before it");
+    }
+
+    #[test]
+    fn text_goes_on_after_what_stands_in_it() {
+        let line = |body: &str| read(&format!("<p class=\"ltx_p\">{body}</p>")).markdown;
+        let icon = "<img src=\"icon.png\">";
+        assert_eq!(line(&[icon, " One."].concat()), "![](1)\n\nOne.\n");
+        let cell = "<span class=\"ltx_tabular\"><span class=\"ltx_tr\"><span class=\"ltx_td\">1</span></span></span>";
+        assert_eq!(line(&["One ", cell, " two."].concat()), "One\n\n```\n1\n```\n\ntwo.\n");
+        assert_eq!(line("One <span class=\"ltx_p\">two</span> three."), "One\n\ntwo\n\nthree.\n");
+        let framed = "<svg><foreignObject><span class=\"ltx_minipage\"><span class=\"ltx_p\">two</span></span></foreignObject></svg>";
+        assert_eq!(line(&["One ", framed, " three."].concat()), "One\n\ntwo\n\nthree.\n", "nor is a frame's lost");
+        let dot = "<svg width=\"5\" height=\"5\"><path d=\"M 0 0\"></path></svg>";
+        assert_eq!(line(&[dot, " is yes."].concat()), "\u{25CF} is yes.\n", "a mark may stand first");
+        let curve = "<svg width=\"99\" height=\"9\"><path d=\"M 0 0\"></path></svg>";
+        assert_eq!(line(&["One ", curve, " two."].concat()), "One two.\n", "a drawing within words is no figure");
+        let caption = format!("<figure>{icon}<figcaption>One {icon} two.</figcaption></figure>");
+        assert_eq!(read(&caption).markdown, "![](1)\n\n> One\n\n![](2)\n\n> two.\n", "each part as what it is");
+        let item =
+            |body: &str| read(&format!("<ul><li class=\"ltx_item\"><p class=\"ltx_p\">{body}</p></li></ul>")).markdown;
+        assert_eq!(item(&[icon, " One."].concat()), "![](1)\n\n- One.\n");
+        assert_eq!(item(&["One ", cell, " two."].concat()), "- One\n\n```\n1\n```\n\ntwo.\n", "an item has one mark");
     }
 
     #[test]
@@ -756,6 +799,17 @@ mod tests {
         {
             let deep = open.repeat(2 * html::DEEPEST);
             assert!(read(&[text, &deep, text].concat()).markdown.starts_with("One.\n"), "{open}");
+        }
+        let left_open = [
+            "<span class=\"ltx_note\"><p></span>",
+            "<svg><foreignObject class=\"ltx_minipage\"><p></foreignObject></svg>",
+            "<table class=\"ltx_tabular\"><tr class=\"ltx_tr\"><td class=\"ltx_td\"></table><img src=\"a.png\">",
+            "<div class=\"ltx_listing\"><p class=\"ltx_listingline\">1</div>",
+        ];
+        for part in left_open {
+            let paper = read(&[&part.repeat(html::DEEPEST), text].concat());
+            let count = [paper.pictures.len(), paper.markdown.matches('1').count()].into_iter().max();
+            assert!(count <= Some(html::DEEPEST) && paper.markdown.contains("One.\n"), "nothing is read twice: {part}");
         }
         let row = |cells: &str| {
             read(&format!("<table class=\"ltx_tabular\"><tr class=\"ltx_tr\">{cells}</tr></table>")).markdown

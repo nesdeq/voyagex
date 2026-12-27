@@ -5,6 +5,7 @@ use crate::base::lines;
 use crate::base::time::{MONDAY, Zone};
 use crate::domain::library::Section;
 use crate::domain::power::{BOOT_LIGHT, EDITION, MOST_LIGHT};
+use crate::gfx::face::{MEDIUM, TEXT_POINTS};
 
 /// The path in the home of the settings.
 pub const SETTINGS: &str = "state/settings";
@@ -19,9 +20,9 @@ const SECTION: &str = "section";
 const TIDIED: &str = "tidied";
 /// The names of the text sizes, the smallest first, and the place of the one a reader begins with.
 pub const SIZE_NAMES: [&str; SIZES] = ["Smallest", "Small", "Medium", "Large", "Largest"];
-const DEFAULT_SIZE: usize = 2;
+const DEFAULT_SIZE: usize = MEDIUM;
 /// How many text sizes there are.
-pub const SIZES: usize = 5;
+pub const SIZES: usize = TEXT_POINTS.len();
 /// The model that writes the briefs unless another is chosen.
 pub const DEFAULT_MODEL: &str = "gpt-6.1-terra";
 /// How hard a model may think about a brief: the efforts the default model takes besides none, the lightest first.

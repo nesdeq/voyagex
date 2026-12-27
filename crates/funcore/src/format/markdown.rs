@@ -3,6 +3,8 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::base::text;
+
 const HEADING: &str = "## ";
 const QUOTE: &str = "> ";
 const ITEM: &str = "- ";
@@ -111,6 +113,22 @@ pub fn lines(markdown: &str) -> impl Iterator<Item = (&str, Option<(u16, &str)>)
         is_fixed ^= line.trim_end() == FENCE;
         (line, picture(line).filter(|_| !is_fixed))
     })
+}
+
+/// An article's body on one line, as text that stands within a block: without its pictures, and without the marks of its blocks but those of items.
+pub fn one_line(markdown: &str) -> String {
+    let mut is_fixed = false;
+    let texts = lines(markdown).filter(|(_, picture)| picture.is_none()).map(|(line, _)| {
+        let is_fence = line.trim_end() == FENCE;
+        is_fixed ^= is_fence;
+        match [HEADING, QUOTE].iter().find_map(|mark| line.strip_prefix(mark)) {
+            _ if is_fence => String::new(),
+            _ if is_fixed => write(Kind::Paragraph, &escape(&text::line(line))),
+            Some(text) => write(Kind::Paragraph, text),
+            None => line.into(),
+        }
+    });
+    texts.filter(|text| !text.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
 /// The widths of an article's pictures with the names of their files.
@@ -250,6 +268,21 @@ mod tests {
             [(0, "a.1.png"), (105, "a.2.svg")],
             "and text that looks like one is none"
         );
+    }
+
+    #[test]
+    fn blocks_on_one_line() {
+        let blocks = [
+            write(Kind::Paragraph, &escape("> 2 * 3")),
+            write(Kind::Heading, "*One*"),
+            write(Kind::Quote, "- said"),
+            write(Kind::Picture(0), "a.png"),
+            write(Kind::Fixed, "> a *=  2\n \n![](b.png)"),
+            write(Kind::Item, "two"),
+        ];
+        let line = one_line(&blocks.join("\n\n"));
+        assert_eq!(line, "\\> 2 \\* 3 *One* \\- said \\> a \\*= 2 \\![](b.png) - two");
+        assert_eq!(parse(&line)[0].text, "> 2 * 3 One - said > a *= 2 ![](b.png) - two");
     }
 
     #[test]

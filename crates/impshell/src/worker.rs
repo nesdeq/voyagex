@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use voyagex_funcore::domain::edition::Order;
 use voyagex_funcore::domain::job::{Errands, Job};
-use voyagex_funcore::domain::work::{Outcome, Step};
+use voyagex_funcore::domain::work::{NOT_READ, Outcome, Step};
 use voyagex_funcore::net::http::Response;
 use voyagex_funcore::net::wpa;
 
@@ -31,7 +31,7 @@ fn serve(asks: &Receiver<Ask>, messages: &Sender<Message>, width: usize) {
     let client = sys::report(Client::new());
     let mut errands = Errands::new(width);
     while let Ok(asked) = asks.recv() {
-        take(&mut errands, asked);
+        take(&mut errands, asked, messages);
         run(&mut errands, client.as_ref(), asks, messages);
         if messages.send(Message::Quiet).is_err() {
             return;
@@ -39,11 +39,15 @@ fn serve(asks: &Receiver<Ask>, messages: &Sender<Message>, width: usize) {
     }
 }
 
-/// Takes in what is asked for, a job with its files as they are now.
-fn take(errands: &mut Errands, asked: Ask) {
+/// Takes in what is asked for, a job with its files as they are now; where one of them is not read the job is over.
+fn take(errands: &mut Errands, asked: Ask, messages: &Sender<Message>) {
     match asked {
         Ask::Do(job) => {
-            errands.ask(&job, &job.files().iter().map(|path| storage::text(path)).collect::<Vec<_>>());
+            let texts = job.files().iter().map(|path| storage::text(path)).collect::<io::Result<Vec<_>>>();
+            match sys::report(texts) {
+                Some(texts) => errands.ask(&job, &texts),
+                None => drop(messages.send(Message::Worked(job, Err(NOT_READ.into())))),
+            }
         }
         Ask::Stop(order) => errands.stop(&order),
     }
@@ -77,7 +81,7 @@ fn run(errands: &mut Errands, client: Option<&Client>, asks: &Receiver<Ask>, mes
     let mut steps = VecDeque::from(errands.step(Outcome::Begun));
     while let Some(step) = steps.pop_front() {
         let mut go_on = |outcome: Option<Outcome>| {
-            asks.try_iter().for_each(|asked| take(errands, asked));
+            asks.try_iter().for_each(|asked| take(errands, asked, messages));
             match outcome {
                 Some(outcome) => errands.step(outcome),
                 None => errands.unsent(),
@@ -88,7 +92,10 @@ fn run(errands: &mut Errands, client: Option<&Client>, asks: &Receiver<Ask>, mes
                 println!("{line}");
                 Vec::new()
             }
-            Step::Join => go_on(joined(wifi::join(&wpa::networks(&storage::text(wpa::SECRETS))))),
+            Step::Join => {
+                let secrets = storage::text(wpa::SECRETS);
+                go_on(joined(secrets.and_then(|secrets| wifi::join(&wpa::networks(&secrets)))))
+            }
             Step::Try(network) => go_on(joined(wifi::join(&[network]))),
             Step::Scan => go_on(Some(Outcome::Scanned(sys::report(wifi::scan()).as_deref()))),
             Step::Clock => {
@@ -123,5 +130,23 @@ fn run(errands: &mut Errands, client: Option<&Client>, asks: &Receiver<Ask>, mes
             }
         };
         steps.extend(next);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn job_whose_file_is_not_read_does_not_begin() {
+        let (messages, told) = mpsc::channel();
+        let mut errands = Errands::new(8);
+        // No file has a zero in its name, so that to read this one fails on every system.
+        let job = Job::Brief("\0".into());
+        take(&mut errands, Ask::Do(job.clone()), &messages);
+        assert!(matches!(told.try_recv(), Ok(Message::Worked(over, Err(why))) if over == job && why == NOT_READ));
+        assert_eq!(errands.step(Outcome::Begun), [], "and asks nothing of the network");
+        take(&mut errands, Ask::Do(Job::Models), &messages);
+        assert!(told.try_recv().is_err() && !errands.step(Outcome::Begun).is_empty(), "one that is not there is empty");
     }
 }

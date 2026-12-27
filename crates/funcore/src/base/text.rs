@@ -29,15 +29,20 @@ const WINDOWS: [char; 32] = [
     '\u{17E}', '\u{178}',
 ];
 
+/// The character of a byte of Windows-1252.
+pub fn windows(byte: u8) -> char {
+    match byte {
+        0x80..=0x9F => WINDOWS[usize::from(byte - 0x80)],
+        _ => char::from(byte),
+    }
+}
+
 /// The text of a page's bytes: UTF-8, and Windows-1252 where they are none, as old pages are written.
 pub fn decode(bytes: &[u8]) -> String {
     let mut text = String::with_capacity(bytes.len());
     for chunk in bytes.utf8_chunks() {
         text.push_str(chunk.valid());
-        text.extend(chunk.invalid().iter().map(|byte| match byte {
-            0x80..=0x9F => WINDOWS[usize::from(byte - 0x80)],
-            _ => char::from(*byte),
-        }));
+        text.extend(chunk.invalid().iter().copied().map(windows));
     }
     text
 }
@@ -63,6 +68,11 @@ pub fn day(text: &str) -> Option<&str> {
 /// How many words a text has.
 pub fn words(text: &str) -> usize {
     text.split_whitespace().filter(|word| word.chars().any(char::is_alphanumeric)).count()
+}
+
+/// A text on one line, each run of white space one space, with none at its ends.
+pub fn line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
@@ -104,5 +114,6 @@ mod tests {
     #[test]
     fn words_of_a_text() {
         assert_eq!(words("One, two \u{2014} three.\n\n## Four"), 4, "marks alone are no words");
+        assert_eq!((line(" One,\r\n\ttwo\u{A0} "), line("\n")), ("One, two".into(), String::new()));
     }
 }

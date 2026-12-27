@@ -172,7 +172,10 @@ pub fn first_fit(items: &[Item], width: i32) -> Vec<Line> {
         }
         last = Some(at);
         if is_forced {
-            lines.push(Line { start, end: at, ratio: 0 });
+            // A word wider than the line has ended its own already.
+            if start < at {
+                lines.push(Line { start, end: at, ratio: 0 });
+            }
             start = after(items, at);
             last = None;
         }
@@ -272,5 +275,8 @@ mod tests {
         let items = words(&[30, 150, 30]);
         let lines = total_fit(&items, 100);
         assert_eq!(boxes(&items, &lines), [vec![30], vec![150], vec![30]], "it stands alone and overhangs");
+        let items = words(&[30, 150]);
+        assert_eq!(boxes(&items, &total_fit(&items, 100)), [vec![30], vec![150]], "and no line follows the last one");
+        assert_eq!(first_fit(&words(&[]), 100).len(), 1, "though a paragraph without words is a line");
     }
 }

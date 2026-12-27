@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use crate::base::lines::FIELD_MOST;
 use crate::base::{text, time};
 use crate::domain::sources::Source;
-use crate::format::html::{self, Token};
+use crate::format::html::{self, Token, is_among};
 use crate::format::json::{self, Value};
 use crate::format::markdown::{self, Kind, LOWERED, RAISED, Style};
 use crate::format::{TEXT_MOST, plain};
@@ -124,12 +124,13 @@ pub struct Extract {
     pub words: usize,
 }
 
-/// What is kept of an open element: its place among the page's elements, whether it is one that holds an article's text or one that is dropped, and whether it is a paragraph or a part of a line of one.
+/// What is kept of an open element: its place among the page's elements, whether it is one that holds an article's text, one that is dropped or one that is written, and whether it is a paragraph or a part of a line of one.
 #[derive(Default)]
 struct Element {
     at: usize,
     is_body: bool,
     is_dropped: bool,
+    is_written: bool,
     in_paragraph: bool,
 }
 
@@ -152,26 +153,32 @@ impl<'a> Open<'a> {
         self.bodies > 0
     }
 
+    /// Whether what follows is an article's text.
+    fn is_writing(&self) -> bool {
+        self.in_body() && !self.is_dropping()
+    }
+
     /// Opens an element that has a closing tag.
     fn open(&mut self, name: &'a str, is_body: bool, is_dropped: bool) {
         let in_paragraph = match html::is_inline(name) {
             true => self.elements.last().is_some_and(|last| last.in_paragraph),
             false => name.eq_ignore_ascii_case(PARAGRAPH),
         };
-        self.elements.open(name, Element { at: self.count, is_body, is_dropped, in_paragraph });
+        let is_written = self.is_writing() && !is_dropped;
+        self.elements.open(name, Element { at: self.count, is_body, is_dropped, is_written, in_paragraph });
         self.count += 1;
         self.bodies += usize::from(is_body);
         self.dropped += usize::from(is_dropped);
     }
 
-    /// Closes an element and those that are open in it, and returns their names, the innermost first.
+    /// Closes an element and those that are open in it, and returns the names of those that are written, the innermost first.
     fn close(&mut self, name: &str) -> Vec<&'a str> {
         let closed = self.elements.close(name);
         for (_, element) in &closed {
             self.bodies -= usize::from(element.is_body);
             self.dropped -= usize::from(element.is_dropped);
         }
-        closed.into_iter().map(|(name, _)| name).collect()
+        closed.into_iter().filter(|(_, element)| element.is_written).map(|(name, _)| name).collect()
     }
 
     /// Closes the paragraph that an element of this name ends by beginning.
@@ -181,10 +188,6 @@ impl<'a> Open<'a> {
             false => Vec::new(),
         }
     }
-}
-
-fn is_among(name: &str, names: &[&str]) -> bool {
-    names.iter().any(|known| name.eq_ignore_ascii_case(known))
 }
 
 fn is_void(name: &str) -> bool {
@@ -263,30 +266,35 @@ pub fn extract(source: Option<Source>, page: &str) -> Result<Extract, &'static s
     let mut writer = Writer::default();
     let mut open = Open::default();
     for token in &tokens {
-        let (in_body, is_dropping) = (open.in_body(), open.is_dropping());
-        let is_written = in_body && !is_dropping;
         let closed = match token {
             Token::Open { name, .. } => open.end_paragraph(name),
             Token::Close(name) => open.close(name),
             _ => Vec::new(),
         };
-        closed.into_iter().filter(|_| is_written).for_each(|name| writer.close(name));
+        closed.into_iter().for_each(|name| writer.close(name));
         match token {
-            Token::Open { name, attributes } => {
-                if is_written {
+            Token::Open { name, .. } if is_void(name) => {
+                if open.is_writing() {
                     writer.open(name);
                 }
-                if !is_void(name) {
-                    let is_body =
-                        !in_body && class.map_or(body == Some(open.count), |class| has_class(attributes, &[class]));
-                    let is_foreign = is_among(name, &DROPPED)
-                        || has_class(attributes, dropped)
-                        || (known.is_none() && is_hidden(attributes));
-                    open.open(name, is_body, in_body && is_foreign);
-                }
             }
-            Token::Text(text) if is_written => writer.text(&html::decode(text)),
-            Token::Raw(text) if is_written => writer.text(text),
+            Token::Open { name, attributes } => {
+                let in_body = open.in_body();
+                let is_body =
+                    !in_body && class.map_or(body == Some(open.count), |class| has_class(attributes, &[class]));
+                let is_foreign = is_among(name, &DROPPED)
+                    || has_class(attributes, dropped)
+                    || (known.is_none() && is_hidden(attributes));
+                if open.is_writing() && !is_foreign {
+                    writer.open(name);
+                } else if open.is_writing() && !html::is_inline(name) {
+                    // What is left out of a line still parts its words.
+                    writer.is_space_due = true;
+                }
+                open.open(name, is_body, in_body && is_foreign);
+            }
+            Token::Text(text) if open.is_writing() => writer.text(&html::decode(text)),
+            Token::Raw(text) if open.is_writing() => writer.text(text),
             Token::Close(_) | Token::Text(_) | Token::Raw(_) | Token::Code(_) => {}
         }
     }
@@ -301,7 +309,12 @@ pub fn extract(source: Option<Source>, page: &str) -> Result<Extract, &'static s
     let (mut about, is_by_itself) = about(&tokens);
     if about.author.is_empty() && known.is_none() {
         if let Some((author, rest)) = byline(&markdown) {
-            return Ok(Extract { markdown: rest.into(), words: text::words(rest), author, ..about });
+            let (markdown, words) = match text::words(rest) {
+                words @ LEAST_WORDS.. => (rest.into(), words),
+                // The name stands under the text.
+                _ => (markdown, words),
+            };
+            return Ok(Extract { markdown, words, author, ..about });
         }
         if is_by_itself {
             about.author.clone_from(&about.publication);
@@ -771,6 +784,28 @@ mod tests {
     }
 
     #[test]
+    fn what_is_dropped_leaves_nothing_open() {
+        let read = |between: &str| {
+            let page = foreign("", 400).replace("<p class=\"pullquote\">Pulled.</p>", between);
+            extract(None, &page).expect("an article").markdown
+        };
+        let alone = read("");
+        for between in [
+            "<blockquote class=\"instagram-media\"><p>A post.</p></blockquote>",
+            "<ul><li class=\"related-story\">Another</li></ul>",
+            "<strong class=\"widget-title\">Sign up</strong>",
+            "<h2 class=\"related\">More</h2>Loose words.",
+            "<p class=\"pullquote\">Pulled.",
+            "<blockquote><aside>Beside</blockquote>",
+        ] {
+            assert_eq!(read(between), alone, "{between}");
+        }
+        assert!(read("<p>One<svg></svg>two<span class=\"widget\">x</span>.</p>").contains("\n\nOne two.\n\n"));
+        let item = read("<ul><li>One<p class=\"pullquote\">Pulled.</p>two.</li></ul>");
+        assert!(item.contains("\n\n- One two.\n\n"), "nor does its end close what it stands in");
+    }
+
+    #[test]
     fn page_cut_short_for_strangers() {
         let data = |count: usize| format!("<script>window.post=\"{{\\\"wordcount\\\":{count}}}\"</script>");
         assert_eq!(extract(None, &foreign(&data(1300), 400)), Err(CUT), "the page itself says that there is more");
@@ -836,6 +871,11 @@ mod tests {
         };
         let opening = "<h2>A Long Walk</h2><p>What it is of.</p><p><strong>By Anna B. Writer</strong> Dec 9, 2026</p>";
         assert_eq!(read("", opening), ("Anna B. Writer".into(), 499), "from over the text, which then begins itself");
+        let under = foreign("", 400)
+            .replace("<h2>A Heading</h2>", "")
+            .replace("</div></div><div", "</div><p>By A. Writer</div><div");
+        let under = extract(None, &under).expect("an article");
+        assert_eq!((under.author.as_str(), under.words), ("A. Writer", 403), "or from under it, which is kept whole");
         assert_eq!(read("", "<p>By noon it rained on us all.</p>").0, "", "a sentence that begins so names nobody");
         let link = "<p>With <a href=\"/authors/anna-writer/\">Anna Writer</a>, <a href=\"/authors\">and others</a></p>";
         assert_eq!(read("", link).0, "Anna Writer", "or from the link to the author's page");

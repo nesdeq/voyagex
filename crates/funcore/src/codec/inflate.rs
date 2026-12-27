@@ -62,11 +62,12 @@ pub fn gunzip(file: &[u8], most: usize) -> Result<Vec<u8>, Flaw> {
 fn read(stream: &[u8], most: usize) -> Result<(Vec<u8>, usize), Flaw> {
     let mut bits = Bits { bytes: stream, at: 0, held: 0, count: 0 };
     let mut bytes = Vec::new();
+    let fixed = (Code::fixed_literals()?, Code::fixed_distances()?);
     loop {
         let is_last = bits.take(1)? == 1;
         match bits.take(2)? {
             0 => stored(&mut bits, &mut bytes)?,
-            1 => coded(&mut bits, &mut bytes, &Code::fixed_literals()?, &Code::fixed_distances()?, most)?,
+            1 => coded(&mut bits, &mut bytes, &fixed.0, &fixed.1, most)?,
             2 => {
                 let (literals, distances) = dynamic(&mut bits)?;
                 coded(&mut bits, &mut bytes, &literals, &distances, most)?;

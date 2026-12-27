@@ -159,7 +159,7 @@ All commands: [architecture.md](architecture.md#flash-and-control).
 - The USB console is a root shell for whoever holds the cable. Wi-Fi passphrases and the OpenAI key lie on the Kindle as plain files.
 - Wi-Fi is on only for a fetch, a brief, an archive, a scan, joining a network or listing the models.
 - An open list of Hacker News or The Electric Typewriter downloads the pages it links to, so their sites see a request from you. `Stop` or leaving the list ends that.
-- textfiles.com has no HTTPS, so its lists and texts come in the clear. Everything else comes over HTTPS.
+- textfiles.com has no HTTPS, so its lists and texts come in the clear, as does a page whose `http` address names a port of its own. Everything else comes over HTTPS.
 - An article's text goes to OpenAI only when you tap `Write brief`, with `store` set to `false`.
 
 ## Fork it

@@ -509,16 +509,16 @@ pub fn decode(file: &[u8]) -> Result<(usize, usize, Vec<u8>), Flaw> {
     if file.get(..4) != Some(CONTAINER) || file.get(8..HEAD) != Some(KIND) {
         return Err(Flaw);
     }
-    let mut at = HEAD;
+    let mut rest = &file[HEAD..];
     loop {
-        let size = le32(file, at + 4).ok_or(Flaw)? as usize;
-        let start = at + CHUNK_HEAD;
-        if file.get(at..at + 4) == Some(LOSSY) {
+        let size = le32(rest, 4).ok_or(Flaw)? as usize;
+        let body = &rest[CHUNK_HEAD..];
+        if rest.starts_with(LOSSY) {
             // A file cut short shows what came of it.
-            return frame(&file[start..file.len().min(start.saturating_add(size))]);
+            return frame(&body[..size.min(body.len())]);
         }
         // A chunk of an odd length has a byte more.
-        at = start.checked_add(size).and_then(|end| end.checked_add(size % 2)).ok_or(Flaw)?;
+        rest = size.checked_add(size % 2).and_then(|size| body.get(size..)).ok_or(Flaw)?;
     }
 }
 
@@ -725,6 +725,15 @@ mod tests {
         assert_eq!(decode(b"not a picture"), Err(Flaw), "another kind of file");
         assert_eq!(decode(&file[..HEAD]), Err(Flaw), "a container without a picture");
         assert_eq!(decode(&file[..24]), Err(Flaw), "a file cut before its picture begins");
+        let after = |size: u32| {
+            let chunk = [&b"JUNK"[..], &size.to_le_bytes(), &[0; 4]].concat();
+            decode(&[&file[..HEAD], &chunk, &file[HEAD..]].concat()).is_ok()
+        };
+        assert_eq!(
+            [4, 3, 5, u32::MAX - 1, u32::MAX].map(after),
+            [true, true, false, false, false],
+            "a chunk before it"
+        );
         let mut vast = file.to_vec();
         vast[26..30].fill(0xFF);
         assert_eq!(decode(&vast), Err(Flaw), "16383 by 16383 pixels in a thousand bytes");

@@ -1,6 +1,7 @@
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use crate::base::text;
 use crate::domain::archive::{BY, Line, is_readable};
 use crate::domain::sources::Source;
 use crate::format::html::{self, Token};
@@ -39,7 +40,7 @@ pub fn lines(page: &str) -> Vec<Line> {
             Token::Text(text) => link.iter_mut().for_each(|(_, written)| written.push_str(&html::decode(text))),
             Token::Close(name) if name.eq_ignore_ascii_case("a") => {
                 let Some((url, text)) = link.take() else { continue };
-                let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                let text = text::line(&text);
                 if text.is_empty() {
                     continue;
                 }

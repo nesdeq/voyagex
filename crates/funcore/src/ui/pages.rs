@@ -115,6 +115,12 @@ pub struct Sorting {
     pub is_asked: bool,
 }
 
+impl Sorting {
+    /// That of a screen which shows no articles to be managed.
+    pub const NONE: &Self =
+        &Self { filter: Filter { standing: Standing::Unread, source: None }, ticked: BTreeSet::new(), is_asked: false };
+}
+
 /// What a tap asks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Act {

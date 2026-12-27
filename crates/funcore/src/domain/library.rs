@@ -6,7 +6,7 @@ use core::cmp::{Ordering, Reverse};
 
 use crate::base::lines::{FIELD, field};
 use crate::base::text;
-use crate::codec::{jpeg, png, webp};
+use crate::codec::{self, png};
 use crate::domain::sources::{Kind, Source};
 use crate::gfx::drawing;
 use crate::gfx::picture::Picture;
@@ -151,8 +151,7 @@ pub fn image_ending(image: &[u8]) -> Option<&'static str> {
 
 /// An image as it was fetched, made ready for a panel of a width: gray, no wider than the panel, as a PNG file.
 pub fn lead(image: &[u8], width: usize) -> Option<Vec<u8>> {
-    let decoded = jpeg::decode(image, width).or_else(|_| png::decode(image)).or_else(|_| webp::decode(image));
-    let (wide, high, pixels) = decoded.ok()?;
+    let (wide, high, pixels) = codec::decode(image, width).ok()?;
     let mut picture = Picture::of(wide, high, pixels);
     if wide > width {
         picture = scale(&picture, width, (high * width / wide).max(1));
@@ -160,10 +159,14 @@ pub fn lead(image: &[u8], width: usize) -> Option<Vec<u8>> {
     Some(png::encode(picture.width(), picture.height(), picture.pixels()))
 }
 
-/// A picture within a text as it was fetched, made ready in the same way; a drawing is drawn at the panel's width.
+/// A picture within a text as it was fetched, made ready in the same way; a drawing is drawn at the panel's width, or less wide where it would be too high.
 pub fn figure(file: &[u8], width: usize) -> Option<Vec<u8>> {
     lead(file, width).or_else(|| {
-        let picture = drawing::paint(core::str::from_utf8(file).ok()?, width, &|_, _, _| None)?;
+        let file = core::str::from_utf8(file).ok()?;
+        let (wide, high) = drawing::size(file)?;
+        let growth = (width as f32 / wide).min((width * drawing::TALLEST) as f32 / high);
+        let pixels = |side: f32| ((side * growth + 0.5) as usize).max(1);
+        let picture = drawing::paint(file, (pixels(wide), pixels(high)), &|_, _, _| None)?;
         Some(png::encode(picture.width(), picture.height(), picture.pixels()))
     })
 }
@@ -466,6 +469,16 @@ mod tests {
         );
         let bare = Entry::of_file("library/aeon/b.md", "---\ntitle: B\n---\n\nText.\n").expect("an article file");
         assert_eq!(bare.key, "library/aeon/b.md", "without an address its path tells it");
+    }
+
+    #[test]
+    fn drawing_is_made_ready_as_wide_as_the_panel() {
+        let size = |plane: &str| {
+            let file = format!("<svg viewBox=\"0 0 {plane}\"></svg>");
+            figure(file.as_bytes(), 10).as_deref().and_then(png::size)
+        };
+        assert_eq!([size("4 2"), size("1 1000")], [Some((10, 5)), Some((1, 20))], "but no higher than any panel");
+        assert_eq!(figure(b"<html>", 10), None);
     }
 
     #[test]

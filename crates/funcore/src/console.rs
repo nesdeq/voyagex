@@ -66,7 +66,7 @@ pub enum Reply<'a> {
 pub enum Verdict {
     /// The request is done, a shell command with status 0.
     Taken,
-    /// The shell command ended with this status, or by a signal with none.
+    /// The shell command ended with this status; with none a signal ended it, or it did not start.
     Failed(Option<i32>),
     /// The line was no request.
     Refused,

@@ -43,11 +43,6 @@ impl Job {
         }
     }
 
-    /// The text of the list a fetch names, the last of its files; none where it names no list.
-    fn list(texts: &[String]) -> &str {
-        texts.get(3).map_or("", String::as_str)
-    }
-
     /// Whether it is about the same thing as another, of which nothing is to be said any more once it runs.
     pub fn replaces(&self, other: &Self) -> bool {
         match (self, other) {
@@ -59,11 +54,11 @@ impl Job {
 
     /// The work, from the texts of its files, for a panel of a width.
     fn work(&self, texts: &[String], width: usize) -> Box<dyn Work + Send> {
-        let text = |at: usize| texts.get(at).map_or("", String::as_str);
+        let text = |at: usize| text(texts, at);
         match self {
             Self::Fetch(order) => {
-                let mut fetch = Fetch::new(text(0), text(1), text(2), width);
-                fetch.take(order, Self::list(texts));
+                let mut fetch = Fetch::new(text(0), text(1), width);
+                fetch.take(order, text(2), text(3));
                 Box::new(fetch)
             }
             Self::Brief(path) => Box::new(Request::brief(text(0), text(1), text(2), path)),
@@ -72,6 +67,11 @@ impl Job {
             Self::Models => Box::new(Request::models(text(0))),
         }
     }
+}
+
+/// The text at a place among those of a job's files; empty where there is none.
+fn text(texts: &[String], at: usize) -> &str {
+    texts.get(at).map_or("", String::as_str)
 }
 
 /// How a piece of work stands.
@@ -120,7 +120,7 @@ impl Errands {
     pub fn ask(&mut self, job: &Job, texts: &[String]) {
         let mut place = self.errands.len();
         if let Job::Fetch(order) = job {
-            if self.errands.iter_mut().any(|errand| errand.work.take(order, Job::list(texts))) {
+            if self.errands.iter_mut().any(|errand| errand.work.take(order, text(texts, 2), text(texts, 3))) {
                 return;
             }
             place = 0;

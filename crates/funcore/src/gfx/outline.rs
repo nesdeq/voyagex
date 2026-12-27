@@ -40,11 +40,12 @@ impl Purse {
     }
 }
 
-/// The square root, by Newton's steps from a guess that is right in its power of two; 0 of what has none.
+/// The square root, by Newton's steps from a guess that is right in its power of two; 0 of what has none, and that of the largest number where there is no end.
 pub fn root(value: f32) -> f32 {
     if value.is_nan() || value <= 0.0 {
         return 0.0;
     }
+    let value = value.min(f32::MAX);
     let guess = f32::from_bits((value.to_bits() >> 1) + HALF_BIAS);
     (0..3).fold(guess, |guess, _| (guess + value / guess) / 2.0)
 }
@@ -272,9 +273,10 @@ impl Pen {
             return Vec::new();
         }
         let mut line = line.clone();
-        line.points.dedup();
-        if line.is_closed && line.points.first() == line.points.last() {
-            line.points.pop();
+        line.points.dedup_by(|next, kept| is_one(*kept, *next));
+        if line.is_closed {
+            let last = line.points.iter().rposition(|point| !is_one(line.points[0], *point));
+            line.points.truncate(last.map_or(0, |last| last + 1));
         }
         if self.dashes.iter().sum::<f32>() > NEAR {
             return self.dashed(&line, purse).iter().flat_map(|dash| self.whole(dash, purse)).collect();
@@ -368,8 +370,9 @@ impl Pen {
             points.extend(line.points.first());
         }
         let mut dashes = Vec::new();
-        let (mut place, mut left) = (0, self.dashes[0]);
-        let mut dash = vec![points[0]];
+        // A dash of less than nothing would lead off the line.
+        let (mut place, mut left) = (0, self.dashes[0].max(0.0));
+        let mut dash = Vec::from_iter(points.first().copied());
         for pair in points.windows(2) {
             let (mut from, to) = (pair[0], pair[1]);
             loop {
@@ -398,9 +401,15 @@ impl Pen {
         if place % 2 == 0 {
             dashes.push(Line { points: dash, is_closed: false });
         }
-        dashes.iter_mut().for_each(|dash| dash.points.dedup());
+        dashes.iter_mut().for_each(|dash| dash.points.dedup_by(|next, kept| is_one(*kept, *next)));
         dashes
     }
+}
+
+/// Whether two points lie so near to each other that no direction leads from one to the other.
+fn is_one(from: Point, to: Point) -> bool {
+    let (x, y) = (to.0 - from.0, to.1 - from.1);
+    !(x * x + y * y).is_normal()
 }
 
 /// The directions of a piece of a line and of its side, each of length one.
@@ -630,6 +639,27 @@ mod tests {
     }
 
     #[test]
+    fn pens_pass_over_points_that_are_one() {
+        let round = Pen { width: 2.0, cap: Cap::Round, join: Join::Round, ..Pen::default() };
+        let dashed = |dashes: &[f32]| Pen { dashes: dashes.into(), ..round.clone() };
+        let areas = |pen: &Pen, data: &str| -> Vec<_> {
+            lines(data).iter().flat_map(|line| pen.stroke(line, &Purse::of(0))).collect()
+        };
+        for pen in [round.clone(), dashed(&[3.0]), dashed(&[-1e30, 2e30])] {
+            // The square of the first is no number of full precision, those of the others are nothing.
+            for near in ["1e-20", "1e-23", "1e-30"] {
+                assert_eq!(areas(&pen, &format!("M0 0L{near} 0")), areas(&pen, "M0 0L0 0"), "a dot");
+                assert_eq!(areas(&pen, &format!("M0 0H9V{near}L0 0")), areas(&pen, "M0 0H9L0 0"), "a corner");
+                let around = format!("M0 0H4V4L{near} {near}L0 {near}Z");
+                assert_eq!(areas(&pen, &around), areas(&pen, "M0 0H4V4Z"), "and where a line leads back");
+            }
+            assert_eq!(areas(&pen, "M1 1L1 1Z"), [[]; 0], "a way around nothing");
+        }
+        let begun = |first: f32| areas(&dashed(&[first, 2e30]), "M0 0H9");
+        assert_eq!([-3.0, -1e30, 1e-20].map(begun), [0.0; 3].map(begun), "a dash of next to nothing or less is a dot");
+    }
+
+    #[test]
     fn what_falls_short_makes_and_paints_nothing_more() {
         assert_eq!([0, usize::MAX].map(|file| Purse::of(file).0.get()), [GROWTH_LEAST, HELD_MOST]);
         let purse = Purse(Cell::new(100));
@@ -660,5 +690,6 @@ mod tests {
         assert!((map.scale() - 2.0).abs() < 1e-3);
         assert_eq!(Map::scaled(1.0, 0.0).back(), None);
         assert_eq!((floor(-0.5), floor(2.5), root(0.0)), (-1, 2, 0.0));
+        assert!((root(f32::INFINITY) / 1.844_674e19 - 1.0).abs() < 1e-3, "the root of all numbers is one still");
     }
 }

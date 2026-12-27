@@ -124,7 +124,7 @@ impl Shell {
         let mut steps = VecDeque::from(self.tell(happening));
         while let Some(step) = steps.pop_front() {
             let next = match step {
-                Step::List => self.tell(Happening::Listed(&self.files.clone())),
+                Step::List => self.tell(Happening::Listed(Some(&self.files.clone()))),
                 Step::Read(path) => {
                     // The fixtures hold a lead image as a fetch would get it; what a fetch keeps ready of it is made here.
                     let bytes = match path.strip_suffix(LEAD) {
@@ -133,7 +133,7 @@ impl Shell {
                             .and_then(|image| library::lead(&image, WIDTH)),
                         None => fs::read(Path::new(FIXTURES).join(&path)).ok(),
                     };
-                    self.tell(Happening::Loaded { path: &path, bytes: &bytes.unwrap_or_default() })
+                    self.tell(Happening::Loaded { path: &path, bytes: Some(&bytes.unwrap_or_default()) })
                 }
                 Step::Suspend => self.tell(Happening::Refused),
                 Step::ReadSupply => self.tell(Happening::Supply { battery: BATTERY, cable: "0" }),
@@ -251,8 +251,8 @@ fn main() {
         let settings = Settings { theme, size, zone_rule, ..Settings::default() }.write();
         let edition = Edition { fetched: MOMENT, kept: 6, failed: 0, closed: 2 }.write();
         let setup = Setup {
-            settings: &settings,
-            index: &index,
+            settings: Some(&settings),
+            index: Some(&index),
             edition: &edition,
             patterns: &patterns,
             exceptions: &exceptions,
@@ -271,7 +271,7 @@ fn main() {
             }
         }
         // The first start: nothing is kept and the edition is due; then its articles come one by one.
-        let empty = Setup { index: "", edition: "", ..setup };
+        let empty = Setup { index: Some(""), edition: "", ..setup };
         let (view, fonts) = (View::new(&empty, WIDTH as i32), strikes(theme, size));
         let mut first = Shell { view, picture: Picture::new(WIDTH, HEIGHT, WHITE), fonts, files: Vec::new() };
         first.feed(Happening::Started);

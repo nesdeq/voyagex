@@ -3,12 +3,13 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::base::text;
 use crate::domain::job::Job;
 use crate::domain::library::{self, AUTHOR, File, PUBLICATION, PUBLISHED, SOURCE, TITLE};
 use crate::domain::settings::{Language, Settings};
 use crate::domain::work::{Made, NO_NETWORK, NOT_KEPT, Outcome, Step, Work};
 use crate::format::json::{self, Value};
-use crate::format::markdown;
+use crate::format::markdown::{self, Kind};
 use crate::net::http::{OK, Url};
 
 /// The path in the home of the OpenAI API key.
@@ -170,12 +171,12 @@ pub fn brief(status: u16, answer: &str, settings: &Settings, article: &str) -> R
         let items = part.map_or(&[][..], Value::items).iter().filter_map(Value::as_text);
         let body = match set {
             Set::Text => part.and_then(Value::as_text).unwrap_or_default().trim().to_string(),
-            Set::Items(..) => items.map(|item| format!("- {}\n", item.trim())).collect(),
+            Set::Items(..) => items.map(|item| markdown::write(Kind::Item, &text::line(item)) + "\n").collect(),
             // A passage the article does not hold letter for letter is no quote of it.
             Set::Quotes(..) => items
                 .map(str::trim)
                 .filter(|quote| !quote.is_empty() && article.iter().any(|block| block.contains(quote)))
-                .map(|quote| format!("> {quote}\n\n"))
+                .map(|quote| markdown::write(Kind::Quote, &markdown::escape(&text::line(quote))) + "\n\n")
                 .collect(),
         };
         if !body.trim().is_empty() {
@@ -373,6 +374,20 @@ mod tests {
         let german = Settings { language: Language::German, ..Settings::default() };
         let brief = super::brief(200, &answer(&parts), &german, ARTICLE).expect("a brief");
         assert!(brief.starts_with("## These\n\n") && brief.contains("## Warum es z\u{E4}hlt\n\n"), "German headings");
+    }
+
+    #[test]
+    fn quotes_keep_the_articles_signs() {
+        let (said, poem) = ("2 * 3 * 4 <sup> \\", "One\n\n> two");
+        let written = [(Kind::Paragraph, &*markdown::escape(said)), (Kind::Fixed, poem)];
+        let body = written.map(|(kind, text)| markdown::write(kind, text)).join("\n\n");
+        let article = ["---\ntitle: A\n---\n\n", &body].concat();
+        let parts = Value::object([("points", list(&["*One*\n\n- two"])), ("quotes", list(&[said, poem]))]);
+        let brief = brief(200, &answer(&parts), &Settings::default(), &article).expect("a brief");
+        let blocks = markdown::parse(&brief);
+        let read: Vec<(Kind, &str)> = blocks.iter().map(|block| (block.kind, block.text.as_str())).collect();
+        assert_eq!(read[1], (Kind::Item, "One - two"), "a point is one line, whose marks are the model's");
+        assert_eq!(read[3..5], [(Kind::Quote, said), (Kind::Quote, "One > two")]);
     }
 
     #[test]

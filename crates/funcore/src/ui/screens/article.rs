@@ -158,9 +158,9 @@ impl Figure {
     fn made(&self, canvas: &Canvas, pictures: &Pictures) -> Option<Picture> {
         let (_, bytes) = pictures.get(self.file)?;
         let picture = match drawing_of(bytes) {
-            Some(text) => {
-                drawing::paint(text, self.width as usize, &|words, ems, lines| set_words(canvas, words, ems, lines))?
-            }
+            Some(text) => drawing::paint(text, (self.width as usize, self.height as usize), &|words, ems, lines| {
+                set_words(canvas, words, ems, lines)
+            })?,
             None => png::decode(bytes).ok().map(|(wide, high, pixels)| Picture::of(wide, high, pixels))?,
         };
         Some(shown(&picture, self.width, self.height))
@@ -533,6 +533,27 @@ mod tests {
             let lines = content.height * PIXEL / leading;
             let spare = (content.height - lines * look.leading).abs();
             assert!(2 * spare <= look.leading, "{face}: {lines} lines are the nearest to its leading, {spare} apart");
+        }
+    }
+
+    #[test]
+    fn a_drawing_is_painted_as_large_as_it_is_shown() {
+        let look = themes::look(Theme::Book, 0);
+        let (mut picture, fonts) = (Picture::new(1, 1, WHITE), Fonts::default());
+        let canvas = Canvas { picture: &mut picture, fonts: &fonts, look: &look };
+        let block = markdown::parse("![](a.svg)").remove(0);
+        // One is more than twice as high as it is wide, the other has no whole number of rows; the area ends between two.
+        for (plane, area, size, end) in
+            [("100 400", "M0 0H100V101H0Z", [300, 1200], 303), ("300 110", "M0 0H300V55H0Z", [820, 300], 150)]
+        {
+            let file = format!("<svg viewBox=\"0 0 {plane}\"><path d=\"{area}\"/></svg>");
+            let pictures = [(String::from("a.svg"), file.into_bytes())];
+            let figure = Figure::of(&block, &pictures, 0, [size[0], 1200]).expect("a drawing");
+            assert_eq!([figure.width, figure.height], size);
+            let made = figure.made(&canvas, &pictures).expect("a drawing");
+            let (inked, bare) = made.pixels().split_at((size[0] * end) as usize);
+            let is_sharp = inked.iter().all(|pixel| *pixel == 0) && bare.iter().all(|pixel| *pixel == WHITE);
+            assert!(is_sharp, "{plane}: no edge is blurred");
         }
     }
 

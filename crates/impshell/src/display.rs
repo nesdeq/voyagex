@@ -169,9 +169,10 @@ impl Display {
             temp: TEMP_USE_AUTO,
             ..Update::default()
         };
-        sys::ioctl(&self.file, &MXCFB_SEND_UPDATE, &mut update)?;
+        let path = Path::new(DEVICE);
+        sys::ioctl(&self.file, &MXCFB_SEND_UPDATE, &mut update).map_err(sys::at(path))?;
         let mut marker = Marker { update_marker: self.marker, ..Marker::default() };
-        sys::ioctl(&self.file, &MXCFB_WAIT_FOR_UPDATE_COMPLETE, &mut marker)
+        sys::ioctl(&self.file, &MXCFB_WAIT_FOR_UPDATE_COMPLETE, &mut marker).map_err(sys::at(path))
     }
 }
 

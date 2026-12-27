@@ -21,6 +21,10 @@ const RESTART_INTERVAL: u8 = 0xDD;
 const TEMPORARY: u8 = 0x01;
 const BLOCK: usize = 8;
 const COEFFICIENTS: usize = BLOCK * BLOCK;
+/// The most blocks a unit holds of a component across or down (ITU T.81, B.2.2).
+const SAMPLINGS: usize = 4;
+/// The longest side of a unit, which is read whole however little of it the picture shows.
+pub const UNIT: usize = SAMPLINGS * BLOCK;
 #[rustfmt::skip]
 const ZIGZAG: [u8; COEFFICIENTS] = [
     0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
@@ -465,9 +469,12 @@ impl Tables {
         let count = usize::from(*body.first().ok_or(Flaw)?);
         let (named, rest) = body[1..].split_at_checked(2 * count).ok_or(Flaw)?;
         let &[first, last, bits] = rest else { return Err(Flaw) };
-        let mut parts = Vec::new();
+        let mut parts: Vec<(usize, _, _)> = Vec::new();
         for part in named.chunks(2) {
-            let index = frame.components.iter().position(|component| component.id == part[0]).ok_or(Flaw)?;
+            // Some files give their components one id: they are told by their order, and none is coded twice.
+            let is_left = |index: &usize| parts.iter().all(|(taken, _, _)| taken != index);
+            let mut meant = (0..frame.components.len()).filter(|index| frame.components[*index].id == part[0]);
+            let index = meant.find(is_left).ok_or(Flaw)?;
             parts.push((index, table(&self.dc, part[1] >> 4), table(&self.ac, part[1] & 15)));
         }
         let (first, last, low) = (usize::from(first), usize::from(last), u32::from(bits & 15));
@@ -492,7 +499,7 @@ fn frame(body: &[u8], file_bytes: usize) -> Result<Frame, Flaw> {
     let mut components = Vec::new();
     for part in parts.get(..3 * usize::from(count)).ok_or(Flaw)?.chunks(3) {
         let (across, down) = (usize::from(part[1] >> 4), usize::from(part[1] & 15));
-        if !(1..=4).contains(&across) || !(1..=4).contains(&down) || usize::from(part[2]) >= TABLES {
+        if [across, down].iter().any(|count| !(1..=SAMPLINGS).contains(count)) || usize::from(part[2]) >= TABLES {
             return Err(Flaw);
         }
         components.push(Component { id: part[0], across, down, quant: usize::from(part[2]) });
@@ -726,6 +733,19 @@ mod tests {
             let again = [whole, header, &[0x55; COEFFICIENTS], end].concat();
             assert_eq!(decode(&again, WIDTH), decode(file, WIDTH), "{name}");
         }
+    }
+
+    #[test]
+    fn scan_names_each_component_once() {
+        let (_, file, _) = PICTURES[0];
+        let place = |marker: u8| file.windows(2).position(|pair| pair == [MARKER, marker]).expect("a marker");
+        let in_frame = [10, 13, 16].map(|at| place(BASELINE) + at);
+        let in_scan = [5, 7, 9].map(|at| place(START_OF_SCAN) + at);
+        let mut one = file.to_vec();
+        in_scan.into_iter().for_each(|at| one[at] = file[in_frame[0]]);
+        assert_eq!(decode(&one, WIDTH), Err(Flaw), "one component three times");
+        in_frame.into_iter().for_each(|at| one[at] = file[in_frame[0]]);
+        assert_eq!(decode(&one, WIDTH), decode(file, WIDTH), "three that bear one id");
     }
 
     #[test]

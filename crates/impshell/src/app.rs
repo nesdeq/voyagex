@@ -83,12 +83,12 @@ impl App {
                     self.tell(Happening::Supply { battery: &battery, cable: &cable })
                 }
                 Step::List => {
-                    let files = report(storage::list(library::LIBRARY)).unwrap_or_default();
-                    self.tell(Happening::Listed(&files))
+                    let files = report(storage::list(library::LIBRARY));
+                    self.tell(Happening::Listed(files.as_deref()))
                 }
                 Step::Read(path) => {
-                    let bytes = report(storage::read(&path)).unwrap_or_default();
-                    self.tell(Happening::Loaded { path: &path, bytes: &bytes })
+                    let bytes = report(storage::read(&path));
+                    self.tell(Happening::Loaded { path: &path, bytes: bytes.as_deref() })
                 }
                 Step::Write(path, text) => {
                     report(storage::write(&path, text.as_bytes()));
@@ -148,11 +148,13 @@ pub fn run() -> io::Result<Ending> {
     let display = Display::open()?;
     let geometry = display.geometry();
     println!("{geometry}");
-    let hyphen = |name: &str| storage::text(&format!("{}/{name}", session::HYPHEN));
+    let text = |path: &str| report(storage::text(path));
+    let hyphen = |name: &str| text(&format!("{}/{name}", session::HYPHEN)).unwrap_or_default();
+    let (settings, index) = (text(SETTINGS), text(library::INDEX));
     let setup = Setup {
-        settings: &storage::text(SETTINGS),
-        index: &storage::text(library::INDEX),
-        edition: &storage::text(edition::LAST),
+        settings: settings.as_deref(),
+        index: index.as_deref(),
+        edition: &text(edition::LAST).unwrap_or_default(),
         patterns: &hyphen(session::PATTERNS),
         exceptions: &hyphen(session::EXCEPTIONS),
     };

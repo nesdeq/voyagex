@@ -2,6 +2,7 @@ use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use crate::base::text;
 use crate::format::TEXT_MOST;
 use crate::format::html::{self, Token};
 use crate::format::markdown::Style;
@@ -96,7 +97,7 @@ fn words(tokens: &[Token], at: &mut usize) -> String {
             Token::Code(_) => {}
         }
     }
-    text.split_whitespace().collect::<Vec<_>>().join(" ").replace(UNSEEN, "")
+    text::line(&text).replace(UNSEEN, "")
 }
 
 /// The part that an element is whose opening tag has been read; none for what is not seen, or lies too deep.
@@ -277,6 +278,8 @@ impl Line {
     fn row(&mut self, nodes: &[Node], script: Option<Style>) {
         let style = script.unwrap_or(Style::Regular);
         let mut before: Option<&Node> = None;
+        // Whether that ends with the name of a function, once it was asked: any number of signs may follow it.
+        let mut is_function = None;
         for (place, node) in nodes.iter().enumerate() {
             let sign = if let Node::Sign(sign) = node { sign.as_str() } else { "" };
             // A sign after another one, or after none, belongs to what follows it.
@@ -292,7 +295,8 @@ impl Line {
             } else if sign.is_empty() && matches!(node, Node::Sign(_)) {
                 // A product that is written without a sign.
                 let after = nodes.get(place + 1).is_some_and(|next| meets_function(next, false));
-                let is_apart = after || before.is_some_and(|before| meets_function(before, true));
+                let ends = || before.is_some_and(|before| meets_function(before, true));
+                let is_apart = after || *is_function.get_or_insert_with(ends);
                 self.push(if is_apart { " " } else { "" }, style);
                 continue;
             } else if is_among(sign, INFIX) && follows && has_next && script.is_none() {
@@ -302,7 +306,9 @@ impl Line {
             } else {
                 self.node(node, script);
             }
-            before = if sign == APPLIED { before } else { Some(node) };
+            if sign != APPLIED {
+                (before, is_function) = (Some(node), None);
+            }
         }
     }
 
@@ -390,7 +396,11 @@ mod tests {
         assert_eq!(line(min), "min(*a*, *b*)");
         let product = "<mi>N</mi><mo>\u{200B}</mo><mrow><mi>log</mi><mo>\u{2061}</mo><mi>log</mi></mrow><mo>\u{200B}</mo><mi>N</mi>";
         assert_eq!(line(product), "*N* log log *N*", "a function stands apart from what it is multiplied with");
+        let signs = "<mo>\u{2062}</mo><mo>\u{2062}</mo>";
+        assert_eq!(line(&["<mi>log</mi>", signs, "<mi>N</mi>", signs, "<mi>N</mi>"].concat()), "log  *NN*");
         assert_eq!(line("<mn>2</mn><mo>\u{2062}</mo><mi>N</mi>"), "2*N*");
+        let spaced = "<math><mrow><mi>a</mi><mspace width=\"1em\"/><mi>b</mi></mrow><mo>=</mo><mn>1</mn></math>";
+        assert_eq!(line(spaced), "*a* *b* = 1", "a space holds nothing of what follows it");
         assert_eq!(line("<mover accent=\"true\"><mi>N</mi><mo>^</mo></mover>"), "*N\u{302}*");
         assert_eq!(line("<mover><mrow><mi>A</mi><mi>B</mi></mrow><mo>¯</mo></mover>"), "*A\u{304}B\u{304}*");
         let over = |math: &str, signs: &[&str]| {

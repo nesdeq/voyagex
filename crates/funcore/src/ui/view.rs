@@ -48,10 +48,10 @@ const BRIEF: &str = "Brief";
 const ARTICLE: &str = "Article";
 const EDITION: Job = Job::Fetch(Order::Edition);
 
-/// The files the interface begins with, each as its text; a file that is not there is empty.
+/// The files the interface begins with, each as its text, empty where it is not there; the settings and the index are none where they were not read.
 pub struct Setup<'a> {
-    pub settings: &'a str,
-    pub index: &'a str,
+    pub settings: Option<&'a str>,
+    pub index: Option<&'a str>,
     pub edition: &'a str,
     pub patterns: &'a str,
     pub exceptions: &'a str,
@@ -90,10 +90,10 @@ pub enum Happening<'a> {
     Supply { battery: &'a str, cable: &'a str },
     /// The bytes the userstore has free and how many it holds, as asked for.
     Storage { free: u64, total: u64 },
-    /// The library's files, as asked for, each by its path from the home.
-    Listed(&'a [String]),
-    /// A file's bytes, as asked for; none where it is not there.
-    Loaded { path: &'a str, bytes: &'a [u8] },
+    /// The library's files, as asked for, each by its path from the home; none where the library was not read.
+    Listed(Option<&'a [String]>),
+    /// A file's bytes, as asked for, empty where it is not there; none where it was not read.
+    Loaded { path: &'a str, bytes: Option<&'a [u8]> },
 }
 
 impl Happening<'_> {
@@ -285,6 +285,8 @@ struct Menu {
     /// The page of its rows, where they are more than the screen takes, and those of the pages it was opened through.
     turn: usize,
     turns: Vec<usize>,
+    /// What the page of articles shows.
+    sorting: Sorting,
     painted: menu::Menu,
     /// What a tap on each of its rows asks for.
     acts: Vec<Act>,
@@ -293,15 +295,15 @@ struct Menu {
 
 impl Menu {
     fn at(page: Page) -> Self {
-        let (painted, acts) = (menu::Menu::default(), Vec::new());
-        Self { page, turn: 0, turns: Vec::new(), painted, acts, typing: None }
+        let (sorting, painted, acts) = (Sorting::default(), menu::Menu::default(), Vec::new());
+        Self { page, turn: 0, turns: Vec::new(), sorting, painted, acts, typing: None }
     }
 
     /// Goes on to a page that one of the rows opens.
     fn descend(&mut self, page: Page) {
         let mut turns = mem::take(&mut self.turns);
         turns.push(self.turn);
-        *self = Self { turns, ..Self::at(page) };
+        *self = Self { turns, sorting: mem::take(&mut self.sorting), ..Self::at(page) };
     }
 
     /// Goes back to the page this one was opened from, at the rows that were shown there; false where none lies before it.
@@ -309,7 +311,7 @@ impl Menu {
         let Some(page) = self.page.parent() else { return false };
         let mut turns = mem::take(&mut self.turns);
         let turn = turns.pop().unwrap_or(0);
-        *self = Self { turn, turns, ..Self::at(page) };
+        *self = Self { turn, turns, sorting: mem::take(&mut self.sorting), ..Self::at(page) };
         true
     }
 }
@@ -352,11 +354,13 @@ enum Awaiting {
 /// The interface: what is on the screen, and what each happening makes of it.
 pub struct View {
     settings: Settings,
+    /// Whether the settings' file was read; one that was not is not written over.
+    has_settings: bool,
     look: Look,
     patterns: Patterns,
     index: Index,
-    /// What the index's file holds.
-    index_file: String,
+    /// What the index's file holds; none where it was not read, upon which it is not written over.
+    index_file: Option<String>,
     /// The briefs the library held when it was last listed, and those written since.
     briefs: Vec<String>,
     edition: Edition,
@@ -375,14 +379,13 @@ pub struct View {
     panel: Option<Panel>,
     /// What the words for what can be done ask for, as they were painted last.
     offers: Vec<Act>,
-    /// What the page of articles shows, and the paths of those that are to be deleted once the library is listed.
-    sorting: Sorting,
+    /// The paths of the articles that are to be deleted once the library is listed.
     doomed: BTreeSet<String>,
-    /// What the settings' pages tell of: the battery as it was last read, the userstore's room, the feeds, the networks that are known, those a scan saw, and the models.
+    /// What the settings' pages tell of: the battery as it was last read, the userstore's room, the feeds, the networks that are known where their file was read, those a scan saw, and the models.
     supply: Option<Supply>,
     storage: (u64, u64),
     feeds: Feeds,
-    networks: Vec<Network>,
+    networks: Option<Vec<Network>>,
     seen: Vec<Seen>,
     models: Vec<String>,
     /// The archive's list that is open with its address, and a newer one that came since.
@@ -401,14 +404,17 @@ pub struct View {
 
 impl View {
     pub fn new(setup: &Setup, width: i32) -> Self {
-        let settings = Settings::parse(setup.settings);
+        let settings = Settings::parse(setup.settings.unwrap_or_default());
+        let index = Index::parse(setup.index.unwrap_or_default());
+        let briefed = index.entries.iter().filter(|entry| entry.has_brief);
         Self {
             look: themes::look(settings.theme, settings.size),
             settings,
+            has_settings: setup.settings.is_some(),
             patterns: Patterns::parse(setup.patterns, setup.exceptions),
-            index: Index::parse(setup.index),
-            index_file: setup.index.into(),
-            briefs: Vec::new(),
+            briefs: briefed.filter_map(|entry| library::brief_path(&entry.path)).collect(),
+            index,
+            index_file: setup.index.map(String::from),
             edition: Edition::parse(setup.edition),
             screen: Screen::front(),
             below: Vec::new(),
@@ -419,12 +425,11 @@ impl View {
             held_before: 0,
             panel: None,
             offers: Vec::new(),
-            sorting: Sorting::default(),
             doomed: BTreeSet::new(),
             supply: None,
             storage: (0, 0),
             feeds: Feeds::default(),
-            networks: Vec::new(),
+            networks: None,
             seen: Vec::new(),
             models: Vec::new(),
             shelf_at: None,
@@ -462,6 +467,8 @@ impl View {
             }
             Happening::Listed(files) => {
                 let doomed = mem::take(&mut self.doomed);
+                // A library that was not read is taken to be as it was.
+                let Some(files) = files else { return self.indexed(now, picture, fonts) };
                 let is_doomed = |file: &String| doomed.iter().any(|article| library::is_part(file, article));
                 let (gone, files): (Vec<String>, Vec<String>) = files.iter().cloned().partition(is_doomed);
                 let before = self.index.delivered();
@@ -531,6 +538,10 @@ impl View {
             }
             Happening::Leaving => self.kept(),
             Happening::FetchAsked => match self.run(EDITION) {
+                Some(started) if self.watch.is_resting() => {
+                    self.watch.deliver();
+                    vec![started]
+                }
                 Some(started) => self.refresh(now, picture, fonts).into_iter().chain([started]).collect(),
                 None => vec![Step::Log("the fetch runs already".into())],
             },
@@ -587,30 +598,45 @@ impl View {
     }
 
     /// Takes a file for what it was asked for; a byte in a text that is none of one does not cost the rest.
-    fn loaded(&mut self, path: &str, bytes: &[u8], now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
+    fn loaded(
+        &mut self,
+        path: &str,
+        bytes: Option<&[u8]>,
+        now: &Now,
+        picture: &mut Picture,
+        fonts: &Fonts,
+    ) -> Vec<Step> {
+        let (is_read, bytes) = (bytes.is_some(), bytes.unwrap_or_default());
         let text = || String::from_utf8_lossy(bytes);
         match path {
             edition::LAST => {
-                self.edition = Edition::parse(&text());
+                if is_read {
+                    self.edition = Edition::parse(&text());
+                }
                 return self.refresh(now, picture, fonts);
             }
             edition::FEEDS => {
-                self.feeds = Feeds::parse(&text());
+                if is_read {
+                    self.feeds = Feeds::parse(&text());
+                }
                 return Vec::new();
             }
             wpa::SECRETS => {
-                self.networks = wpa::networks(&text());
+                self.networks = is_read.then(|| wpa::networks(&text()));
                 return Vec::new();
             }
             _ if path.starts_with(archive::DIRECTORY) => return self.shelved(path, &text(), now, picture, fonts),
             _ => {}
         }
         match mem::replace(&mut self.awaiting, Awaiting::Nothing) {
+            Awaiting::Article(_) | Awaiting::Brief if !is_read => self.refresh(now, picture, fonts),
             Awaiting::Entries(left) => {
-                let entry = Entry::of_file(path, &text());
-                let entry =
-                    entry.unwrap_or_else(|| Entry { path: path.into(), title: path.into(), ..Entry::default() });
-                self.reindex(|index| index.add(entry));
+                if is_read {
+                    let entry = Entry::of_file(path, &text());
+                    let entry =
+                        entry.unwrap_or_else(|| Entry { path: path.into(), title: path.into(), ..Entry::default() });
+                    self.reindex(|index| index.add(entry));
+                }
                 self.awaiting = Awaiting::Entries(left.saturating_sub(1));
                 if left > 1 { Vec::new() } else { self.indexed(now, picture, fonts) }
             }
@@ -733,7 +759,7 @@ impl View {
         self.settings.tidied = Some(now.wall.seconds);
         let mut steps = vec![Step::Log(format!("finished articles hidden: {}", self.index.hide_finished()))];
         steps.extend(self.index_kept());
-        steps.push(self.settings_written());
+        steps.extend(self.settings_written());
         steps
     }
 
@@ -743,14 +769,14 @@ impl View {
             index: &self.index,
             edition: &self.edition,
             feeds: &self.feeds,
-            networks: &self.networks,
+            networks: self.networks.as_deref().unwrap_or_default(),
             seen: &self.seen,
             models: &self.models,
             shelf: &self.shelf,
             newer: self.newer.as_ref(),
             shown: &self.shown,
             opened: self.opened,
-            sorting: &self.sorting,
+            sorting: if let Screen::Menu(menu) = &self.screen { &menu.sorting } else { Sorting::NONE },
             running: &self.jobs.running,
             failed: &self.jobs.failed,
             held_before: self.held_before,
@@ -953,11 +979,7 @@ impl View {
         let mut steps = vec![Step::Log(format!("{input}"))];
         steps.extend(match (self.panel, touch) {
             (Some(panel), _) => self.on_panel(panel, input, now, picture, fonts),
-            (_, Some(Touch::Menu)) => {
-                self.panel = Some(Panel::default());
-                self.paint(now, picture, fonts);
-                self.panel.map(over).into_iter().collect()
-            }
+            (_, Some(Touch::Menu)) => self.set_panel(Some(Panel::default()), now, picture, fonts),
             (_, Some(Touch::Status(place))) => self.act(self.offered(place), now, picture, fonts),
             (_, Some(Touch::Back)) => self.back(now, picture, fonts),
             (_, Some(Touch::Home)) => self.home(now, picture, fonts),
@@ -1004,6 +1026,15 @@ impl View {
         }
     }
 
+    /// Opens the menu over what is shown, or closes it, and gives the step that shows its part of the screen anew with what else has changed since.
+    fn set_panel(&mut self, panel: Option<Panel>, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
+        let (before, open) = (picture.clone(), mem::replace(&mut self.panel, panel));
+        self.paint(now, picture, fonts);
+        let menu = self.panel.or(open).map_or(Rect::default(), |panel| panel.area);
+        let area = menu.join(&picture.changed(&before));
+        vec![Step::Show(Refresh { area, waveform: Waveform::Gc16, is_full: true })]
+    }
+
     /// Does what the row of state offers, sets the light or the text size by the band a finger came down on, or opens the articles or the settings; a swipe up or a tap below the menu closes it.
     fn on_panel(&mut self, panel: Panel, input: Input, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
         let (from, to) = match input {
@@ -1012,9 +1043,7 @@ impl View {
             Input::Key(_) => return Vec::new(),
         };
         if is_way(input, Way::Up) || from.y >= panel.area.bottom() {
-            self.panel = None;
-            self.paint(now, picture, fonts);
-            return vec![over(panel)];
+            return self.set_panel(None, now, picture, fonts);
         }
         if from.is_in(&panel.status) {
             return self.act(self.offered(0), now, picture, fonts);
@@ -1039,18 +1068,15 @@ impl View {
         }
         self.settings.light = power::light_at(to.x - panel.light.left, panel.light.width);
         panel::paint_light(&mut Canvas { picture, fonts, look: &self.look }, &panel.light, self.settings.light);
-        vec![
-            Step::Light(self.settings.light),
-            Step::Show(Refresh { area: panel.light, waveform: Waveform::Du, is_full: false }),
-            self.settings_written(),
-        ]
+        let shown = Step::Show(Refresh { area: panel.light, waveform: Waveform::Du, is_full: false });
+        [Step::Light(self.settings.light), shown].into_iter().chain(self.settings_written()).collect()
     }
 
     /// Opens a page from the menu over what is shown, or in place of it where that is a page of its kind.
-    fn cover(&mut self, page: Page, is_of_its_kind: fn(&Page) -> bool) -> Vec<Step> {
+    fn cover(&mut self, page: Menu, is_of_its_kind: fn(&Page) -> bool) -> Vec<Step> {
         self.panel = None;
         let steps = self.kept();
-        let shown = mem::replace(&mut self.screen, Screen::Menu(Box::new(Menu::at(page))));
+        let shown = mem::replace(&mut self.screen, Screen::Menu(Box::new(page)));
         if !matches!(&shown, Screen::Menu(menu) if is_of_its_kind(&menu.page)) {
             self.below.push(shown);
         }
@@ -1059,15 +1085,15 @@ impl View {
 
     /// Opens the settings; they are painted once the room on the userstore, the last of what they tell of, has come.
     fn open_settings(&mut self) -> Vec<Step> {
-        let mut steps = self.cover(Page::Root, Page::is_setting);
+        let mut steps = self.cover(Menu::at(Page::Root), Page::is_setting);
         steps.extend([Step::Read(wpa::SECRETS.into()), Step::Read(edition::FEEDS.into()), Step::ReadStorage]);
         steps
     }
 
     /// Opens the page that manages the articles, with those of a filter and none ticked.
     fn browse(&mut self, filter: Filter, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
-        self.sorting = Sorting { filter, ..Sorting::default() };
-        let mut steps = self.cover(Page::Articles, Page::is_managing);
+        let sorting = Sorting { filter, ..Sorting::default() };
+        let mut steps = self.cover(Menu { sorting, ..Menu::at(Page::Articles) }, Page::is_managing);
         self.paint(now, picture, fonts);
         steps.push(self.full(picture));
         steps
@@ -1080,7 +1106,7 @@ impl View {
             self.front_turns[place] = 0;
         } else {
             self.settings.section = Section::ALL[place];
-            steps.push(self.settings_written());
+            steps.extend(self.settings_written());
         }
         self.settle();
         self.paint(now, picture, fonts);
@@ -1096,8 +1122,7 @@ impl View {
             let Some(key) = key else { return Vec::new() };
             let layer = typing.keyboard.layer();
             if typing.keyboard.press(key) {
-                let passphrase = mem::take(&mut typing.keyboard.typed);
-                let network = Network { ssid: mem::take(&mut typing.ssid), passphrase };
+                let network = Network { ssid: typing.ssid.clone(), passphrase: typing.keyboard.typed.clone() };
                 return self.act(Act::Run(Job::Join(network)), now, picture, fonts);
             }
             let (field, board) = (typing.painted.field, typing.painted.board);
@@ -1178,7 +1203,11 @@ impl View {
     /// Shows the page of rows that was gone to; a shelf of an archive once its file has come, where that is not known without.
     fn come(&mut self, now: &Now, picture: &mut Picture, fonts: &Fonts) -> Vec<Step> {
         if let Some(url) = self.screen.shelf() {
-            let Some(shelf) = Shelf::known(url) else { return vec![Step::Read(archive::path(url))] };
+            let Some(shelf) = Shelf::known(url) else {
+                // The list that was open may be the same one.
+                self.shelf_at = None;
+                return vec![Step::Read(archive::path(url))];
+            };
             (self.shelf_at, self.shelf, self.newer) = (Some(url.into()), shelf, None);
         } else if self.screen.list().is_some() {
             self.shelf_at = None;
@@ -1195,7 +1224,8 @@ impl View {
         let mut shelf = Shelf::parse(file);
         let is_its = |url: &&str| archive::path(url) == path;
         if self.shelf_at.as_deref().filter(is_its).is_some() {
-            if shelf.fetched == self.newer.as_ref().unwrap_or(&self.shelf).fetched {
+            // A file that was not read tells no moment.
+            if shelf.fetched == 0 || shelf.fetched == self.newer.as_ref().unwrap_or(&self.shelf).fetched {
                 return Vec::new();
             }
             let has_room = matches!(&self.screen, Screen::Menu(menu) if menu.page.shelf().filter(is_its).is_some() && menu.painted.pages.len() < 2);
@@ -1235,11 +1265,12 @@ impl View {
         let before = self.settings.clone();
         let mut steps = Vec::new();
         match (act, &mut self.screen) {
-            (Act::Run(job), screen) => {
-                if let (Job::Join(_), Screen::Menu(menu)) = (&job, screen) {
+            (Act::Run(job), _) => {
+                let started = self.run(job);
+                // A network that is not tried, as while a scan runs, can be chosen again.
+                if let (Some(Step::Work(Job::Join(_))), Screen::Menu(menu)) = (&started, &mut self.screen) {
                     **menu = Menu::at(Page::Wifi);
                 }
-                let started = self.run(job);
                 return self.refresh(now, picture, fonts).into_iter().chain(started).collect();
             }
             (Act::Stop(order), _) => {
@@ -1251,40 +1282,42 @@ impl View {
             (Act::Read(at), _) => return self.ask_article(at),
             (Act::Browse(filter), _) => return self.browse(filter, now, picture, fonts),
             (Act::Filter(filter), Screen::Menu(menu)) => {
-                self.sorting = Sorting { filter, ..Sorting::default() };
+                menu.sorting = Sorting { filter, ..Sorting::default() };
                 // The articles are shown from their first page on.
                 menu.turns.iter_mut().last().into_iter().for_each(|turn| *turn = 0);
                 return self.refresh(now, picture, fonts);
             }
-            (Act::Tick(at), _) => {
+            (Act::Tick(at), Screen::Menu(menu)) => {
                 let Some(path) = self.index.entries.get(at).map(|entry| entry.path.clone()) else { return steps };
-                self.sorting.is_asked = false;
-                if !self.sorting.ticked.remove(&path) {
-                    self.sorting.ticked.insert(path);
+                menu.sorting.is_asked = false;
+                if !menu.sorting.ticked.remove(&path) {
+                    menu.sorting.ticked.insert(path);
                 }
                 return self.refresh(now, picture, fonts);
             }
             (Act::TickAll(is_ticked), _) => {
                 let managed = if is_ticked { self.facts(0).managed() } else { Vec::new() };
                 let ticked = managed.into_iter().map(|at| self.index.entries[at].path.clone()).collect();
-                (self.sorting.ticked, self.sorting.is_asked) = (ticked, false);
+                if let Screen::Menu(menu) = &mut self.screen {
+                    (menu.sorting.ticked, menu.sorting.is_asked) = (ticked, false);
+                }
                 return self.refresh(now, picture, fonts);
             }
-            (Act::Hide(is_hidden), _) => {
-                let ticked = mem::take(&mut self.sorting.ticked);
+            (Act::Hide(is_hidden), Screen::Menu(menu)) => {
+                let ticked = mem::take(&mut menu.sorting.ticked);
                 let entries = self.index.entries.iter_mut().filter(|entry| ticked.contains(&entry.path));
                 entries.for_each(|entry| entry.is_hidden = is_hidden);
                 steps.extend(self.index_kept());
                 steps.extend(self.refresh(now, picture, fonts));
                 return steps;
             }
-            (Act::Ask(is_asked), _) => {
-                self.sorting.is_asked = is_asked;
+            (Act::Ask(is_asked), Screen::Menu(menu)) => {
+                menu.sorting.is_asked = is_asked;
                 return self.refresh(now, picture, fonts);
             }
-            (Act::Delete, _) => {
-                self.doomed = mem::take(&mut self.sorting.ticked);
-                self.sorting.is_asked = false;
+            (Act::Delete, Screen::Menu(menu)) => {
+                self.doomed = mem::take(&mut menu.sorting.ticked);
+                menu.sorting.is_asked = false;
                 return vec![Step::List];
             }
             (Act::Await(source, line), screen) => {
@@ -1327,9 +1360,8 @@ impl View {
                 return vec![self.full(picture)];
             }
             (Act::Forget(ssid), Screen::Menu(menu)) => {
-                self.networks = wpa::without(mem::take(&mut self.networks), &ssid);
-                steps.push(Step::Write(wpa::SECRETS.into(), wpa::secrets(&self.networks)));
                 menu.ascend();
+                steps.extend(self.networks_kept(|networks| wpa::without(networks, &ssid)));
             }
             (Act::End(ending), _) => {
                 let mut canvas = Canvas { picture, fonts, look: &self.look };
@@ -1343,7 +1375,7 @@ impl View {
             _ => return steps,
         }
         if self.settings != before {
-            steps.push(self.settings_written());
+            steps.extend(self.settings_written());
         }
         self.paint(now, picture, fonts);
         steps.push(self.turn(picture));
@@ -1384,8 +1416,7 @@ impl View {
                 self.follow(&Page::Wifi, Page::Seen);
             }
             (Job::Join(network), Ok(_)) => {
-                self.networks = wpa::with(mem::take(&mut self.networks), network.clone());
-                steps.push(Step::Write(wpa::SECRETS.into(), wpa::secrets(&self.networks)));
+                steps.extend(self.networks_kept(|networks| wpa::with(networks, network.clone())));
             }
             (Job::Models, Ok(Made::Models(ids))) => {
                 self.models.clone_from(ids);
@@ -1469,16 +1500,23 @@ impl View {
 
     /// The step that keeps the index, where its file does not hold it already.
     fn index_kept(&mut self) -> Vec<Step> {
+        let Some(file) = &mut self.index_file else { return Vec::new() };
         let index = self.index.write();
-        if index == self.index_file {
+        if index == *file {
             return Vec::new();
         }
-        self.index_file.clone_from(&index);
+        file.clone_from(&index);
         vec![Step::Write(library::INDEX.into(), index)]
     }
 
-    fn settings_written(&self) -> Step {
-        Step::Write(SETTINGS.into(), self.settings.write())
+    fn settings_written(&self) -> Option<Step> {
+        self.has_settings.then(|| Step::Write(SETTINGS.into(), self.settings.write()))
+    }
+
+    /// Changes the networks that are known, and gives the step that keeps them.
+    fn networks_kept(&mut self, change: impl FnOnce(Vec<Network>) -> Vec<Network>) -> Option<Step> {
+        let networks = change(self.networks.take()?);
+        Some(Step::Write(wpa::SECRETS.into(), wpa::secrets(self.networks.insert(networks))))
     }
 
     /// The step that keeps the index where an article is open, whose progress it holds.
@@ -1514,7 +1552,7 @@ impl View {
     fn restyle(&mut self) -> Vec<Step> {
         let (theme, size) = (self.settings.theme, self.settings.size);
         self.look = themes::look(theme, size);
-        vec![self.settings_written(), Step::LoadFonts(theme, size)]
+        self.settings_written().into_iter().chain([Step::LoadFonts(theme, size)]).collect()
     }
 
     /// Lays the open articles and their briefs out anew in the look.
@@ -1634,11 +1672,6 @@ fn turn_of<'a>(menu: &'a mut Menu, front: &'a mut [usize; 2], section: Section) 
     if menu.page == Page::Front { &mut front[section as usize] } else { &mut menu.turn }
 }
 
-/// The step that shows the menu's part of the screen anew, where the menu comes or goes.
-fn over(panel: Panel) -> Step {
-    Step::Show(Refresh { area: panel.area, waveform: Waveform::Gc16, is_full: true })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1673,10 +1706,10 @@ mod tests {
     }
 
     impl Bench {
-        /// An interface with this index, whose last edition came at a moment.
-        fn on(index: &str, fetched: i64) -> Self {
+        /// An interface with these settings and this index, whose last edition came at a moment.
+        fn on(settings: Option<&str>, index: Option<&str>, fetched: i64) -> Self {
             let edition = Edition { fetched, ..Edition::default() }.write();
-            let setup = Setup { settings: "", index, edition: &edition, patterns: "", exceptions: "" };
+            let setup = Setup { settings, index, edition: &edition, patterns: "", exceptions: "" };
             let mut fonts = Fonts::default();
             let looks = Theme::ALL.into_iter().flat_map(|theme| (0..SIZES).map(move |size| (theme, size)));
             for kind in looks.flat_map(|(theme, size)| themes::strikes(theme, size)) {
@@ -1686,7 +1719,7 @@ mod tests {
         }
 
         fn new() -> Self {
-            Self::on("", EVENING)
+            Self::on(Some(""), Some(""), EVENING)
         }
 
         /// The front page over a library of so many articles.
@@ -1700,7 +1733,7 @@ mod tests {
         fn come_in(&mut self, count: usize) -> Vec<Step> {
             let path = |number: usize| format!("library/aeon/2026-12-14-{number}.md");
             let files: Vec<String> = (0..count).map(path).collect();
-            let asked = self.feed(Happening::Listed(&files), EVENING, 0);
+            let asked = self.listed(&files);
             let missing = asked.iter().filter_map(|step| if let Step::Read(path) = step { Some(path) } else { None });
             let mut steps = Vec::new();
             for path in missing {
@@ -1728,11 +1761,7 @@ mod tests {
             let file =
                 format!("---\ntitle: A Piece\nsource: aeon\npublished: 2026-12-14\nwords: 200\n{field}---\n\n{body}");
             let files = [String::from(PATH)];
-            assert_eq!(
-                bench.feed(Happening::Listed(&files), EVENING, 0),
-                [Step::Read(PATH.into())],
-                "the article the index lacks"
-            );
+            assert_eq!(bench.listed(&files), [Step::Read(PATH.into())], "the article the index lacks");
             let steps = bench.loaded(PATH, &file);
             assert!(
                 matches!(steps.as_slice(), [Step::Write(path, index), Step::Show(_)] if path == library::INDEX && index.contains("A Piece"))
@@ -1820,7 +1849,7 @@ mod tests {
 
         fn in_settings() -> Self {
             let mut bench = Self::new();
-            bench.feed(Happening::Listed(&[]), EVENING, 0);
+            bench.listed(&[]);
             bench.open_settings();
             bench
         }
@@ -1861,8 +1890,17 @@ mod tests {
             page.rows(&self.view.facts(EVENING)).into_iter().map(|(row, _)| row.label).collect()
         }
 
+        fn listed(&mut self, files: &[String]) -> Vec<Step> {
+            self.feed(Happening::Listed(Some(files)), EVENING, 0)
+        }
+
         fn loaded(&mut self, path: &str, text: &str) -> Vec<Step> {
-            self.feed(Happening::Loaded { path, bytes: text.as_bytes() }, EVENING, 0)
+            self.feed(Happening::Loaded { path, bytes: Some(text.as_bytes()) }, EVENING, 0)
+        }
+
+        /// A file was asked for and not read.
+        fn unread(&mut self, path: &str) -> Vec<Step> {
+            self.feed(Happening::Loaded { path, bytes: None }, EVENING, 0)
         }
 
         /// An interface whose archive is open at its first shelf, which holds these lines, on a library of one article.
@@ -1882,7 +1920,7 @@ mod tests {
             let path = format!("library/hackernews/2026-12-15-{name}.md");
             let mut files: Vec<String> = self.view.index.entries.iter().map(|entry| entry.path.clone()).collect();
             files.push(path.clone());
-            self.feed(Happening::Listed(&files), EVENING, 0);
+            self.listed(&files);
             self.loaded(
                 &path,
                 &format!("---\ntitle: {name}\nsource: hackernews\nurl: https://example.org/{name}\n---\n\nText.\n"),
@@ -1913,6 +1951,11 @@ mod tests {
         Step::Show(Refresh { area: picture.area(), waveform, is_full })
     }
 
+    /// The step that shows the menu's part of the screen anew.
+    fn over(panel: Panel) -> Step {
+        Step::Show(Refresh { area: panel.area, waveform: Waveform::Gc16, is_full: true })
+    }
+
     fn power_key(seconds: i64, value: i32) -> Happening<'static> {
         Happening::Event(Device::Keys, Event { seconds: seconds as u32, micros: 0, kind: 1, code: 116, value })
     }
@@ -1925,26 +1968,88 @@ mod tests {
             [Step::Light(power::BOOT_LIGHT), Step::Read(edition::FEEDS.into()), Step::List, Step::ReadSupply],
             "the light is set as it was kept, and the library is asked for"
         );
-        let steps = bench.feed(Happening::Listed(&[]), EVENING, 0);
+        let steps = bench.listed(&[]);
         let shown = whole(&bench.picture, Waveform::Gc16, true);
         assert_eq!(steps, [shown], "an empty library too is shown, and an index that has not changed is not written");
         assert_eq!(bench.note(), "No articles yet. Fetch them from the menu.");
-        let mut late = Bench::on("", EVENING - 86_400);
+        let mut late = Bench::on(Some(""), Some(""), EVENING - 86_400);
         late.feed(Happening::Started, EVENING, 0);
-        let begun = late.feed(Happening::Listed(&[]), EVENING, 0);
+        let begun = late.listed(&[]);
         assert_eq!(begun.last(), Some(&FETCH), "an edition that is due is fetched once the index knows what is kept");
         assert_eq!(late.note(), "Fetching new articles, 0 so far", "which the page says from the first");
         late.worked(EDITION, Err("No Wi-Fi network in reach."), EVENING);
-        let again = late.feed(Happening::Listed(&[]), EVENING, 0);
+        let again = late.listed(&[]);
         assert!(!again.contains(&FETCH), "one that reached no network is not tried on and on");
         assert_eq!(late.note(), "No Wi-Fi network in reach.");
         assert!(late.press_network().contains(&FETCH), "but when the reader says so");
     }
 
     #[test]
+    fn what_is_not_read_is_not_written_over() {
+        let is_write = |step: &Step| matches!(step, Step::Write(..) | Step::Delete(_));
+        let (mut bench, file) = Bench::with_article("");
+        bench.view.index.entries[0].has_brief = true;
+        let kept = bench.view.index.write();
+        let mut bench = Bench::on(Some(""), Some(&kept), EVENING);
+        let shown = bench.feed(Happening::Listed(None), EVENING, 0);
+        assert_eq!(shown, [whole(&bench.picture, Waveform::Gc16, true)], "a library that is not listed is as it was");
+        assert_eq!(bench.view.index.write(), kept);
+        assert_eq!(bench.listed(&[PATH.into(), LEAD.into(), "library/aeon/b.md".into()]).len(), 1);
+        bench.unread("library/aeon/b.md");
+        assert_eq!(bench.labels(), ["A Piece"], "an article that is not read is not listed by its path");
+        bench.choose(&Act::Read(0));
+        assert_eq!((bench.unread(PATH), bench.page()), (vec![], Some(&Page::Front)), "nor opened and finished");
+        let menu = bench.menu();
+        bench.press(&menu.articles);
+        bench.tap(RIGHT);
+        for place in [1, 0] {
+            let area = bench.view.taps().status[place];
+            bench.press(&area);
+        }
+        let mut steps = bench.feed(Happening::Listed(None), EVENING, 0);
+        steps.extend(bench.listed(&[PATH.into()]));
+        assert!(
+            !steps.iter().any(is_write) && bench.labels().len() == 1,
+            "nor is any deleted, then or later: {steps:?}"
+        );
+        bench.loaded(edition::FEEDS, "feed https://example.org/feed\n");
+        let told = (bench.view.edition, bench.view.feeds.clone());
+        for path in [edition::FEEDS, edition::LAST] {
+            bench.unread(path);
+        }
+        assert_eq!((bench.view.edition, bench.view.feeds.clone()), told, "what is known of the last fetch stands");
+
+        let mut bench = Bench::on(None, None, EVENING);
+        bench.listed(&[PATH.into()]);
+        let mut steps = bench.loaded(PATH, &file);
+        assert_eq!(bench.labels(), ["A Piece"], "without its index the library is shown all the same");
+        bench.choose(&Act::Read(0));
+        bench.loaded(PATH, &file);
+        steps.extend(bench.tap(LEFT));
+        bench.open_settings();
+        bench.unread(wpa::SECRETS);
+        bench.choose(&Act::Open(Page::Theme));
+        steps.extend(bench.choose(&Act::Theme(Theme::Swiss)));
+        assert!(steps.contains(&Step::LoadFonts(Theme::Swiss, 2)), "a choice holds for the session");
+        let cafe = Network { ssid: "Cafe".into(), passphrase: String::new() };
+        steps.extend(bench.worked(Job::Join(cafe), Ok(Made::Nothing), EVENING));
+        assert!(!steps.iter().any(is_write), "neither the index nor the settings nor the networks: {steps:?}");
+    }
+
+    #[test]
+    fn brief_that_is_not_read_is_not_asked_for_again() {
+        let mut bench = Bench::reading();
+        bench.view.index.entries[0].has_brief = true;
+        for _ in 0..2 {
+            assert_eq!(bench.tap(RIGHT)[1], Step::Read(KEPT_BRIEF.into()));
+            assert_eq!(bench.unread(KEPT_BRIEF), [], "the article stays open, and its brief is known");
+        }
+    }
+
+    #[test]
     fn empty_page_fills_and_then_stands_still() {
         let mut bench = Bench::new();
-        bench.feed(Happening::Listed(&[]), EVENING, 0);
+        bench.listed(&[]);
         assert!(bench.press_network().contains(&FETCH));
         assert_eq!(bench.view.jobs.running, [EDITION]);
         let shown = bench.come_in(1);
@@ -2030,11 +2135,31 @@ mod tests {
         assert_eq!(word(&mut bench, 0)[1..], [Step::List, Step::ReadSupply]);
         let files =
             ["0.brief.md", "0.lead.png", "0.md", "1.md", "2.md"].map(|name| format!("library/aeon/2026-12-14-{name}"));
-        let steps = bench.feed(Happening::Listed(&files), EVENING, 0);
+        let steps = bench.listed(&files);
         let deleted = files[..3].iter().cloned().map(Step::Delete).collect::<Vec<_>>();
         assert_eq!(steps[..3], deleted, "with its brief and its pictures");
         assert!(matches!(&steps[3], Step::Write(file, index) if file == library::INDEX && index.lines().count() == 2));
         assert_eq!((bench.labels(), bench.status().as_str()), (vec![path(1), path(2)], "2 unread, all sources"));
+    }
+
+    #[test]
+    fn page_of_articles_keeps_its_filter_under_another() {
+        let mut bench = Bench::with_library(2);
+        let menu = bench.menu();
+        bench.press(&menu.articles);
+        bench.press_status();
+        bench.choose(&Act::Filter(Filter { standing: Standing::Hidden, source: None }));
+        bench.tap(LEFT);
+        bench.open_settings();
+        bench.choose(&Act::Open(Page::Sources));
+        bench.choose(&Act::Browse(Filter { standing: Standing::Any, source: Some(Source::Aeon) }));
+        assert_eq!(bench.status(), "2 articles, Aeon");
+        (0..3).for_each(|_| drop(bench.tap(LEFT)));
+        assert_eq!((bench.page(), bench.status().as_str()), (Some(&Page::Articles), "0 hidden, all sources"));
+        bench.press_status();
+        assert_eq!(bench.page(), Some(&Page::Filter));
+        bench.tap(LEFT);
+        assert_eq!(bench.status(), "0 hidden, all sources", "also where the filters are only looked at");
     }
 
     #[test]
@@ -2108,7 +2233,7 @@ mod tests {
             let (area, _) = bench.view.rows()[row];
             bench.press(&area);
             let file = format!("---\ntitle: {path}\nsource: aeon\n---\n\n{long}");
-            bench.feed(Happening::Loaded { path: &path, bytes: file.as_bytes() }, EVENING + moment, 0);
+            bench.feed(Happening::Loaded { path: &path, bytes: Some(file.as_bytes()) }, EVENING + moment, 0);
             bench.tap(LEFT);
         }
         let order = [1, 2, 0].map(|number| format!("library/aeon/2026-12-14-{number}.md"));
@@ -2231,7 +2356,7 @@ mod tests {
         let new = "library/textfiles/2026-12-15-a-text.md";
         let file = format!("---\ntitle: A Text\nsource: textfiles\nurl: {url}\n---\n\nText.\n");
         let come = |bench: &mut Bench| {
-            bench.feed(Happening::Listed(&[new.into(), PATH.into()]), EVENING, 0);
+            bench.listed(&[new.into(), PATH.into()]);
             bench.loaded(new, &file);
         };
         let (mut bench, job) = opened();
@@ -2279,6 +2404,22 @@ mod tests {
     }
 
     #[test]
+    fn shelf_that_leads_to_itself_is_shown_again() {
+        let lines = shelf(EVENING, &[("Here", "https://tetw.org/menu")]);
+        let (mut bench, ..) = Bench::at_archive(Source::Typewriter, SHELF, &lines);
+        let here = bench.acts()[0].clone();
+        assert_eq!(bench.choose(&here)[1], Step::Read(SHELF.into()));
+        bench.loaded(SHELF, &lines);
+        assert_eq!((bench.acts().len(), bench.view.rows().len()), (1, 1), "its rows are there to be tapped");
+        bench.unread(SHELF);
+        let shown = (bench.acts().len(), bench.status());
+        assert_eq!(shown, (1, "List from 16:41".into()), "also when its file is not read once more");
+        bench.tap(LEFT);
+        bench.loaded(SHELF, &lines);
+        assert_eq!(bench.page(), Some(&typewriter()), "and a step back leads to where it was opened");
+    }
+
+    #[test]
     fn live_list_is_followed_by_the_new_one() {
         // A page of threads, which open without being here, and above them a story that is still to come.
         let threads = |count: usize| {
@@ -2293,7 +2434,7 @@ mod tests {
         let come = |bench: &mut Bench, lines: &str| {
             assert!(bench.feed(Happening::Told, EVENING, 0).contains(&Step::Read(NEWS.into())));
             bench.loaded(NEWS, lines);
-            bench.feed(Happening::Listed(&[PATH.into()]), EVENING, 0);
+            bench.listed(&[PATH.into()]);
         };
         let (mut bench, _, steps) = Bench::at_archive(Source::HackerNews, NEWS, &file(EVENING - 600, &["gone"], 1));
         assert_eq!(steps.last(), Some(&Step::Work(job.clone())), "what was kept is shown, and the list asked for");
@@ -2352,7 +2493,7 @@ mod tests {
         let asked = bench.loaded(PATH, &file);
         assert_eq!(asked, [Step::Read(LEAD.into())], "an article that names an image is opened with its picture");
         let lead = png::encode(4, 2, &[0; 8]);
-        let opened = bench.feed(Happening::Loaded { path: LEAD, bytes: &lead }, EVENING, 0);
+        let opened = bench.feed(Happening::Loaded { path: LEAD, bytes: Some(&lead) }, EVENING, 0);
         assert_eq!(opened, [whole(&bench.picture, Waveform::Gc16, true)]);
         let black = bench.picture.pixels().iter().filter(|pixel| **pixel == 0).count();
         assert!(black > 400 * 200, "the picture fills the column's width: {black} black pixels");
@@ -2374,7 +2515,7 @@ mod tests {
         let file = file.replacen("---\n\n", "---\n\n![](2026-12-14-a.1.png)\n\n", 1);
         bench.choose(&Act::Read(0));
         assert_eq!(bench.loaded(PATH, &file), [Step::Read(figure.into())], "its file is asked for with the text");
-        bench.feed(Happening::Loaded { path: figure, bytes: &png::encode(8, 4, &[0; 32]) }, EVENING, 0);
+        bench.feed(Happening::Loaded { path: figure, bytes: Some(&png::encode(8, 4, &[0; 32])) }, EVENING, 0);
         let shown = bench.picture.clone();
         let black = shown.pixels().iter().filter(|pixel| **pixel == 0).count();
         assert!(black > 800 * 400, "as wide as the panel: {black} black pixels");
@@ -2513,7 +2654,7 @@ mod tests {
     #[test]
     fn turn_past_an_articles_end_is_the_front_page() {
         let mut bench = Bench::new();
-        bench.feed(Happening::Listed(&[String::from(PATH)]), EVENING, 0);
+        bench.listed(&[PATH.into()]);
         let file = "---\ntitle: A Piece\nsource: aeon\npublished: 2026-12-14\nwords: 9\n---\n\nOne page of it.\n";
         bench.loaded(PATH, file);
         bench.choose(&Act::Read(0));
@@ -2546,8 +2687,7 @@ mod tests {
     #[test]
     fn kept_briefs_mark_their_articles() {
         let mut bench = Bench::new();
-        let files = [String::from(KEPT_BRIEF), String::from(PATH)];
-        bench.feed(Happening::Listed(&files), EVENING, 0);
+        bench.listed(&[KEPT_BRIEF.into(), PATH.into()]);
         let steps =
             bench.loaded(PATH, "---\ntitle: A Piece\nsource: aeon\npublished: 2026-12-14\nwords: 9\n---\n\nText.\n");
         let Step::Write(_, index) = &steps[0] else { panic!("the index is kept: {steps:?}") };
@@ -2620,7 +2760,7 @@ mod tests {
     #[test]
     fn missed_edition_is_fetched_at_the_next_wake() {
         let mut bench = Bench::new();
-        bench.feed(Happening::Listed(&[]), EVENING, 0);
+        bench.listed(&[]);
         bench.press_power(EVENING, 0);
         bench.feed(Happening::Woke, MORNING, 0);
         let woken = bench.press_power(MORNING + 5, 0);
@@ -2663,7 +2803,7 @@ mod tests {
         let mut bench = Bench::reading();
         bench.tap((900, 700));
         let files = [String::from("library/aeon/2026-12-15-b.md"), String::from(PATH)];
-        assert_eq!(bench.feed(Happening::Listed(&files), EVENING, 0), [Step::Read(files[0].clone())]);
+        assert_eq!(bench.listed(&files), [Step::Read(files[0].clone())]);
         let newer = "---\ntitle: Newer\nsource: aeon\npublished: 2026-12-15\nwords: 9\n---\n\nText.\n";
         let steps = bench.loaded(&files[0], newer);
         let [Step::Write(path, index)] = steps.as_slice() else { panic!("an open article stays: {steps:?}") };
@@ -2675,10 +2815,8 @@ mod tests {
         assert_eq!(bench.status(), "1 new", "the page is as it was left");
 
         let (mut bench, _) = Bench::with_article("");
-        let steps = bench.feed(Happening::Listed(&[String::from(PATH)]), EVENING, 0);
-        assert_eq!(steps, [], "a library that has not changed writes and repaints nothing");
-        let steps = bench.feed(Happening::Listed(&[]), EVENING, 0);
-        assert_eq!(steps.len(), 2, "a front page whose article is gone is shown anew");
+        assert_eq!(bench.listed(&[PATH.into()]), [], "a library that has not changed writes and repaints nothing");
+        assert_eq!(bench.listed(&[]).len(), 2, "a front page whose article is gone is shown anew");
     }
 
     #[test]
@@ -2706,6 +2844,18 @@ mod tests {
 
         let woken = [Step::Log("wake".into()), Step::Light(power::BOOT_LIGHT), shown, Step::ReadSupply, FETCH];
         assert_eq!(bench.press_power(MORNING + 90, 2 * idle), woken, "the power key ends the doze");
+    }
+
+    #[test]
+    fn fetch_asked_for_in_a_doze_is_waited_for() {
+        let idle = power::IDLE_SECONDS * MILLISECONDS;
+        let mut bench = Bench::new();
+        bench.press_power(EVENING, 0);
+        bench.feed(Happening::Refused, EVENING, 10);
+        assert_eq!(bench.feed(Happening::FetchAsked, EVENING, 20), [FETCH], "the sleep screen stays");
+        assert_eq!(bench.feed(Happening::Tick, EVENING, idle + 10), [], "no suspend is tried beside it");
+        bench.feed(FETCHED, EVENING, idle + 20);
+        assert_eq!(bench.feed(Happening::Quiet, EVENING, idle + 20).last(), Some(&Step::Suspend), "but after it");
     }
 
     #[test]
@@ -2740,8 +2890,10 @@ mod tests {
             "once it has ended the idle time counts again"
         );
         let (mut bench, ..) = Bench::at_archive(Source::HackerNews, NEWS, "");
-        let slept = bench.press_power(EVENING, 0);
-        assert_eq!(slept[0], Step::Stop(list(Source::HackerNews, true)), "the power key gives an open list up");
+        let (slept, order) = (bench.press_power(EVENING, 0), list(Source::HackerNews, true));
+        assert_eq!(slept[0], Step::Stop(order.clone()), "the power key gives an open list up");
+        assert_eq!(bench.feed(Happening::Quiet, EVENING, 0), [], "the quiet that was told is that before the list");
+        bench.worked(Job::Fetch(order), Ok(Made::Nothing), EVENING);
         assert_eq!(bench.feed(Happening::Quiet, EVENING, 0).last(), Some(&Step::Suspend));
     }
 
@@ -2773,9 +2925,10 @@ mod tests {
         let asked = bench.press_status();
         assert_eq!(asked[2], Step::Work(Job::Scan), "the page says what it waits for, then the scan starts");
         assert!(bench.view.taps().status[0].is_empty(), "one scan at a time");
-        let cafe = Seen { ssid: "Cafe".into(), level: -50, is_keyed: true };
-        bench.worked(Job::Scan, Ok(Made::Networks(vec![cafe])), EVENING);
+        let seen = Made::Networks(vec![Seen { ssid: "Cafe".into(), level: -50, is_keyed: true }]);
+        bench.worked(Job::Scan, Ok(seen.clone()), EVENING);
         assert_eq!(bench.page(), Some(&Page::Seen), "what it saw takes the page's place");
+        assert!(bench.press_status().contains(&Step::Work(Job::Scan)), "from which another can be asked for");
         bench.choose(&Act::Type("Cafe".into()));
         bench.tap(LEFT);
         bench.choose(&Act::Type("Cafe".into()));
@@ -2786,11 +2939,15 @@ mod tests {
             bench.press(&area)
         };
         "opensesame".chars().for_each(|letter| drop(press(&mut bench, keyboard::Key::Character(letter))));
+        let early = press(&mut bench, keyboard::Key::Enter);
+        assert!(!early.iter().any(|step| matches!(step, Step::Work(_))), "nothing is joined beside a scan: {early:?}");
+        bench.worked(Job::Scan, Ok(seen), EVENING);
         let joined = press(&mut bench, keyboard::Key::Enter);
         let job = Job::Join(Network { ssid: "Cafe".into(), passphrase: "opensesame".into() });
-        assert_eq!(joined[2], Step::Work(job.clone()));
+        assert_eq!(joined[2], Step::Work(job.clone()), "but after it, with what was typed");
         bench.worked(job.clone(), Err("The network did not take the Kindle in."), EVENING);
-        assert_eq!((bench.page(), bench.view.networks.len()), (Some(&Page::Wifi), 1), "one that refuses is not known");
+        let known = |bench: &Bench| bench.view.facts(EVENING).networks.len();
+        assert_eq!((bench.page(), known(&bench)), (Some(&Page::Wifi), 1), "one that refuses is not known");
         assert_eq!(bench.status(), "The network did not take the Kindle in.");
         let kept = bench.worked(job, Ok(Made::Nothing), EVENING);
         let both = "Home\tcorrect horse\nCafe\topensesame\n";
@@ -2800,8 +2957,8 @@ mod tests {
         let forgot = bench.choose(&Act::Forget("Home".into()));
         assert_eq!(forgot[1], Step::Write(wpa::SECRETS.into(), "Cafe\topensesame\n".into()), "a forgotten one is gone");
         let strange = b"Home\tcorrect horse\nCaf\xE9\topensesame\n";
-        bench.feed(Happening::Loaded { path: wpa::SECRETS, bytes: strange }, EVENING, 0);
-        assert_eq!(bench.view.networks.len(), 2, "a byte that is no text does not cost the others");
+        bench.feed(Happening::Loaded { path: wpa::SECRETS, bytes: Some(strange) }, EVENING, 0);
+        assert_eq!(known(&bench), 2, "a byte that is no text does not cost the others");
     }
 
     #[test]
@@ -2876,6 +3033,21 @@ mod tests {
         bench.swipe((500, 20), (500, 600));
         let slept = bench.press_power(EVENING, 0);
         assert!(slept.contains(&Step::Suspend) && bench.view.panel.is_none(), "the power key sleeps from it too");
+    }
+
+    #[test]
+    fn menu_comes_and_goes_with_what_has_changed_below_it() {
+        let mut bench = Bench::in_settings();
+        for (percent, place) in [(99, TOP), (9, (500, 1300))] {
+            let battery = format!("POWER_SUPPLY_VOLTAGE_NOW=4318\nPOWER_SUPPLY_CAPACITY={percent}\n");
+            assert_eq!(bench.feed(Happening::Supply { battery: &battery, cable: "0" }, EVENING, 0), []);
+            let (before, open) = (bench.picture.clone(), bench.view.panel);
+            let steps = bench.tap(place);
+            let Step::Show(refresh) = &steps[1] else { panic!("the menu comes or goes: {steps:?}") };
+            let (menu, changed) = (bench.view.panel.or(open), bench.picture.changed(&before));
+            assert!(menu.is_some_and(|menu| menu.area.bottom() < changed.bottom()), "the battery's row lies below it");
+            assert_eq!(refresh.area.join(&changed), refresh.area, "the panel shows all that is painted");
+        }
     }
 
     #[test]

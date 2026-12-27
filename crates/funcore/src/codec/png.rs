@@ -181,9 +181,20 @@ pub fn decode(file: &[u8]) -> Result<(usize, usize, Vec<u8>), Flaw> {
             row[bit / 8] >> (8 - depth - bit % 8) & ((1 << depth) - 1)
         }
     };
+    // The samples of the one colour that is clear, where pixels have no opacity of their own (PNG, 11.3.1.1).
+    let most = u16::MAX >> (16 - depth);
+    let clear: Vec<u16> = opacities.as_chunks().0.iter().map(|sample| u16::from_be_bytes(*sample) & most).collect();
+    let is_clear = |row: &[u8], pixel: usize| {
+        let whole = |place: usize| match depth {
+            16 => u16::from_be_bytes([row[2 * place], row[2 * place + 1]]),
+            _ => u16::from(sample(row, place)),
+        };
+        !clear.is_empty() && (pixel * samples..).take(samples).map(whole).eq(clear.iter().copied())
+    };
     let gray = |row: &[u8], pixel: usize| {
         let at = |channel: usize| sample(row, pixel * samples + channel);
         match kind {
+            GRAYSCALE | COLOUR if is_clear(row, pixel) => u8::MAX,
             GRAYSCALE if depth < 8 => (u32::from(at(0)) * 255 / ((1 << depth) - 1)) as u8,
             GRAYSCALE => at(0),
             PALETTE => {
@@ -270,6 +281,31 @@ mod tests {
         for (name, file, gray) in PICTURES {
             assert_eq!(decode(file), Ok((9, 7, gray.to_vec())), "{name}");
         }
+    }
+
+    #[test]
+    fn one_colour_may_be_clear() {
+        // One row of six bytes, read as the pixels of each kind and depth.
+        let read = |kind: u8, depth: u8, clear: &[u8]| {
+            let mut file = encode(6, 1, &[0, 0, 0, 100, 0, 1]);
+            let pixels = 48 / (depth * if kind == COLOUR { 3 } else { 1 });
+            (file[19], file[24], file[25]) = (pixels, depth, kind);
+            let (header, rest) = file.split_at(33);
+            let mut keyed = header.to_vec();
+            chunk(&mut keyed, b"tRNS", |file| file.extend_from_slice(clear));
+            decode(&[&keyed, rest].concat()).map(|(_, _, pixels)| pixels)
+        };
+        assert_eq!(read(GRAYSCALE, 8, &[0, 0]), Ok(vec![255, 255, 255, 100, 255, 1]));
+        assert_eq!(
+            read(GRAYSCALE, 8, &[9, 100]),
+            Ok(vec![0, 0, 0, 255, 0, 1]),
+            "the bits above a sample's say nothing"
+        );
+        assert_eq!(read(GRAYSCALE, 16, &[0, 1]), Ok(vec![0, 0, 255]), "all 16 bits count");
+        assert_eq!(read(GRAYSCALE, 4, &[0, 6]).map(|pixels| pixels[6..8].to_vec()), Ok(vec![255, 68]));
+        assert_eq!(read(COLOUR, 8, &[0; 6]), Ok(vec![255, luma(100, 0, 1)]));
+        assert_eq!(read(COLOUR, 16, &[0, 0, 0, 100, 0, 1]), Ok(vec![255]));
+        assert_eq!(read(COLOUR, 8, &[0, 0]), Ok(vec![0, luma(100, 0, 1)]), "one sample names no colour of three");
     }
 
     #[test]

@@ -22,9 +22,9 @@ pub fn read(path: &str) -> io::Result<Vec<u8>> {
     }
 }
 
-/// The text of a file in the home, empty where it is not there or not read.
-pub fn text(path: &str) -> String {
-    String::from_utf8_lossy(&sys::report(read(path)).unwrap_or_default()).into_owned()
+/// The text of a file in the home, empty where it is not there.
+pub fn text(path: &str) -> io::Result<String> {
+    read(path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Writes a file in the home beside its place and moves it into it.
@@ -85,8 +85,9 @@ pub fn list(directory: &str) -> io::Result<Vec<String>> {
             entries => entries.map_err(sys::at(&directory))?,
         };
         for entry in entries {
-            let path = entry.map_err(sys::at(&directory))?.path();
-            match path.is_dir() {
+            let entry = entry.map_err(sys::at(&directory))?;
+            let path = entry.path();
+            match entry.file_type().map_err(sys::at(&path))?.is_dir() {
                 true => directories.push(path),
                 false => {
                     files.extend(path.strip_prefix(session::HOME).ok().map(|path| path.to_string_lossy().into_owned()))

@@ -99,7 +99,7 @@ The USB port is a CDC ACM serial port (`g_serial`, `/dev/ttyGS0` on the Kindle, 
 
 | Host sends | Kindle answers |
 |---|---|
-| `sh COMMAND` | each line the command prints as `\|LINE`, then `ok` for status 0, `failed STATUS` otherwise |
+| `sh COMMAND` | each line the command prints as `\|LINE`, then `ok` for status 0, `failed STATUS` for any other, `failed` where it did not start or a signal ended it |
 | `restart`, `reboot`, `poweroff`, `stock` | `ok`, then the session ends with that ending |
 | `tap X Y`, `swipe X1 Y1 X2 Y2`, `key next\|previous\|power` | `ok`, once the interface has taken the input as from the panel or a key and the panel shows what it changed; before the suspend, where the input puts the Kindle to sleep |
 | `fetch` | `ok`, and the worker is asked for an edition's fetch, unless one runs |

@@ -21,7 +21,7 @@ const PATTERNS: [&str; 3] = ["defs", "pattern", "symbol"];
 /// The pixels of a point of print, as CSS counts them.
 const POINT: f32 = 4.0 / 3.0;
 /// No panel is this many times as high as it is wide, and no drawing is made higher.
-const TALLEST: usize = 2;
+pub const TALLEST: usize = 2;
 const DATA: &str = ";base64,";
 
 /// How many ems the lines of a paper stand apart: LaTeX sets letters of ten points twelve points apart.
@@ -94,7 +94,9 @@ fn plane(attributes: &str) -> Option<[f32; 4]> {
         Some([left, top, width, height]) => [*left, *top, *width, *height],
         _ => [0.0, 0.0, length(&value("width")?)?, length(&value("height")?)?],
     };
-    (plane[2] > 0.0 && plane[3] > 0.0).then_some(plane)
+    // A side so short that no number tells how much longer it is drawn is none.
+    let is_side = |side: f32| side > 0.0 && (FAR / side).is_finite();
+    (is_side(plane[2]) && is_side(plane[3])).then_some(plane)
 }
 
 fn root_of<'a>(tokens: &[Token<'a>]) -> Option<(usize, &'a str)> {
@@ -106,23 +108,19 @@ fn root_of<'a>(tokens: &[Token<'a>]) -> Option<(usize, &'a str)> {
 
 /// How wide and how high a drawing is in its own measure; none where the file is no drawing.
 pub fn size(file: &str) -> Option<(f32, f32)> {
-    let start = file.find("<svg")?;
-    let end = file[start..].find('>')?;
-    let [_, _, width, height] = plane(file[start..start + end].strip_prefix("<svg")?)?;
+    let tag = file.get(file.find("<svg")?..)?;
+    let [_, _, width, height] = plane(tag[..html::tag_end(tag)].strip_prefix("<svg")?)?;
     Some((width, height))
 }
 
-/// A drawing in gray on white, so many pixels wide, or less where it would be too high.
-pub fn paint(file: &str, width: usize, setter: Setter) -> Option<Picture> {
+/// A drawing in gray on white, as large as a picture of this size.
+pub fn paint(file: &str, size: (usize, usize), setter: Setter) -> Option<Picture> {
     let tokens = html::tokens(file);
     let (start, attributes) = root_of(&tokens)?;
     let [left, top, wide, high] = plane(attributes)?;
-    let growth = (width as f32 / wide).min((width * TALLEST) as f32 / high);
-    let pixels = |length: f32| (outline::floor(length * growth + 0.5).max(1)) as usize;
-    let size = (pixels(wide), pixels(high));
     let (ends, names) = places(&tokens);
     let drawing = Drawing { tokens, ends, names, size, setter, depth: Cell::new(0), purse: Purse::of(file.len()) };
-    let map = Map::scaled(growth, growth).after(&Map::moved(-left, -top));
+    let map = Map::scaled(size.0 as f32 / wide, size.1 as f32 / high).after(&Map::moved(-left, -top));
     let mut picture = Picture::new(size.0, size.1, WHITE);
     let clip = Clip { area: picture.area(), mask: None };
     drawing.walk(start + 1..drawing.ends[start], &Style::default(), &map, &clip, &mut picture);
@@ -389,12 +387,12 @@ impl Drawing<'_> {
                 if !self.purse.paint(claimed) {
                     return;
                 }
-                let decoded = jpeg::decode(&bytes, usize::MAX).or_else(|_| png::decode(&bytes));
-                let Ok((wide, high, pixels)) = decoded else {
-                    // A JPEG file that breaks at its end may have cost as much as any of its length.
-                    self.purse.paint(bytes.len().saturating_mul(jpeg::DENSEST));
-                    return;
-                };
+                let decoded = codec::decode(&bytes, usize::MAX);
+                // A JPEG file is unpacked by whole units, and one that breaks at its end may have cost as much as any of its length.
+                let unpacked = decoded.as_ref().map_or(bytes.len().saturating_mul(jpeg::DENSEST), |(wide, high, _)| {
+                    wide.next_multiple_of(jpeg::UNIT) * high.next_multiple_of(jpeg::UNIT)
+                });
+                let Some((wide, high, pixels)) = decoded.ok().filter(|_| self.purse.paint(unpacked)) else { return };
                 let image = Picture::of(wide, high, pixels);
                 let map = map
                     .after(&Map::moved(number("x"), number("y")))
@@ -414,8 +412,12 @@ impl Drawing<'_> {
     /// The part of a clip that the outlines within an element let through.
     fn clipped(&self, at: usize, map: &Map, clip: &Clip) -> Clip {
         let Token::Open { attributes, .. } = self.tokens[at] else { return clip.clone() };
+        let nothing = Clip { area: Rect::default(), mask: None };
+        if !self.purse.spend(attributes.len()) {
+            return nothing;
+        }
         let map = map.after(&written(attributes, "transform").map_or(Map::SAME, transform));
-        let style = Style::default().within(attributes);
+        let style = Style { clips_even_odd: Style::default().within(attributes).clips_even_odd, ..Style::default() };
         let (mut lines, mut is_even_odd) = (Vec::new(), false);
         let mut next = at + 1;
         while next < self.ends[at] && self.purse.spend(1) {
@@ -434,7 +436,7 @@ impl Drawing<'_> {
         {
             return Clip { area: clip.area.meet(&area), mask: clip.mask.clone() };
         }
-        let Some(mut mask) = self.mask() else { return Clip { area: Rect::default(), mask: None } };
+        let Some(mut mask) = self.mask() else { return nothing };
         let mut cover = Cover::new(bounds.meet(&clip.area), &self.purse);
         lines.iter().for_each(|line| cover.add(&line.points));
         cover.each(is_even_odd, |x, y, part| {
@@ -568,7 +570,7 @@ fn upright(line: &Line) -> Option<Rect> {
     }
     let is_one = corners.len() == 4 && points.iter().zip(next).all(is_straight);
     let [left, top, right, bottom] = outline::reach(corners.iter()).map(|side| outline::floor(side + 0.5));
-    is_one.then_some(Rect { left, top, width: right - left, height: bottom - top })
+    is_one.then(|| Rect { left, top, width: right - left, height: bottom - top })
 }
 
 #[cfg(test)]
@@ -582,7 +584,7 @@ mod tests {
     /// The rows of a drawing eight pixels wide in a plane of eight by four.
     fn drawn(content: &str, setter: Setter) -> Vec<Vec<u8>> {
         let file = format!("<?xml version=\"1.0\"?><svg viewBox=\"0 0 8 4\">{content}</svg>");
-        let picture = paint(&file, 8, setter).expect("a drawing");
+        let picture = paint(&file, (8, 4), setter).expect("a drawing");
         picture.pixels().chunks(8).map(<[u8]>::to_vec).collect()
     }
 
@@ -590,9 +592,14 @@ mod tests {
     fn sizes_are_those_of_the_plane() {
         assert_eq!(size("<?xml?><svg width=\"12pt\" height=\"6pt\">"), Some((16.0, 8.0)), "a point of print is 4/3");
         assert_eq!(size("<svg viewBox=\"1 2 30 40\" width=\"5\">"), Some((30.0, 40.0)));
-        assert_eq!((size("<html>"), paint("<html>", 8, &none)), (None, None));
-        let tall = paint("<svg viewBox=\"0 0 1 1000\"></svg>", 10, &none).expect("a drawing");
-        assert_eq!((tall.width(), tall.height()), (1, 20), "no higher than any panel");
+        assert_eq!(size("<svg aria-label=\"a > b\" viewBox=\"0 0 3 4\">"), Some((3.0, 4.0)), "a quoted > ends no tag");
+        assert_eq!((size("<html>"), paint("<html>", (8, 4), &none)), (None, None));
+        let short = "<svg viewBox=\"0 0 1 1e-36\"></svg>";
+        assert_eq!(
+            (size(short), paint(short, (8, 4), &none)),
+            (None, None),
+            "a side too short to be drawn at any size"
+        );
     }
 
     #[test]
@@ -635,6 +642,9 @@ mod tests {
         let open = drawn("<g><defs><symbol id=\"b\"><g></g><path d=\"M0 0H8V4H0Z\"/></g>", &none);
         assert_eq!(open[0], [0; 8], "what is never closed holds nothing");
         assert_eq!(drawn(&format!("<defs>{wide}</DEFS>"), &none)[0], [255; 8], "whatever the case it is closed in");
+        let empty =
+            drawn("<style type=\"text/css\"/><g transform=\"translate(4,0)\"><g/><path d=\"M0 0H4V4H0Z\"/></g>", &none);
+        assert_eq!(empty[0], [255, 255, 255, 255, 0, 0, 0, 0], "nor does what ends in its own tag");
         let late = "<defs><symbol id=\"b\"><path d=\"M0 0H8V4H0Z\"/>TEXT</symbol></defs>";
         let filled = |text: &str| drawn(&late.replace("TEXT", text), &none)[0][0];
         assert_eq!((filled(""), filled("<foreignObject></foreignObject>")), (255, 0), "nor does a pattern with words");
@@ -644,12 +654,13 @@ mod tests {
 
     #[test]
     fn clips_and_masks_leave_a_part() {
-        let half = "<defs><clipPath id=\"c\"><path transform=\"matrix(1,0,0,-1,0,4)\" d=\"M2 0H4V4H2Z\"/></clipPath><clipPath id=\"t\"><path d=\"M0 0H8L0 4Z\"/></clipPath><mask id=\"m\"><path d=\"M0 0H8V2H0Z\" fill=\"#fff\"/></mask></defs>";
+        let half = "<defs><clipPath id=\"c\"><path transform=\"matrix(1,0,0,-1,0,4)\" d=\"M2 0H4V4H2Z\"/></clipPath><clipPath id=\"t\"><path d=\"M0 0H8L0 4Z\"/></clipPath><clipPath id=\"p\"><path d=\"M1 1L1 1Z\"/></clipPath><mask id=\"m\"><path d=\"M0 0H8V2H0Z\" fill=\"#fff\"/></mask></defs>";
         let all = "<path d=\"M0 0H8V4H0Z\"/>";
         let of = |clip: &str| drawn(&format!("{half}<g {clip}>{all}</g>"), &none);
         assert_eq!(of("clip-path=\"url(#c)\"")[3], [255, 255, 0, 0, 255, 255, 255, 255]);
         let slanted = of("clip-path=\"url(#t)\"");
         assert_eq!((slanted[0][0], slanted[3][7]), (0, 255), "by any outline");
+        assert_eq!(of("clip-path=\"url(#p)\""), [[255; 8]; 4], "a single point lets nothing through");
         assert_eq!(of("mask=\"url(#m)\"").iter().map(|row| row[0]).collect::<Vec<_>>(), [0, 0, 255, 255]);
         let ring = "d=\"M0 0H8V4H0ZM2 0H6V4H2Z\"";
         let filled = drawn(&format!("<path fill-rule=\"nonzero\" clip-rule=\"evenodd\" {ring}/>"), &none);
@@ -671,11 +682,20 @@ mod tests {
             ));
         }
         assert_eq!(rect(&format!("{round}=\"1e30\"")), 0, "a pen wider than all there is");
+        let vast = format!("<path d=\"M0 0L1 1\" transform=\"scale(1e20)\" stroke=\"#000\" {round}=\"1\"/>");
+        assert_eq!(drawn(&vast, &none)[0], [0; 8], "or made so wide");
+        let dashed = "<rect width=\"100%\" height=\"100%\" stroke=\"#000\" stroke-dasharray=\"2\"/>";
+        assert_eq!(drawn(dashed, &none)[0], [255; 8], "a rectangle whose sides are not told has none");
         let doubled = |at: usize| format!("<g id=\"a{}\"><use href=\"#a{at}\"/><use href=\"#a{at}\"/></g>", at + 1);
         let levels: String = (0..60).map(doubled).collect();
         let long = "0".repeat(outline::GROWTH_LEAST / 1000);
         let used = format!("<defs><path id=\"a0\" class=\"{long}\"/>{levels}</defs><use href=\"#a60\"/>");
         drawn(&used, &none);
+        let all = "<path d=\"M0 0H8V4H0Z\"/>";
+        let clip = format!("<clipPath id=\"c\" class=\"{long}\"></clipPath>");
+        let clipped =
+            |uses: usize| drawn(&[&clip, &*"<g clip-path=\"url(#c)\"></g>".repeat(uses), all].concat(), &none)[0][0];
+        assert_eq!([1, 2000].map(clipped), [0, 255], "a clip is paid for each time it is read");
         let deep = 2 * html::DEEPEST;
         drawn(&["<g>".repeat(deep), "</g>".repeat(deep)].concat(), &none);
         let mut vast = png::encode(1, 1, &[0]);
@@ -683,14 +703,26 @@ mod tests {
         [18, 22].into_iter().for_each(|at| vast[at..at + 2].copy_from_slice(&8192u16.to_be_bytes()));
         let vast =
             format!("<image width=\"8\" height=\"4\" href=\"data:image/png;base64,{}\"/>", base64::encode(&vast));
-        let after = |images: usize| drawn(&[&vast.repeat(images), "<path d=\"M0 0H8V4H0Z\"/>"].concat(), &none)[0][0];
+        let after = |images: usize| drawn(&[&vast.repeat(images), all].concat(), &none)[0][0];
         assert_eq!([0, 1, 2].map(after), [0, 0, 255], "what a picture claims to be is paid for, whatever it is");
-        let masked = |depth: usize| {
+        let bare = |depth: usize| {
             let (size, purse) = ((1024, 1024), Purse::of(0));
             let (tokens, ends, names, depth) = (Vec::new(), Vec::new(), Names::new(), Cell::new(depth));
-            Drawing { tokens, ends, names, size, setter: &none, depth, purse }.mask().is_some()
+            Drawing { tokens, ends, names, size, setter: &none, depth, purse }
         };
+        let masked = |depth: usize| bare(depth).mask().is_some();
         assert_eq!([1, 127, 128].map(masked), [true, true, false], "masks within masks are no more than are held");
+        let photograph = base64::encode(include_bytes!("../../assets/pictures/baseline_420.jpg"));
+        let image = format!("width=\"1e9\" height=\"1e9\" href=\"data:image/jpeg;base64,{photograph}\"");
+        let is_left = |bytes: usize| {
+            let (drawing, mut picture) = (bare(0), Picture::new(1, 1, WHITE));
+            let clip = Clip { area: picture.area(), mask: None };
+            drawing.purse.spend(outline::GROWTH_LEAST - bytes);
+            drawing.draw(0, "image", &image, (&Style::default(), &Map::SAME, &clip), &mut picture);
+            drawing.purse.spend(0)
+        };
+        // Its 72 by 52 pixels lie in units that reach to 96 by 64, of which 16 cost a byte.
+        assert_eq!([384, 385].map(is_left), [false, true], "an image that does not fit was unpacked all the same");
     }
 
     #[test]
@@ -702,9 +734,15 @@ mod tests {
         let rows = drawn(&image, &none);
         assert_eq!(rows[1], [255, 0, 0, 100, 100, 255, 255, 255]);
         assert_eq!((&rows[0], &rows[2], &rows[3]), (&vec![255; 8], &rows[1], &rows[0]));
-        let photograph = base64::encode(include_bytes!("../../assets/pictures/baseline_444.jpg"));
-        let image = format!("<image width=\"8\" height=\"4\" href=\"data:image/jpeg;base64,{photograph}\"/>");
-        assert!(drawn(&image, &none).concat().iter().any(|pixel| *pixel < 100), "a JPEG is read as well");
+        let [jpeg, webp]: [&[u8]; 2] = [
+            include_bytes!("../../assets/pictures/baseline_444.jpg"),
+            include_bytes!("../../assets/pictures/lossy_fine.webp"),
+        ];
+        for (kind, photograph) in [("jpeg", jpeg), ("webp", webp)] {
+            let data = base64::encode(photograph);
+            let image = format!("<image width=\"8\" height=\"4\" href=\"data:image/{kind};base64,{data}\"/>");
+            assert!(drawn(&image, &none).concat().iter().any(|pixel| *pixel < 100), "a file of {kind} is read as well");
+        }
     }
 
     #[test]

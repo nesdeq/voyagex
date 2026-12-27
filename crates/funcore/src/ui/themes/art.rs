@@ -12,7 +12,7 @@ const _: () = assert!(EDITION.0 == 6 && EDITION.1 == 30, "the line names the edi
 fn draw(canvas: &mut Canvas, shapes: &str) {
     let area = canvas.area();
     let file = format!("<svg viewBox=\"0 0 {} {}\">{shapes}</svg>", area.width, area.height);
-    if let Some(drawn) = drawing::paint(&file, area.width as usize, &|_, _, _| None) {
+    if let Some(drawn) = drawing::paint(&file, (area.width as usize, area.height as usize), &|_, _, _| None) {
         canvas.picture.draw(0, 0, &drawn);
     }
 }
